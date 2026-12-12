@@ -1,0 +1,926 @@
+#!/usr/bin/env python3
+"""Simple Flask web UI for the Qwen3 voice-translation pipeline.
+
+Usage:
+    .venv/bin/python app.py
+
+Then open http://127.0.0.1:5000/ in a browser.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from flask import Flask, render_template, request, jsonify, send_file, abort
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+VENV_PYTHON = PROJECT_ROOT / ".venv" / "bin" / "python"
+PIPELINE = PROJECT_ROOT / "pipeline.py"
+
+# Allow up to 2GB uploads (videos can be large).
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
+
+# Job registry: job_id -> dict(status, log, created_at, input_path, output_path,
+#                              timestamps_path, error, argv)
+JOBS: dict[str, dict] = {}
+_JOB_LOCK = threading.Lock()
+
+# Model registry: local dir name -> (repo id, required file)
+MODELS = {
+    "Qwen3-4B-Instruct-2507": ("Qwen/Qwen3-4B-Instruct-2507", "model.safetensors.index.json"),
+    "Qwen3-ASR-1.7B": ("Qwen/Qwen3-ASR-1.7B", "model.safetensors.index.json"),
+    "Qwen3-TTS-12Hz-1.7B-CustomVoice": ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "model.safetensors"),
+    "Qwen3-TTS-12Hz-1.7B-Base": ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "model.safetensors"),
+    "Qwen3-ForcedAligner-0.6B": ("Qwen/Qwen3-ForcedAligner-0.6B", "model.safetensors"),
+}
+
+# Default translation model (must exist in the MODELS registry or models/ dir).
+DEFAULT_TRANSLATE_MODEL = "Qwen3-4B-Instruct-2507"
+
+
+def _model_dir_complete(d: Path) -> bool:
+    """Return True if a model directory looks like a complete download.
+
+    A complete model dir has config.json and a full set of weights: either a
+    single model.safetensors, or a sharded layout whose index references
+    every shard file that is actually present on disk.
+    """
+    if not d.is_dir():
+        return False
+    if not (d / "config.json").exists():
+        return False
+    if (d / "model.safetensors").exists():
+        return True
+    index_path = d / "model.safetensors.index.json"
+    if not index_path.exists():
+        return False
+    try:
+        with open(index_path, encoding="utf-8") as f:
+            weight_map = json.load(f).get("weight_map", {})
+    except (json.JSONDecodeError, OSError):
+        return False
+    shard_files = {v for v in weight_map.values() if isinstance(v, str)}
+    if not shard_files:
+        return False
+    # Every shard referenced by the index must be present on disk.
+    return all((d / s).is_file() for s in shard_files)
+
+
+def models_present() -> bool:
+    """Return True if every registered model directory is a complete download."""
+    models_dir = PROJECT_ROOT / "models"
+    return all(_model_dir_complete(models_dir / name) for name in MODELS)
+
+
+def list_translation_models() -> list[str]:
+    """List subdirectories under models/ that look like a causal-LM translation model.
+
+    A model directory is considered translation-capable if it has a config.json
+    whose architectures include a *ForCausalLM class (text-generation model),
+    and is NOT one of the ASR/TTS models used by other pipeline stages.
+    """
+    models_dir = PROJECT_ROOT / "models"
+    if not models_dir.is_dir():
+        return []
+    # Model types that are not translation models (used by other pipeline stages).
+    non_translation = {"qwen3_asr", "qwen3_tts"}
+    out: list[str] = []
+    for d in sorted(models_dir.iterdir()):
+        if not d.is_dir():
+            continue
+        cfg_path = d / "config.json"
+        if not cfg_path.exists():
+            continue
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
+            model_type = (cfg.get("model_type") or "").lower()
+            if model_type in non_translation:
+                continue
+            architectures = cfg.get("architectures") or []
+            if not any("ForCausalLM" in str(a) for a in architectures):
+                continue
+        except (json.JSONDecodeError, OSError):
+            continue
+        out.append(d.name)
+    return out
+
+
+# Known translation models that can be downloaded from HuggingFace.
+# Each entry: local dir name -> (repo id, required file, human-readable label)
+AVAILABLE_TRANSLATION_MODELS = {
+    "Qwen3-4B-Instruct-2507": ("Qwen/Qwen3-4B-Instruct-2507", "model.safetensors.index.json", "Qwen3-4B (default)"),
+    "Qwen3-8B": ("Qwen/Qwen3-8B", "model.safetensors.index.json", "Qwen3-8B"),
+    "Qwen3-14B": ("Qwen/Qwen3-14B", "model.safetensors.index.json", "Qwen3-14B"),
+    "Qwen3-32B": ("Qwen/Qwen3-32B", "model.safetensors.index.json", "Qwen3-32B"),
+    "TowerInstruct-7B": ("Unbabel/TowerInstruct-7B-v0.2", "model.safetensors.index.json", "TowerInstruct-7B"),
+}
+
+
+def _all_models() -> dict[str, tuple[str, str]]:
+    """Map local dir name -> (repo id, required file) for every downloadable model.
+
+    Merges the pipeline model registry and the translation model registry so
+    that any model listed in either can be requested for download.
+    """
+    out: dict[str, tuple[str, str]] = {}
+    for name, (repo, required) in MODELS.items():
+        out[name] = (repo, required)
+    for name, (repo, required, _label) in AVAILABLE_TRANSLATION_MODELS.items():
+        out[name] = (repo, required)
+    return out
+
+
+# Download job registry: job_id -> dict(status, log, created_at, error, models, repo_map)
+DOWNLOAD_JOBS: dict[str, dict] = {}
+_DOWNLOAD_LOCK = threading.Lock()
+
+# Models with a download job currently in flight: local dir name -> job_id.
+# Tracked separately from DOWNLOAD_JOBS so the UI can label a model as
+# "downloading" even before/while its job is running.
+_ACTIVE_DOWNLOADS: dict[str, str] = {}
+
+
+def _model_download_state(name: str) -> dict:
+    """Return {'downloading': bool, 'percent': int} for a model, from its active job.
+
+    Percent is derived from on-disk bytes vs. the repo's total size.
+    """
+    state = {"downloading": False, "percent": 0}
+    with _DOWNLOAD_LOCK:
+        job_id = _ACTIVE_DOWNLOADS.get(name)
+        job = DOWNLOAD_JOBS.get(job_id) if job_id else None
+        if not job or job.get("status") not in ("queued", "running"):
+            return state
+    state["downloading"] = True
+    try:
+        repo_map = job.get("repo_map") or {}
+        repo = repo_map.get(name)
+        total = _remote_repo_size(repo) if repo else 0
+        local_dir = PROJECT_ROOT / "models" / name
+        downloaded = _model_dir_bytes(local_dir) if local_dir.is_dir() else 0
+        if total > 0:
+            state["percent"] = min(100, round(downloaded * 100 / total))
+    except Exception:  # noqa: BLE001
+        pass
+    return state
+
+
+def get_available_translation_models() -> list[dict]:
+    """Return a list of available translation models with their download status.
+
+    Each entry is a dict with: name, label, downloaded, repo_id, local_dir,
+    plus a 'status' string ('downloaded', 'downloading' or 'available').
+    """
+    models_dir = PROJECT_ROOT / "models"
+    out = []
+    for local_name, (repo_id, _required, label) in AVAILABLE_TRANSLATION_MODELS.items():
+        local_dir = models_dir / local_name
+        downloaded = _model_dir_complete(local_dir)
+        dl = _model_download_state(local_name)
+        if downloaded:
+            status = "downloaded"
+        elif dl["downloading"]:
+            status = "downloading"
+        else:
+            status = "available"
+        out.append({
+            "name": local_name,
+            "label": label,
+            "repo_id": repo_id,
+            "local_dir": str(local_dir.relative_to(PROJECT_ROOT)) if local_dir.exists() else None,
+            "downloaded": downloaded,
+            "downloading": dl["downloading"],
+            "percent": dl["percent"],
+            "status": status,
+        })
+    return out
+
+
+# Cache of repo_id -> total bytes, queried from the HuggingFace API.
+_REMOTE_SIZE_CACHE: dict[str, int] = {}
+_REMOTE_SIZE_LOCK = threading.Lock()
+
+
+def _model_dir_bytes(d: Path) -> int:
+    """Total on-disk size of a model directory (bytes), ignoring .incomplete files."""
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(d):
+            if ".cache" in root:
+                continue
+            for fn in files:
+                if fn.endswith(".incomplete") or ".incomplete." in fn:
+                    continue
+                try:
+                    total += (Path(root) / fn).stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return total
+
+
+def _remote_repo_size(repo_id: str) -> int:
+    """Query the HuggingFace API for the total size of a repo (bytes), cached."""
+    with _REMOTE_SIZE_LOCK:
+        if repo_id in _REMOTE_SIZE_CACHE:
+            return _REMOTE_SIZE_CACHE[repo_id]
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi().model_info(repo_id, files_metadata=True)
+        total = sum((getattr(s, "size", 0) or 0) for s in (info.siblings or []))
+    except Exception:
+        total = 0
+    with _REMOTE_SIZE_LOCK:
+        _REMOTE_SIZE_CACHE[repo_id] = total
+    return total
+
+
+def _job_progress(job_id: str) -> dict:
+    """Return progress info for a download job: bytes downloaded/total and percent."""
+    try:
+        with _DOWNLOAD_LOCK:
+            job = DOWNLOAD_JOBS.get(job_id)
+            if not job:
+                return {}
+            names = job.get("models") or []
+            repo_map = job.get("repo_map") or {}
+        downloaded = 0
+        for name in names:
+            local_dir = PROJECT_ROOT / "models" / name
+            if local_dir.is_dir():
+                downloaded += _model_dir_bytes(local_dir)
+        total = 0
+        for name in names:
+            repo = repo_map.get(name)
+            if repo:
+                total += _remote_repo_size(repo)
+        percent = 0
+        if total > 0:
+            percent = min(100, round((downloaded / total) * 100))
+        return {
+            "downloaded": downloaded,
+            "total": total,
+            "percent": percent,
+        }
+    except Exception:
+        return {}
+
+
+def _run_download(job_id: str, only: list[str] | None = None) -> None:
+    """Download missing models into models/ via snapshot_download.
+
+    If `only` is provided, only those models are downloaded. Otherwise, all
+    models in the registry are checked and missing ones are downloaded.
+    """
+    from huggingface_hub import snapshot_download
+
+    log_lines: list[str] = []
+
+    def _log(msg: str) -> None:
+        log_lines.append(msg)
+        with _DOWNLOAD_LOCK:
+            DOWNLOAD_JOBS[job_id]["log"] = log_lines[-50:]
+            DOWNLOAD_JOBS[job_id]["last_line"] = msg
+
+    all_models = _all_models()
+    if only is None:
+        # No explicit list: download the full pipeline set (MODELS registry).
+        registry = {name: MODELS[name] for name in MODELS}
+    else:
+        # Explicit list: accept any model known to either registry.
+        registry = {name: all_models[name] for name in only if name in all_models}
+
+    try:
+        with _DOWNLOAD_LOCK:
+            DOWNLOAD_JOBS[job_id]["status"] = "running"
+            DOWNLOAD_JOBS[job_id]["models"] = list(registry.keys())
+            DOWNLOAD_JOBS[job_id]["repo_map"] = {name: repo for name, (repo, _r) in registry.items()}
+            for name in registry:
+                _ACTIVE_DOWNLOADS[name] = job_id
+
+        failures: list[str] = []
+        try:
+            for local_name, (repo_id, _required) in registry.items():
+                target = PROJECT_ROOT / "models" / local_name
+                # Skip if the model is already fully present.
+                if _model_dir_complete(target):
+                    _log(f"[skip] {local_name} already present")
+                    continue
+                _log(f"[download] {repo_id} -> models/{local_name}")
+                target.mkdir(parents=True, exist_ok=True)
+                try:
+                    snapshot_download(repo_id, local_dir=str(target))
+                    # Verify the download produced a usable model directory.
+                    if not _model_dir_complete(target):
+                        raise RuntimeError("download completed but model directory is incomplete")
+                    _log(f"[done] {local_name}")
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"[error] {local_name}: {exc}")
+                    failures.append(local_name)
+        finally:
+            with _DOWNLOAD_LOCK:
+                for name in registry:
+                    if _ACTIVE_DOWNLOADS.get(name) == job_id:
+                        del _ACTIVE_DOWNLOADS[name]
+
+        with _DOWNLOAD_LOCK:
+            DOWNLOAD_JOBS[job_id]["log"] = log_lines[-50:]
+            if failures:
+                DOWNLOAD_JOBS[job_id]["status"] = "error"
+                DOWNLOAD_JOBS[job_id]["error"] = f"Failed to download: {', '.join(failures)}"
+            else:
+                DOWNLOAD_JOBS[job_id]["status"] = "done"
+    except Exception as exc:  # noqa: BLE001
+        with _DOWNLOAD_LOCK:
+            DOWNLOAD_JOBS[job_id]["log"] = log_lines[-50:]
+            DOWNLOAD_JOBS[job_id]["status"] = "error"
+            DOWNLOAD_JOBS[job_id]["error"] = str(exc)
+            for name in registry:
+                if _ACTIVE_DOWNLOADS.get(name) == job_id:
+                    del _ACTIVE_DOWNLOADS[name]
+
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+
+
+def _job_dir(job_id: str) -> Path:
+    return Path(tempfile.mkdtemp(prefix=f"qwen3_ui_{job_id}_"))
+
+
+def _run_translation(job_id: str, input_path: Path, output_path: Path,
+                     speaker: str, language: str, chunk_size: int,
+                     translate_model: str | None, embed_subtitles: bool = False,
+                     original_volume: float = 30.0, no_qa: bool = False,
+                     no_phrase_level: bool = False, no_align: bool = False) -> None:
+    """Run the pipeline as a subprocess and stream its output into the job."""
+    argv = [
+        str(VENV_PYTHON), str(PIPELINE), str(input_path),
+        "--output", str(output_path),
+        "--speaker", speaker,
+        "--language", language,
+        "--chunk-size", str(chunk_size),
+        "--original-volume", str(original_volume),
+    ]
+    if translate_model:
+        argv += ["--translate-model", translate_model]
+
+    # Add embed_subtitles flag if needed
+    if embed_subtitles:
+        argv.extend(["--embed-subtitles"])
+    
+    # Add new flags
+    if no_qa:
+        argv.extend(["--no-qa"])
+    if no_phrase_level:
+        argv.extend(["--no-phrase-level"])
+    if no_align:
+        argv.extend(["--no-align"])
+    
+    with _JOB_LOCK:
+        job = JOBS[job_id]
+        job["argv"] = argv
+        job["status"] = "running"
+
+    log_lines: list[str] = []
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            universal_newlines=True,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            if line:
+                log_lines.append(line)
+                with _JOB_LOCK:
+                    JOBS[job_id]["log"] = log_lines[-50:]  # keep last 50 lines
+                    JOBS[job_id]["last_line"] = line
+        proc.wait()
+        with _JOB_LOCK:
+            JOBS[job_id]["log"] = log_lines[-50:]
+            if proc.returncode == 0:
+                JOBS[job_id]["status"] = "done"
+            else:
+                JOBS[job_id]["status"] = "error"
+                JOBS[job_id]["error"] = f"Pipeline exited with code {proc.returncode}"
+    except Exception as exc:  # noqa: BLE001
+        with _JOB_LOCK:
+            JOBS[job_id]["status"] = "error"
+            JOBS[job_id]["error"] = str(exc)
+
+
+@app.route("/")
+def index():
+    return render_template("index.html", models_present=models_present())
+
+
+@app.route("/translate", methods=["POST"])
+def translate():
+    f = request.files.get("video")
+    if f is None or f.filename == "":
+        return jsonify({"error": "No video file uploaded."}), 400
+
+    speaker = (request.form.get("speaker") or "Uncle_Fu").strip() or "Uncle_Fu"
+    language = (request.form.get("language") or "Russian").strip() or "Russian"
+    try:
+        chunk_size = int(request.form.get("chunk_size") or 150)
+    except ValueError:
+        chunk_size = 150
+    embed_subtitles = request.form.get("embed_subtitles") == "true"
+    translate_model = (request.form.get("translate_model") or "").strip() or None
+    try:
+        original_volume = max(0.0, min(100.0, float(request.form.get("original_volume") or 30)))
+    except ValueError:
+        original_volume = 30.0
+    no_qa = request.form.get("no_qa") == "true"
+    no_phrase_level = request.form.get("no_phrase_level") == "true"
+    no_align = request.form.get("no_align") == "true"
+
+    # If a specific translation model was requested, check that it's downloaded.
+    if translate_model:
+        model_path = PROJECT_ROOT / "models" / translate_model
+        if not _model_dir_complete(model_path):
+            return jsonify({"error": f"Translation model '{translate_model}' is not downloaded. "
+                                      f"Please download it first or select a different model."}), 400
+
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = _job_dir(job_id)
+    original_name = Path(f.filename).name or "input.mkv"
+    input_path = job_dir / ("input_" + original_name)
+    f.save(str(input_path))
+
+    output_path = job_dir / (Path(original_name).stem + ".translated.mkv")
+
+    with _JOB_LOCK:
+        JOBS[job_id] = {
+            "status": "queued",
+            "log": [],
+            "last_line": "Queued...",
+            "created_at": time.time(),
+            "input_path": str(input_path),
+            "output_path": str(output_path),
+            "job_dir": str(job_dir),
+            "error": None,
+            "argv": [],
+            "speaker": speaker,
+            "language": language,
+            "chunk_size": chunk_size,
+            "translate_model": translate_model,
+            "embed_subtitles": embed_subtitles,
+            "original_volume": original_volume,
+            "no_qa": no_qa,
+            "no_phrase_level": no_phrase_level,
+            "no_align": no_align,
+        }
+
+    t = threading.Thread(
+        target=_run_translation,
+        args=(job_id, input_path, output_path, speaker, language, chunk_size,
+              translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level, no_align),
+        daemon=True,
+    )
+    t.start()
+
+    return jsonify({"job_id": job_id})
+
+
+@app.route("/status/<job_id>")
+def status(job_id: str):
+    with _JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            return jsonify({"error": "Unknown job."}), 404
+        return jsonify({
+            "job_id": job_id,
+            "status": job["status"],
+            "last_line": job.get("last_line", ""),
+            "log": job.get("log", []),
+            "error": job.get("error"),
+            "elapsed": time.time() - job["created_at"],
+        })
+
+
+@app.route("/download/<job_id>")
+def download(job_id: str):
+    with _JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            abort(404)
+        if job["status"] != "done":
+            abort(409)
+        output_path = Path(job["output_path"])
+        if not output_path.exists():
+            abort(404)
+        sidecar = output_path.with_suffix(".timestamps.json")
+        stem = output_path.stem
+        download_name = stem + ".mkv"
+        data = send_file(
+            str(output_path),
+            as_attachment=True,
+            download_name=download_name,
+            mimetype="video/x-matroska",
+        )
+        # stash the sidecar name in the response header (non-standard but harmless)
+        return data
+
+
+@app.route("/download-timestamps/<job_id>")
+def download_timestamps(job_id: str):
+    with _JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            abort(404)
+        output_path = Path(job["output_path"])
+        sidecar = output_path.with_suffix(".timestamps.json")
+        if not sidecar.exists():
+            abort(404)
+        return send_file(str(sidecar), as_attachment=True,
+                         download_name=sidecar.name, mimetype="application/json")
+
+
+def _format_srt_time(seconds: float) -> str:
+    """Format seconds as SRT timestamp (HH:MM:SS,mmm)."""
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    seconds_part = seconds % 60
+    milliseconds = int(round((seconds_part - int(seconds_part)) * 1000))
+    seconds_int = int(seconds_part)
+    # Handle millisecond overflow (e.g. 999.9 -> rounds to 1000)
+    if milliseconds >= 1000:
+        seconds_int += 1
+        milliseconds -= 1000
+    if seconds_int >= 60:
+        minutes += 1
+        seconds_int -= 60
+    if minutes >= 60:
+        hours += 1
+        minutes -= 60
+    return f"{hours:02d}:{minutes:02d}:{seconds_int:02d},{milliseconds:03d}"
+
+
+def generate_srt_subtitles(translated_data: dict, target_language: str) -> str:
+    """Generate SRT subtitle format from translated-text sidecar data.
+
+    The sidecar contains a list of items, each with text/start_time/end_time.
+    """
+    srt_content = ""
+    items = translated_data.get("items", [])
+
+    for i, item in enumerate(items):
+        text = (item.get("text") or "").strip()
+        if not text:
+            continue
+        start_time = item.get("start_time", 0.0)
+        end_time = item.get("end_time", 0.0)
+        # Ensure end is after start (avoid zero-duration blocks)
+        if end_time <= start_time:
+            end_time = start_time + 0.5
+        srt_content += f"{i + 1}\n"
+        srt_content += f"{_format_srt_time(start_time)} --> {_format_srt_time(end_time)}\n"
+        srt_content += f"{text}\n\n"
+
+    return srt_content
+
+
+@app.route("/download-subtitles/<job_id>")
+def download_subtitles(job_id: str):
+    with _JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            abort(404)
+        # Generate subtitles in target language from the translated-text sidecar
+        output_path = Path(job["output_path"])
+        sidecar = output_path.with_suffix(".translated.json")
+        if not sidecar.exists():
+            abort(404)
+        
+        # Read the translated-text sidecar
+        with open(sidecar, 'r', encoding='utf-8') as f:
+            translated_data = json.load(f)
+        
+        # Generate SRT subtitles from the translated text data
+        subtitles_content = generate_srt_subtitles(translated_data, job.get("language", "Russian"))
+        
+        # Create a temporary file to return as download
+        temp_dir = Path(tempfile.mkdtemp(prefix="qwen3_ui_subtitles_"))
+        subtitle_file = temp_dir / f"subtitles_{job_id}.srt"
+        subtitle_file.write_text(subtitles_content, encoding="utf-8")
+        
+        # Return the subtitles file
+        return send_file(str(subtitle_file), as_attachment=True,
+                          download_name=f"subtitles_{job_id}.srt", mimetype="text/plain")
+
+
+@app.route("/models-status")
+def models_status():
+    """Report whether every model snapshot is present, and which are missing."""
+    missing = [name for name in MODELS if not _model_dir_complete(PROJECT_ROOT / "models" / name)]
+    return jsonify({
+        "present": len(missing) == 0,
+        "missing": missing,
+        "total": len(MODELS),
+    })
+
+
+@app.route("/translation-models")
+def translation_models():
+    """List available translation models with their download status."""
+    try:
+        models = get_available_translation_models()
+        return jsonify({"models": models})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc), "models": []}), 500
+
+
+@app.route("/download-models", methods=["POST"])
+def download_models():
+    # Optional: download only specific model(s) instead of all missing ones.
+    # Accepts a list of model names via form field "model" (repeatable) or
+    # a JSON body {"models": [...]}.
+    requested: list[str] = []
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        requested = data.get("models") or []
+        if isinstance(requested, str):
+            requested = [requested]
+    else:
+        requested = request.form.getlist("model")
+    requested = [str(m).strip() for m in requested if str(m).strip()]
+
+    if requested:
+        # Validate the requested models exist in either registry.
+        known = _all_models()
+        unknown = [m for m in requested if m not in known]
+        if unknown:
+            return jsonify({"error": f"Unknown model(s): {', '.join(unknown)}"}), 400
+    else:
+        # No specific model requested: download everything that is missing.
+        missing = [name for name in MODELS if not _model_dir_complete(PROJECT_ROOT / "models" / name)]
+        if not missing:
+            return jsonify({"error": "Models are already present."}), 409
+        requested = missing
+
+    job_id = uuid.uuid4().hex[:12]
+    with _DOWNLOAD_LOCK:
+        DOWNLOAD_JOBS[job_id] = {
+            "status": "queued",
+            "log": [],
+            "last_line": "Queued...",
+            "created_at": time.time(),
+            "error": None,
+        }
+    t = threading.Thread(target=_run_download, args=(job_id, requested), daemon=True)
+    t.start()
+    return jsonify({"job_id": job_id, "models": requested})
+
+
+@app.route("/download-models/status/<job_id>")
+def download_models_status(job_id: str):
+    with _DOWNLOAD_LOCK:
+        job = DOWNLOAD_JOBS.get(job_id)
+        if job is None:
+            return jsonify({"error": "Unknown job."}), 404
+        status = job["status"]
+        log_lines = job.get("log", [])
+        error = job.get("error")
+        created_at = job["created_at"]
+        models = job.get("models") or []
+        repo_map = job.get("repo_map") or {}
+    progress = _job_progress(job_id)
+    # Per-model download state, so the dropdown can label each model
+    # as downloading/available while the job runs.
+    model_states = {}
+    for name in models:
+        repo = repo_map.get(name)
+        total = _remote_repo_size(repo) if repo else 0
+        local_dir = PROJECT_ROOT / "models" / name
+        downloaded = _model_dir_bytes(local_dir) if local_dir.is_dir() else 0
+        model_states[name] = {
+            "downloading": status in ("queued", "running"),
+            "percent": min(100, round(downloaded * 100 / total)) if total > 0 else 0,
+            "downloaded": downloaded,
+            "total": total,
+        }
+    return jsonify({
+        "job_id": job_id,
+        "status": status,
+        "last_line": log_lines[-1] if log_lines else "",
+        "log": log_lines,
+        "error": error,
+        "elapsed": time.time() - created_at,
+        "models": model_states,
+        **progress,
+    })
+
+
+# --- model verification (size + checksum) ------------------------------------
+#
+# "Check models" can do a deep verification: compare every file on disk against
+# the remote repo metadata — existence, size, and (for LFS files) the SHA-256
+# checksum. Because hashing multi-GB weight files is slow, verification runs as
+# a background job with progress reporting, like downloads.
+
+_REMOTE_META_CACHE: dict[str, dict[str, dict]] = {}
+_REMOTE_META_LOCK = threading.Lock()
+
+
+def _remote_file_metadata(repo_id: str) -> dict[str, dict]:
+    """Return {filename: {'size': int, 'sha256': str | None}} for a repo, cached.
+
+    ``sha256`` is only available for LFS-stored files (the weight files); the
+    API does not expose a checksum for small regular files.
+    """
+    with _REMOTE_META_LOCK:
+        if repo_id in _REMOTE_META_CACHE:
+            return _REMOTE_META_CACHE[repo_id]
+    meta: dict[str, dict] = {}
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi().model_info(repo_id, files_metadata=True)
+        for sib in (info.siblings or []):
+            lfs = getattr(sib, "lfs", None)
+            meta[sib.rfilename] = {
+                "size": getattr(sib, "size", None),
+                "sha256": getattr(lfs, "sha256", None) if lfs is not None else None,
+            }
+    except Exception:  # noqa: BLE001
+        pass
+    with _REMOTE_META_LOCK:
+        _REMOTE_META_CACHE[repo_id] = meta
+    return meta
+
+
+VERIFY_JOBS: dict[str, dict] = {}
+_VERIFY_LOCK = threading.Lock()
+
+
+def _sha256_of_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _run_verification(job_id: str, only: list[str] | None) -> None:
+    """Verify models by comparing on-disk files against remote metadata.
+
+    For every file in the remote repo: check it exists locally, its size
+    matches, and — for LFS files — its SHA-256 matches.
+    """
+    all_models = _all_models()
+    if only is None:
+        registry = {name: MODELS[name] for name in MODELS}
+    else:
+        registry = {name: all_models[name] for name in only if name in all_models}
+
+    def _log(msg: str) -> None:
+        with _VERIFY_LOCK:
+            VERIFY_JOBS[job_id]["log"].append(msg)
+            VERIFY_JOBS[job_id]["last_line"] = msg
+
+    try:
+        with _VERIFY_LOCK:
+            VERIFY_JOBS[job_id]["status"] = "running"
+
+        results: dict[str, dict] = {}
+        for local_name, (repo_id, _required) in registry.items():
+            local_dir = PROJECT_ROOT / "models" / local_name
+            _log(f"[verify] {local_name}")
+            remote = _remote_file_metadata(repo_id)
+            issues: list[dict] = []
+            n_files = 0
+            for fname, meta in remote.items():
+                local_path = local_dir / fname
+                if not local_path.exists():
+                    issues.append({"file": fname, "reason": "missing"})
+                    continue
+                n_files += 1
+                if meta.get("size") is not None and local_path.stat().st_size != meta["size"]:
+                    issues.append({"file": fname, "reason": "size mismatch"})
+                    continue
+                expected_sha = meta.get("sha256")
+                if expected_sha:
+                    _log(f"[hash] {fname}")
+                    if _sha256_of_file(local_path) != expected_sha:
+                        issues.append({"file": fname, "reason": "checksum mismatch"})
+            results[local_name] = {
+                "ok": len(issues) == 0,
+                "issues": issues,
+                "files_checked": n_files,
+            }
+            _log(f"[{'ok' if not issues else 'fail'}] {local_name} ({n_files} files)")
+
+        with _VERIFY_LOCK:
+            VERIFY_JOBS[job_id]["results"] = results
+            VERIFY_JOBS[job_id]["status"] = "done"
+    except Exception as exc:  # noqa: BLE001
+        with _VERIFY_LOCK:
+            VERIFY_JOBS[job_id]["status"] = "error"
+            VERIFY_JOBS[job_id]["error"] = str(exc)
+
+
+@app.route("/models/verify", methods=["POST"])
+def models_verify():
+    """Start a verification job (size + checksum) for specific model(s)."""
+    data = request.get_json(silent=True) or {}
+    requested = data.get("models") or []
+    if isinstance(requested, str):
+        requested = [requested]
+    requested = [str(m).strip() for m in requested if str(m).strip()]
+
+    if requested:
+        known = _all_models()
+        unknown = [m for m in requested if m not in known]
+        if unknown:
+            return jsonify({"error": f"Unknown model(s): {', '.join(unknown)}"}), 400
+    else:
+        requested = list(MODELS.keys())
+
+    job_id = uuid.uuid4().hex[:12]
+    with _VERIFY_LOCK:
+        VERIFY_JOBS[job_id] = {
+            "status": "queued",
+            "log": [],
+            "last_line": "Queued...",
+            "created_at": time.time(),
+            "error": None,
+            "results": {},
+        }
+    t = threading.Thread(target=_run_verification, args=(job_id, requested), daemon=True)
+    t.start()
+    return jsonify({"job_id": job_id, "models": requested})
+
+
+@app.route("/models/verify/status/<job_id>")
+def models_verify_status(job_id: str):
+    with _VERIFY_LOCK:
+        job = VERIFY_JOBS.get(job_id)
+        if job is None:
+            return jsonify({"error": "Unknown job."}), 404
+        return jsonify({
+            "job_id": job_id,
+            "status": job["status"],
+            "last_line": job.get("last_line", ""),
+            "log": job.get("log", []),
+            "error": job.get("error"),
+            "results": job.get("results", {}),
+            "elapsed": time.time() - job["created_at"],
+        })
+
+
+@app.route("/cleanup", methods=["POST"])
+def cleanup():
+    """Remove all temporary files/folders created by the UI and the pipeline.
+
+    Only temp directories whose name matches the known prefixes are removed;
+    no other files in the system temp directory are touched.
+    """
+    temp_root = Path(tempfile.gettempdir())
+    removed = 0
+    failed = []
+    for pattern in ("qwen3_ui_*", "qwen3_asr_tss_*"):
+        for d in temp_root.glob(pattern):
+            if d.is_dir():
+                try:
+                    shutil.rmtree(d)
+                    removed += 1
+                except Exception as exc:  # noqa: BLE001
+                    failed.append(f"{d.name}: {exc}")
+    return jsonify({
+        "removed": removed,
+        "failed": failed,
+        "total": removed + len(failed),
+    })
+
+
+@app.route("/health")
+def health():
+    return jsonify({"ok": True})
+
+
+if __name__ == "__main__":
+    # Only bind locally by default.
+    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)

@@ -1,0 +1,1212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Qwen3 Voice Translator</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #181b22;
+    --panel-2: #1f232c;
+    --text: #e8eaee;
+    --muted: #8b93a3;
+    --accent: #5b8cff;
+    --accent-2: #7be0a3;
+    --danger: #ff7b7b;
+    --border: #2a2f3a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 800px at 20% -10%, #1b2335 0%, var(--bg) 55%);
+    color: var(--text); min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    padding: 24px;
+  }
+  .card {
+    width: 100%; max-width: 640px; background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+    border: 1px solid var(--border); border-radius: 18px; padding: 32px; box-shadow: 0 20px 60px rgba(0,0,0,.5);
+    transition: border-color .2s, background .2s;
+  }
+  .card.drag { border-color: var(--accent); background: rgba(91,140,255,.06); }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -.01em; }
+  .subtitle { color: var(--muted); font-size: 13px; margin: 0 0 24px; line-height: 1.5; }
+  .file-row {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px;
+  }
+  .file-btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; font-size: 13px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text); border-radius: 9px;
+    cursor: pointer; transition: border-color .2s, background .2s, transform .1s;
+  }
+  .file-btn:hover { border-color: var(--accent); background: #262b36; }
+  .file-btn:active { transform: translateY(1px); }
+  .file-btn.has-file { border-color: var(--accent-2); color: var(--accent-2); }
+  .file-name {
+    font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, monospace;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;
+  }
+  input[type="file"] { display: none; }
+  .secondary-btn {
+    margin-top: 12px; width: 100%; padding: 10px 14px; font-size: 13px; font-weight: 600;
+    border: 1px solid var(--border); border-radius: 10px; cursor: pointer; color: var(--text);
+    background: var(--panel-2); transition: border-color .2s, background .2s, transform .1s;
+  }
+  .secondary-btn:hover:not(:disabled) { border-color: var(--accent); background: #262b36; }
+  .secondary-btn:active:not(:disabled) { transform: translateY(1px); }
+  .secondary-btn:disabled { opacity: .5; cursor: not-allowed; }
+  .secondary-btn.accent-warning { border-color: #6b5230; color: #ffd28a; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 18px 0 6px; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  input[type="text"], select {
+    background: #0e1116; border: 1px solid var(--border); color: var(--text);
+    padding: 10px 12px; border-radius: 9px; font-size: 14px; outline: none; transition: border-color .2s;
+  }
+  input[type="text"]:focus, select:focus { border-color: var(--accent); }
+  button {
+    margin-top: 18px; width: 100%; padding: 13px 18px; font-size: 15px; font-weight: 600;
+    border: 0; border-radius: 11px; cursor: pointer; color: #0b0e12;
+    background: linear-gradient(180deg, #7ba3ff 0%, var(--accent) 100%); transition: transform .1s, filter .2s;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.08); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .models-section {
+    margin: 4px 0 14px; border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+    background: rgba(255,255,255,.02);
+  }
+  .models-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .secondary-btn.small { margin-top: 0; width: auto; padding: 8px 12px; font-size: 12px; }
+  .models-status { font-size: 13px; font-weight: 600; }
+  .models-status.ok { color: var(--accent-2); }
+  .models-status.missing { color: #ffd28a; }
+  .status {
+    margin-top: 20px; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: none;
+  }
+  .status.show { display: block; }
+  .status-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px; background: rgba(255,255,255,.03); border-bottom: 1px solid var(--border); }
+  .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.running { background: var(--accent); animation: pulse 1s infinite; }
+  .dot.done { background: var(--accent-2); }
+  .dot.error { background: var(--danger); }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+  .status-title { font-size: 14px; font-weight: 600; }
+  .log {
+    max-height: 200px; overflow-y: auto; padding: 12px 14px; font-family: "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 12px; line-height: 1.55; color: #b9c0cc; background: #0d1015;
+  }
+  .log .line { white-space: pre-wrap; word-break: break-all; }
+  .log .line:last-child { color: var(--text); }
+  .links { display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
+  .links a {
+    flex: 1; min-width: 140px; text-align: center; text-decoration: none; color: var(--text);
+    border: 1px solid var(--border); background: var(--panel-2); padding: 12px; border-radius: 10px; font-size: 13px;
+    transition: border-color .2s, background .2s;
+  }
+  .links a:hover { border-color: var(--accent); background: #262b36; }
+  .cleanup-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 18px; flex-wrap: wrap; }
+  .cleanup-btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); border-radius: 9px; cursor: pointer; color: var(--text);
+    background: var(--panel-2); transition: border-color .2s, background .2s, transform .1s;
+  }
+  .cleanup-btn:hover:not(:disabled) { border-color: var(--accent); background: #262b36; }
+  .cleanup-btn:active:not(:disabled) { transform: translateY(1px); }
+  .cleanup-btn:disabled { opacity: .5; cursor: not-allowed; }
+  .cleanup-result { font-size: 12px; color: var(--muted); }
+  .cleanup-result.ok { color: var(--accent-2); }
+  .cleanup-result.error { color: var(--danger); }
+  .footer { color: var(--muted); font-size: 11px; text-align: center; margin-top: 14px; line-height: 1.5; }
+  .error-text { color: var(--danger); font-size: 13px; padding: 0 14px 12px; }
+
+  /* --- advanced settings section --- */
+  .advanced-section {
+    margin: 12px 0; border: 1px solid var(--border); border-radius: 12px;
+    background: rgba(255,255,255,.02); overflow: hidden;
+  }
+  .advanced-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 14px; cursor: pointer; user-select: none;
+    background: rgba(255,255,255,.03);
+  }
+  .advanced-header:hover { background: rgba(255,255,255,.05); }
+  .advanced-title { font-size: 13px; font-weight: 600; color: var(--text); }
+  .advanced-toggle { font-size: 10px; color: var(--muted); transition: transform .2s; }
+  .advanced-content {
+    padding: 14px; border-top: 1px solid var(--border);
+  }
+  .advanced-content .row { margin: 0 0 12px; }
+  .advanced-content .row:last-child { margin-bottom: 0; }
+  .advanced-content label {
+    display: flex; align-items: center; gap: 8px; font-size: 13px;
+    color: var(--text); cursor: pointer; text-transform: none; letter-spacing: normal;
+  }
+  .advanced-content input[type="checkbox"] {
+    width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer;
+  }
+
+  /* --- download modal --- */
+  .modal-overlay {
+    position: fixed; inset: 0; z-index: 1000;
+    background: rgba(5, 7, 10, .72); backdrop-filter: blur(3px);
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .modal {
+    width: 100%; max-width: 480px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 16px;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, .6); overflow: hidden;
+    animation: modal-in .18s ease-out;
+  }
+  @keyframes modal-in {
+    from { opacity: 0; transform: translateY(12px) scale(.98); }
+    to   { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .modal-head {
+    display: flex; align-items: center; gap: 10px;
+    padding: 16px 18px; border-bottom: 1px solid var(--border);
+  }
+  .modal-title { flex: 1; font-size: 14px; font-weight: 600; color: var(--text); }
+  .modal-close {
+    border: none; background: none; color: var(--muted); font-size: 22px; line-height: 1;
+    cursor: pointer; padding: 0 4px; border-radius: 6px;
+  }
+  .modal-close:hover { color: var(--text); background: var(--panel-2); }
+  .modal-body { padding: 18px; }
+  .modal-progress-track {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 999px; overflow: hidden; height: 10px;
+  }
+  .modal-progress-bar {
+    height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-2));
+    transition: width .3s ease;
+  }
+  .modal-progress-row {
+    display: flex; justify-content: space-between; margin-top: 8px;
+    font-size: 12px; color: var(--text); font-family: ui-monospace, Menlo, monospace;
+  }
+  .modal-size { margin-top: 4px; font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+  .modal-log {
+    max-height: 160px; margin-top: 12px; border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .modal .error-text { padding: 10px 0 0; }
+
+  /* --- verify modal --- */
+  .verify-current {
+    margin-bottom: 12px; font-size: 13px; color: var(--text);
+    font-family: ui-monospace, Menlo, monospace;
+  }
+  .verify-result {
+    margin-top: 12px; padding: 12px 14px; border-radius: 10px;
+    font-size: 13px; line-height: 1.5;
+  }
+  .verify-result.ok {
+    background: rgba(123, 224, 163, .08); border: 1px solid rgba(123, 224, 163, .3);
+    color: var(--accent-2);
+  }
+  .verify-result.bad {
+    background: rgba(255, 123, 123, .08); border: 1px solid rgba(255, 123, 123, .3);
+    color: var(--danger);
+  }
+  .verify-result ul { margin: 6px 0 0; padding-left: 18px; }
+  .verify-result li { margin-top: 2px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>🎙️ Qwen3 Voice Translator</h1>
+    <p class="subtitle">Upload a video to translate its speech into Russian. The translated voice track is added as an additional audio track alongside the original.</p>
+
+    <div class="file-row">
+      <label class="file-btn" id="file-btn" for="file">🎬 Choose file</label>
+      <span class="file-name" id="file-name">no file selected</span>
+      <input type="file" id="file" accept="video/*,.mkv,.mp4,.mov,.webm">
+    </div>
+
+    <div class="models-section">
+      <div class="models-row">
+        <button id="check-models-btn" class="secondary-btn small" type="button">🔍 Check models</button>
+        <span id="models-status-text" class="models-status">{% if models_present %}✅ All models downloaded{% else %}⚠️ Models missing{% endif %}</span>
+      </div>
+      <button id="download-models-btn" class="secondary-btn accent-warning" type="button" {% if models_present %}style="display:none"{% endif %}>⬇️ Download all models</button>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="speaker">Speaker</label>
+        <select id="speaker">
+          <option value="Uncle_Fu" selected>Uncle_Fu</option>
+          <option value="Vivian">Vivian</option>
+          <option value="Serena">Serena</option>
+          <option value="Dylan">Dylan</option>
+          <option value="Eric">Eric</option>
+          <option value="Ryan">Ryan</option>
+          <option value="Aiden">Aiden</option>
+          <option value="Ono_Anna">Ono_Anna</option>
+          <option value="Sohee">Sohee</option>
+          <option value="Clone">Clone (copy voice tone from original)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="language">Target language</label>
+        <select id="language">
+          <option value="Russian" selected>Russian</option>
+          <option value="English">English</option>
+          <option value="Chinese">Chinese</option>
+          <option value="German">German</option>
+          <option value="French">French</option>
+          <option value="Italian">Italian</option>
+          <option value="Japanese">Japanese</option>
+          <option value="Korean">Korean</option>
+          <option value="Portuguese">Portuguese</option>
+          <option value="Spanish">Spanish</option>
+        </select>
+      </div>
+    </div>
+    <div class="row">
+      <div class="field">
+        <label for="translate_model">Translation model</label>
+        <select id="translate_model">
+          <option value="" selected>Default (Qwen3-4B)</option>
+        </select>
+        <div id="model-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
+          <span id="model-status-txt">Model: Default (auto)</span>
+        </div>
+        <button id="download-model-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
+      </div>
+      <div class="field">
+        <label for="chunk_size">Chunk size (chars) — smaller = finer timing</label>
+        <input type="text" id="chunk_size" value="150" inputmode="numeric">
+      </div>
+    </div>
+
+    <div class="field">
+      <label>
+        <input type="checkbox" id="embed-subtitles"> 📝 Embed subtitles into video file
+      </label>
+    </div>
+
+    <div class="field">
+      <label for="original_volume">🎚️ Original volume — source audio mixed under the translation
+        (<span id="original-volume-value">30</span>%)</label>
+      <input type="range" id="original_volume" min="0" max="100" step="1" value="30"
+             style="width: 100%; accent-color: var(--accent);"
+             oninput="document.getElementById('original-volume-value').textContent = this.value">
+    </div>
+
+    <div class="advanced-section">
+      <div class="advanced-header" onclick="toggleAdvanced()">
+        <span class="advanced-title">⚙️ Advanced settings</span>
+        <span class="advanced-toggle" id="advanced-toggle">▶</span>
+      </div>
+      <div class="advanced-content" id="advanced-content" style="display:none">
+        <div class="row">
+          <div class="field">
+            <label>
+              <input type="checkbox" id="no_qa"> Skip QA verification (faster)
+            </label>
+          </div>
+          <div class="field">
+            <label>
+              <input type="checkbox" id="no_phrase_level"> Disable phrase-level synthesis
+            </label>
+          </div>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label>
+              <input type="checkbox" id="no_align"> Disable aligner-based timing (use proportional)
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <button id="translate-btn" disabled>Translate</button>
+
+    <div class="status" id="status">
+      <div class="status-head">
+        <span class="dot" id="dot"></span>
+        <span class="status-title" id="status-title">Queued</span>
+      </div>
+      <div class="log" id="log"></div>
+      <div class="error-text" id="error-text" style="display:none"></div>
+    </div>
+
+    <div class="links" id="links" style="display:none">
+      <a id="dl-video" href="#" download>⬇️ Download translated video</a>
+      <a id="dl-timestamps" href="#" download>📄 Download timestamps</a>
+      <a id="dl-subtitles" href="#" download style="display:none">📝 Download subtitles</a>
+    </div>
+
+    <div class="cleanup-row">
+      <button id="cleanup-btn" class="cleanup-btn" type="button">🧹 Clean up temp files</button>
+      <span id="cleanup-result" class="cleanup-result"></span>
+    </div>
+    <div class="footer">Runs locally on your machine — nothing is uploaded anywhere.</div>
+  </div>
+
+  <div class="modal-overlay" id="download-modal" style="display:none">
+    <div class="modal">
+      <div class="modal-head">
+        <span class="dot" id="modal-dot"></span>
+        <span class="modal-title" id="modal-title">Downloading…</span>
+        <button class="modal-close" id="modal-close" type="button" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-progress-track">
+          <div class="modal-progress-bar" id="modal-progress-bar"></div>
+        </div>
+        <div class="modal-progress-row">
+          <span id="modal-progress-text">0%</span>
+          <span id="modal-speed"></span>
+        </div>
+        <div class="modal-size" id="modal-size"></div>
+        <div class="log modal-log" id="modal-log"></div>
+        <div class="error-text" id="modal-error" style="display:none"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="verify-modal" style="display:none">
+    <div class="modal">
+      <div class="modal-head">
+        <span class="dot" id="verify-dot"></span>
+        <span class="modal-title" id="verify-title">Verifying models…</span>
+        <button class="modal-close" id="verify-close" type="button" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="verify-current" id="verify-current"></div>
+        <div class="log modal-log" id="verify-log" style="max-height: 220px;"></div>
+        <div class="verify-result" id="verify-result" style="display:none"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const fileBtn = document.getElementById('file-btn');
+  const fileInput = document.getElementById('file');
+  const fileName = document.getElementById('file-name');
+  const btn = document.getElementById('translate-btn');
+  const statusEl = document.getElementById('status');
+  const dot = document.getElementById('dot');
+  const statusTitle = document.getElementById('status-title');
+  const logEl = document.getElementById('log');
+  const errorText = document.getElementById('error-text');
+  const linksEl = document.getElementById('links');
+  const dlVideo = document.getElementById('dl-video');
+  const dlTimestamps = document.getElementById('dl-timestamps');
+
+  const downloadBtn = document.getElementById('download-models-btn');
+  const checkBtn = document.getElementById('check-models-btn');
+  const modelsStatusText = document.getElementById('models-status-text');
+  const downloadModelBtn = document.getElementById('download-model-btn');
+
+  let polling = null;
+  let currentJobId = null;
+  let downloadPolling = null;
+  let downloadJobId = null;
+
+  function setFile(file) {
+    if (!file) return;
+    fileName.textContent = file.name;
+    fileBtn.classList.add('has-file');
+    btn.disabled = false;
+    // stash the File object on the input for the form submission
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    fileInput.files = dt.files;
+  }
+
+  // Click on the compact button triggers the hidden file input.
+  fileBtn.addEventListener('click', (e) => { e.preventDefault(); fileInput.click(); });
+  fileInput.addEventListener('change', (e) => setFile(e.target.files[0]));
+
+  // Drag-and-drop onto the card (bonus).
+  const card = document.querySelector('.card');
+  ['dragover', 'dragenter'].forEach(ev => card.addEventListener(ev, (e) => { e.preventDefault(); card.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(ev => card.addEventListener(ev, () => card.classList.remove('drag')));
+  card.addEventListener('drop', (e) => {
+    e.preventDefault();
+    card.classList.remove('drag');
+    const file = e.dataTransfer.files[0];
+    if (file) setFile(file);
+  });
+
+  function showDownloadBtn(show) {
+    downloadBtn.style.display = show ? 'block' : 'none';
+  }
+
+  function setModelsStatus(present, missing) {
+    if (present) {
+      modelsStatusText.className = 'models-status ok';
+      modelsStatusText.textContent = '✅ All models downloaded';
+      showDownloadBtn(false);
+    } else {
+      const n = (missing || []).length;
+      modelsStatusText.className = 'models-status missing';
+      modelsStatusText.textContent = `⚠️ ${n} model${n === 1 ? '' : 's'} missing`;
+      showDownloadBtn(true);
+    }
+  }
+
+  // --- model verification (size + checksum) ----------------------------------
+
+  function openVerifyModal() {
+    const modal = document.getElementById('verify-modal');
+    const result = document.getElementById('verify-result');
+    const log = document.getElementById('verify-log');
+    const current = document.getElementById('verify-current');
+    if (result) { result.style.display = 'none'; result.innerHTML = ''; }
+    if (log) log.innerHTML = '';
+    if (current) current.textContent = '';
+    if (modal) modal.style.display = 'flex';
+  }
+
+  function closeVerifyModal() {
+    const modal = document.getElementById('verify-modal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  function setVerifyDot(kind) {
+    const dot = document.getElementById('verify-dot');
+    if (dot) dot.className = 'dot ' + kind;
+  }
+
+  function setVerifyTitle(text) {
+    const t = document.getElementById('verify-title');
+    if (t) t.textContent = text;
+  }
+
+  function renderVerifyLog(lines) {
+    const log = document.getElementById('verify-log');
+    if (!log) return;
+    log.innerHTML = '';
+    (lines || []).forEach(line => {
+      const div = document.createElement('div');
+      div.className = 'line';
+      div.textContent = line;
+      log.appendChild(div);
+    });
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function showVerifyResult(modelName, issues) {
+    const result = document.getElementById('verify-result');
+    if (!result) return;
+    const badge = document.getElementById('verify-badge');
+    const text = document.getElementById('verify-result-text');
+
+    let cls = 'ok';
+    let html = '';
+    if (issues && issues.length) {
+      const files = issues.map((i) => i.file).join(', ');
+      cls = 'bad';
+      html += `The following files have problems:<ul>`;
+      for (const i of issues) {
+        html += `<li><code>${i.reason === 'missing' ? i.file : i.file + ' (' + i.reason + ')'}</code></li>`;
+      }
+      html += `</ul>`;
+    }
+    if (html) {
+      html += 'Re-download the model or delete it and try again.';
+    }
+    result.className = 'verify-result ' + cls;
+    result.style.display = 'block';
+    result.innerHTML = html;
+  }
+
+  // Poll a verification job's status.
+  async function pollVerify(jobId) {
+    try {
+      const res = await fetch('/models/verify/status/' + jobId);
+      const data = await res.json();
+      if (data.status === 'queued' || data.status === 'running') {
+        const lines = data.log || [];
+        renderVerifyLog(lines);
+        let current = '';
+        for (const line of lines) {
+          if (line.startsWith('[verify] ')) current = line.replace('[verify] ', '');
+        }
+        const cur = document.getElementById('verify-current');
+        if (cur) cur.textContent = current ? `Verifying ${current}…` : 'Verifying…';
+        verifyPolling = setTimeout(() => pollVerify(jobId), 1500);
+      } else if (data.status === 'done') {
+        renderVerifyLog(data.log || []);
+        const cur = document.getElementById('verify-current');
+        if (cur) cur.textContent = 'Verification complete';
+        setVerifyDot('done');
+        setVerifyTitle('Verification complete');
+        showVerifySummary(data.results || {});
+        checkBtn.disabled = false;
+        checkBtn.textContent = '🔍 Check models';
+      } else if (data.status === 'error') {
+        renderVerifyLog(data.log || []);
+        const cur = document.getElementById('verify-current');
+        if (cur) cur.textContent = 'Verification failed';
+        setVerifyDot('error');
+        setVerifyTitle('Verification failed');
+        const result = document.getElementById('verify-result');
+        if (result) {
+          result.className = 'verify-result bad';
+          result.style.display = 'block';
+          result.textContent = data.error || 'Verification failed';
+        }
+        checkBtn.disabled = false;
+        checkBtn.textContent = '🔍 Check models';
+      }
+    } catch (err) {
+      const cur = document.getElementById('verify-current');
+      if (cur) cur.textContent = 'Connection error';
+      setVerifyDot('error');
+      setVerifyTitle('Connection error');
+    }
+  }
+
+  let verifyPolling = null;
+
+  function showVerifySummary(results) {
+    const models = Object.keys(results || {});
+    let ok = 0, bad = 0, totalFiles = 0, totalIssues = 0;
+    const allIssues = [];
+    for (const name of models) {
+      const r = results[name];
+      const files = r.files_checked || 0;
+      const issues = r.issues || [];
+      totalFiles += files;
+      totalIssues += issues.length;
+      if (issues.length) {
+        const fn = issues[0];
+        allIssues.push(`${name}: ${fn.file} (${fn.reason})`);
+        if (fn.reason === 'missing') bad++;
+        else bad++; // any other issue is also a problem
+      } else {
+        ok++;
+      }
+    }
+    const result = document.getElementById('verify-result');
+    if (!result) return;
+    let cls = 'ok', head;
+    if (bad === 0 && ok === 0) {
+      head = 'No models found';
+    } else if (bad === 0) {
+      head = `<strong>✓ All models verified</strong> — ${totalFiles} files with correct sizes and checksums`;
+    } else {
+      cls = 'bad';
+      head = `<strong>✗ ${bad} model${bad === 1 ? '' : 's'} have problems</strong>`;
+    }
+    let html = `<div>${head}</div>`;
+    if (allIssues.length) {
+      html += '<ul>';
+      for (const msg of allIssues.slice(0, 10)) {
+        html += `<li>${msg}</li>`;
+      }
+      if (allIssues.length > 10) html += `<li>… and ${allIssues.length - 10} more</li>`;
+      html += '</ul>';
+    }
+    result.className = 'verify-result ' + cls;
+    result.style.display = 'block';
+    result.innerHTML = html;
+  }
+
+  async function checkModels() {
+    checkBtn.disabled = true;
+    checkBtn.textContent = 'Checking…';
+    openVerifyModal();
+    setVerifyDot('running');
+    setVerifyTitle('Verifying models…');
+    const cur = document.getElementById('verify-current');
+    if (cur) cur.textContent = 'Starting…';
+
+    try {
+      const res = await fetch('/models/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const result = document.getElementById('verify-result');
+        if (result) {
+          result.className = 'verify-result bad';
+          result.style.display = 'block';
+          result.textContent = data.error || 'Verification failed';
+        }
+        setVerifyDot('error');
+        setVerifyTitle('Verification failed');
+        checkBtn.disabled = false;
+        checkBtn.textContent = '🔍 Check models';
+        return;
+      }
+      if (verifyPolling) clearTimeout(verifyPolling);
+      pollVerify(data.job_id);
+    } catch (err) {
+      const result = document.getElementById('verify-result');
+      if (result) {
+        result.className = 'verify-result bad';
+        result.style.display = 'block';
+        result.textContent = String(err);
+      }
+      setVerifyDot('error');
+      setVerifyTitle('Connection error');
+      checkBtn.disabled = false;
+      checkBtn.textContent = '🔍 Check models';
+    }
+  }
+
+  if (checkBtn) checkBtn.addEventListener('click', checkModels);
+  const verifyCloseBtn = document.getElementById('verify-close');
+  if (verifyCloseBtn) verifyCloseBtn.addEventListener('click', closeVerifyModal);
+  const verifyOverlay = document.getElementById('verify-modal');
+  if (verifyOverlay) verifyOverlay.addEventListener('click', (e) => {
+    if (e.target === verifyOverlay) closeVerifyModal();
+  });
+
+  // Load available translation models into the dropdown.
+  function modelOptionText(m) {
+    if (m.downloaded) return m.label + ' (downloaded)';
+    if (m.downloading) {
+      const pct = m.percent || 0;
+      return m.label + (pct > 0 ? ` (downloading ${pct}%)` : ' (downloading…)');
+    }
+    return m.label + ' (download)';
+  }
+
+  // Refresh the text of every option in the dropdown from the cached model list.
+  function updateModelOptions() {
+    const sel = document.getElementById('translate_model');
+    if (!sel) return;
+    const models = window._translationModels || [];
+    for (const opt of sel.options) {
+      if (!opt.value) continue; // skip the "Default" option
+      const m = models.find((x) => x.name === opt.value);
+      if (m) opt.textContent = modelOptionText(m);
+    }
+  }
+
+  // Re-fetch the model list and refresh the dropdown labels in place
+  // (without rebuilding the dropdown, so the selection is preserved).
+  async function refreshDownloadStates() {
+    try {
+      const res = await fetch('/translation-models');
+      const data = await res.json();
+      window._translationModels = data.models || [];
+      updateModelOptions();
+      updateSelectedModelActions();
+    } catch (_) {}
+  }
+
+  // While any model is downloading, keep the dropdown labels up to date.
+  let stateRefreshTimer = null;
+  function scheduleStateRefresh() {
+    if (stateRefreshTimer) clearTimeout(stateRefreshTimer);
+    const models = window._translationModels || [];
+    if (models.some((m) => m.downloading)) {
+      stateRefreshTimer = setTimeout(async () => {
+        await refreshDownloadStates();
+        scheduleStateRefresh();
+      }, 3000);
+    }
+  }
+
+  async function loadTranslationModels() {
+    try {
+      const res = await fetch('/translation-models');
+      const data = await res.json();
+      window._translationModels = data.models || [];
+      const sel = document.getElementById('translate_model');
+      const prevValue = sel.value;
+      const defaultOption = sel.querySelector('option[value=""]');
+      const defaultText = defaultOption ? defaultOption.textContent : 'Loading…';
+      sel.innerHTML = '';
+      const defaultOpt = document.createElement('option');
+      defaultOpt.value = '';
+      defaultOpt.textContent = defaultText;
+      sel.appendChild(defaultOpt);
+      (data.models || []).forEach(m => {
+        const opt = document.createElement('option');
+        opt.value = m.name;
+        opt.textContent = modelOptionText(m);
+        sel.appendChild(opt);
+      });
+      // Restore the previous selection if that option still exists.
+      if (prevValue && [...sel.options].some((o) => o.value === prevValue)) {
+        sel.value = prevValue;
+      } else if (sel.value !== '') {
+        sel.value = '';
+      }
+      sel.addEventListener('change', () => {
+        const btn = document.getElementById('translate-btn');
+        if (btn) btn.disabled = !fileInput.files || !fileInput.files[0];
+        updateSelectedModelActions();
+      });
+      // Set the initial visibility of the download button based on the default selection.
+      updateSelectedModelActions();
+      scheduleStateRefresh();
+    } catch (err) {
+      console.warn('Could not load translation models:', err);
+      const sel = document.getElementById('translate_model');
+      if (sel) {
+        sel.innerHTML = '<option value="">Default</option>';
+      }
+    }
+  }
+
+  function selectedTranslationModel() {
+    const sel = document.getElementById('translate_model');
+    return sel ? sel.value : '';
+  }
+
+  function selectedModelIsDownloaded() {
+    const name = selectedTranslationModel();
+    if (!name) return true; // default model is already present on disk
+    const m = (window._translationModels || []).find((x) => x.name === name);
+    return !!(m && m.downloaded);
+  }
+
+  // Show/hide the download button for the selected model.
+  function updateSelectedModelActions() {
+    const sel = document.getElementById('translate_model');
+    const btn = document.getElementById('download-model-btn');
+    const statusTxt = document.getElementById('model-status-txt');
+    if (!sel || !btn || !statusTxt) return;
+
+    const name = sel.value;
+    const models = window._translationModels || [];
+    const m = models.find((x) => x.name === name);
+    const downloaded = !!(m && m.downloaded);
+    const downloading = !!(m && m.downloading);
+    const pct = (m && m.percent) || 0;
+
+    let text = 'Model: ';
+    if (!name) {
+      text += 'Default (auto)';
+    } else if (downloading) {
+      text += `${m.label} (downloading ${pct}%)`;
+    } else if (downloaded) {
+      text += `${m.label} (downloaded)`;
+    } else {
+      text += `${m ? m.label : name} (not downloaded)`;
+    }
+    statusTxt.textContent = text;
+
+    if (downloading) {
+      btn.style.display = 'inline-block';
+      btn.textContent = `Downloading ${pct}%`;
+      btn.disabled = true;
+    } else {
+      btn.style.display = name && !downloaded ? 'inline-block' : 'none';
+      btn.textContent = '⬇ Download model';
+      btn.disabled = false;
+    }
+  }
+
+  // --- download modal -------------------------------------------------------
+
+  function formatSize(bytes) {
+    if (!bytes || bytes <= 0) return '0 B';
+    if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+    if (bytes >= 1024) return (bytes / 1024).toFixed(2) + ' KB';
+    return bytes + ' B';
+  }
+
+  function formatSpeed(bytesPerSec) {
+    if (!bytesPerSec || bytesPerSec <= 0) return '';
+    if (bytesPerSec >= 1024 * 1024 * 1024) return (bytesPerSec / (1024 * 1024 * 1024)).toFixed(2) + ' GB/s';
+    if (bytesPerSec >= 1024 * 1024) return (bytesPerSec / (1024 * 1024)).toFixed(2) + ' MB/s';
+    if (bytesPerSec >= 1024) return (bytesPerSec / 1024).toFixed(2) + ' KB/s';
+    return bytesPerSec.toFixed(0) + ' B/s';
+  }
+
+  function openDownloadModal(modelName) {
+    const modal = document.getElementById('download-modal');
+    const title = document.getElementById('modal-title');
+    const err = document.getElementById('modal-error');
+    if (title) title.textContent = `Downloading ${modelName}…`;
+    if (err) { err.style.display = 'none'; err.textContent = ''; }
+    const log = document.getElementById('modal-log');
+    if (log) log.innerHTML = '';
+    updateModalProgress(0, '', '');
+    if (modal) modal.style.display = 'flex';
+  }
+
+  function closeDownloadModal() {
+    const modal = document.getElementById('download-modal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  function updateModalProgress(percent, sizeStr, speedStr) {
+    const bar = document.getElementById('modal-progress-bar');
+    const txt = document.getElementById('modal-progress-text');
+    const speed = document.getElementById('modal-speed');
+    const size = document.getElementById('modal-size');
+    if (bar) bar.style.width = Math.min(100, Math.max(0, percent)) + '%';
+    if (txt) txt.textContent = (percent ? Math.round(percent) + '%' : '0%');
+    if (speed) speed.textContent = speedStr || '';
+    if (size) size.textContent = sizeStr || '';
+  }
+
+  function renderModalLog(lines) {
+    const log = document.getElementById('modal-log');
+    if (!log) return;
+    log.innerHTML = '';
+    (lines || []).forEach(line => {
+      const div = document.createElement('div');
+      div.className = 'line';
+      div.textContent = line;
+      log.appendChild(div);
+    });
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function setModalDone(ok, title) {
+    const dot = document.getElementById('modal-dot');
+    const titleEl = document.getElementById('modal-title');
+    if (dot) dot.className = 'dot ' + (ok ? 'done' : 'error');
+    if (titleEl) titleEl.textContent = title;
+  }
+
+  // Poll a download job's status, updating the modal and the dropdown labels.
+  async function pollModelDownload(jobId, modelName) {
+    try {
+      const res = await fetch('/download-models/status/' + jobId);
+      const data = await res.json();
+      // Reflect the in-flight state in the cached model list and dropdown.
+      const m = (window._translationModels || []).find((x) => x.name === modelName);
+      if (m) {
+        m.downloading = data.status === 'running' || data.status === 'queued';
+        m.percent = data.percent || 0;
+      }
+      updateModelOptions();
+      updateSelectedModelActions();
+      if (data.status === 'running' || data.status === 'queued') {
+        const pct = data.percent || 0;
+        const sizeStr = data.total > 0
+          ? `${formatSize(data.downloaded)} / ${formatSize(data.total)}`
+          : formatSize(data.downloaded);
+        const speedStr = data.speed ? `${formatSpeed(data.speed)}` : '';
+        updateModalProgress(pct, sizeStr, speedStr);
+        renderModalLog(data.log);
+        modelDownloadPolling = setTimeout(() => pollModelDownload(jobId, modelName), 1500);
+      } else if (data.status === 'done') {
+        updateModalProgress(100, '', '');
+        renderModalLog(data.log);
+        setModalDone(true, 'Download complete');
+        const btn = document.getElementById('download-model-btn');
+        if (btn) { btn.disabled = false; btn.textContent = 'Re-download model'; }
+        await refreshDownloadStates();
+        loadTranslationModels();
+      } else if (data.status === 'error') {
+        renderModalLog(data.log);
+        setModalDone(false, 'Download failed');
+        const err = document.getElementById('modal-error');
+        if (err) {
+          err.textContent = data.error || 'Download failed';
+          err.style.display = 'block';
+        }
+        const btn = document.getElementById('download-model-btn');
+        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+        await refreshDownloadStates();
+      }
+    } catch (err) {
+      const errEl = document.getElementById('modal-error');
+      if (errEl) {
+        errEl.textContent = String(err);
+        errEl.style.display = 'block';
+      }
+      setModalDone(false, 'Connection error');
+    }
+  }
+
+  let modelDownloadPolling = null;
+
+  async function startSelectedModelDownload() {
+    const name = selectedTranslationModel();
+    if (!name) return;
+    const btn = document.getElementById('download-model-btn');
+    if (btn) btn.disabled = true;
+    openDownloadModal(name);
+
+    try {
+      const res = await fetch('/download-models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ models: [name] }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const err = document.getElementById('modal-error');
+        if (err) {
+          err.textContent = data.error || 'Failed to start download';
+          err.style.display = 'block';
+        }
+        setModalDone(false, 'Failed to start download');
+        if (btn) btn.disabled = false;
+        return;
+      }
+      if (modelDownloadPolling) clearTimeout(modelDownloadPolling);
+      pollModelDownload(data.job_id, name);
+    } catch (err) {
+      const errEl = document.getElementById('modal-error');
+      if (errEl) {
+        errEl.textContent = String(err);
+        errEl.style.display = 'block';
+      }
+      setModalDone(false, 'Connection error');
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  const modalCloseBtn = document.getElementById('modal-close');
+  if (modalCloseBtn) modalCloseBtn.addEventListener('click', closeDownloadModal);
+  const modalOverlay = document.getElementById('download-modal');
+  if (modalOverlay) modalOverlay.addEventListener('click', (e) => {
+    if (e.target === modalOverlay) closeDownloadModal();
+  });
+
+  if (downloadBtn) downloadBtn.addEventListener('click', async () => {
+    downloadBtn.disabled = true;
+    downloadBtn.textContent = 'Downloading…';
+    openDownloadModal('all models');
+
+    try {
+      const res = await fetch('/download-models', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        const err = document.getElementById('modal-error');
+        if (err) {
+          err.textContent = data.error || 'Failed to start download';
+          err.style.display = 'block';
+        }
+        setModalDone(false, 'Failed to start download');
+        downloadBtn.disabled = false;
+        downloadBtn.textContent = '⬇️ Download all models';
+        return;
+      }
+      downloadJobId = data.job_id;
+      pollAllModelsDownload(data.job_id);
+    } catch (err) {
+      const errEl = document.getElementById('modal-error');
+      if (errEl) {
+        errEl.textContent = String(err);
+        errEl.style.display = 'block';
+      }
+      setModalDone(false, 'Connection error');
+      downloadBtn.disabled = false;
+      downloadBtn.textContent = '⬇️ Download all models';
+    }
+  });
+
+  // Poll an "all models" download job (used by the Download all models button).
+  async function pollAllModelsDownload(jobId) {
+    try {
+      const res = await fetch('/download-models/status/' + jobId);
+      const data = await res.json();
+      // Keep the dropdown labels in sync with the job's per-model state.
+      await refreshDownloadStates();
+      if (data.status === 'running' || data.status === 'queued') {
+        const pct = data.percent || 0;
+        const sizeStr = data.total > 0
+          ? `${formatSize(data.downloaded)} / ${formatSize(data.total)}`
+          : formatSize(data.downloaded);
+        const speedStr = data.speed ? `${formatSpeed(data.speed)}` : '';
+        updateModalProgress(pct, sizeStr, speedStr);
+        renderModalLog(data.log);
+        downloadPolling = setTimeout(() => pollAllModelsDownload(jobId), 1500);
+      } else if (data.status === 'done') {
+        updateModalProgress(100, '', '');
+        renderModalLog(data.log);
+        setModalDone(true, 'Models downloaded');
+        downloadBtn.disabled = false;
+        downloadBtn.textContent = 'Models downloaded ✓';
+        // Refresh the check status so the UI reflects the success.
+        checkModels();
+      } else if (data.status === 'error') {
+        renderModalLog(data.log);
+        setModalDone(false, 'Download failed');
+        const err = document.getElementById('modal-error');
+        if (err) {
+          err.textContent = data.error || 'Download failed';
+          err.style.display = 'block';
+        }
+        downloadBtn.disabled = false;
+        downloadBtn.textContent = '⬇️ Download all models';
+      }
+    } catch (err) {
+      const errEl = document.getElementById('modal-error');
+      if (errEl) {
+        errEl.textContent = String(err);
+        errEl.style.display = 'block';
+      }
+      setModalDone(false, 'Connection error');
+      downloadBtn.disabled = false;
+      downloadBtn.textContent = '⬇️ Download all models';
+    }
+  }
+
+  if (downloadModelBtn) downloadModelBtn.addEventListener('click', () => {
+    const name = selectedTranslationModel();
+    if (!name) return;
+    startSelectedModelDownload();
+  });
+
+  const cleanupBtn = document.getElementById('cleanup-btn');
+  const cleanupResult = document.getElementById('cleanup-result');
+
+  if (cleanupBtn) cleanupBtn.addEventListener('click', async () => {
+    const ok = window.confirm('Remove all temporary files created by the UI and pipeline?\n\nNote: any output you have not yet downloaded will be lost.');
+    if (!ok) return;
+    cleanupBtn.disabled = true;
+    cleanupResult.className = 'cleanup-result';
+    cleanupResult.textContent = 'Cleaning up…';
+    try {
+      const res = await fetch('/cleanup', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        const n = data.removed || 0;
+        if (n === 0) {
+          cleanupResult.className = 'cleanup-result ok';
+          cleanupResult.textContent = 'Nothing to clean up';
+        } else {
+          cleanupResult.className = 'cleanup-result ok';
+          cleanupResult.textContent = `Removed ${n} temp folder${n === 1 ? '' : 's'}`;
+        }
+        // Clear the download links since the temp files are gone.
+        linksEl.style.display = 'none';
+      } else {
+        cleanupResult.className = 'cleanup-result error';
+        cleanupResult.textContent = data.error || 'Cleanup failed';
+      }
+    } catch (err) {
+      cleanupResult.className = 'cleanup-result error';
+      cleanupResult.textContent = 'Connection error';
+    } finally {
+      cleanupBtn.disabled = false;
+    }
+  });
+
+  function setStatus(kind, title) {
+    statusEl.classList.add('show');
+    dot.className = 'dot ' + kind;
+    statusTitle.textContent = title;
+  }
+
+  function renderLog(lines) {
+    logEl.innerHTML = '';
+    (lines || []).forEach(line => {
+      const div = document.createElement('div');
+      div.className = 'line';
+      div.textContent = line;
+      logEl.appendChild(div);
+    });
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  async function poll(jobId) {
+    if (currentJobId !== jobId) return;
+    try {
+      const res = await fetch('/status/' + jobId);
+      const data = await res.json();
+      if (currentJobId !== jobId) return;
+
+      if (data.status === 'running' || data.status === 'queued') {
+        setStatus('running', data.status === 'queued' ? 'Queued' : 'Translating…');
+        renderLog(data.log);
+        polling = setTimeout(() => poll(jobId), 1200);
+      } else if (data.status === 'done') {
+        setStatus('done', 'Done — download your translated video');
+        renderLog(data.log);
+        errorText.style.display = 'none';
+        linksEl.style.display = 'flex';
+        dlVideo.href = '/download/' + jobId;
+        dlTimestamps.href = '/download-timestamps/' + jobId;
+        // Show subtitle download if available
+        const dlSubtitles = document.getElementById('dl-subtitles');
+        dlSubtitles.style.display = 'block';
+        dlSubtitles.href = '/download-subtitles/' + jobId;
+        btn.disabled = false;
+        btn.textContent = 'Translate';
+      } else if (data.status === 'error') {
+        setStatus('error', 'Failed');
+        renderLog(data.log);
+        errorText.textContent = data.error || 'Unknown error';
+        errorText.style.display = 'block';
+        linksEl.style.display = 'none';
+        btn.disabled = false;
+        btn.textContent = 'Translate';
+      }
+    } catch (err) {
+      setStatus('error', 'Connection error');
+      errorText.textContent = String(err);
+      errorText.style.display = 'block';
+      btn.disabled = false;
+      btn.textContent = 'Translate';
+    }
+  }
+
+  btn.addEventListener('click', async () => {
+    const file = fileInput.files[0];
+    if (!file) return;
+
+    if (polling) clearTimeout(polling);
+    linksEl.style.display = 'none';
+    const dlSubtitlesReset = document.getElementById('dl-subtitles');
+    if (dlSubtitlesReset) dlSubtitlesReset.style.display = 'none';
+    errorText.style.display = 'none';
+    logEl.innerHTML = '';
+    setStatus('running', 'Uploading…');
+    btn.disabled = true;
+    btn.textContent = 'Translating…';
+
+    const form = new FormData();
+    form.append('video', file);
+    form.append('speaker', document.getElementById('speaker').value);
+    form.append('language', document.getElementById('language').value.trim() || 'Russian');
+    form.append('chunk_size', document.getElementById('chunk_size').value.trim() || '150');
+    const translateModel = document.getElementById('translate_model').value;
+    if (translateModel) form.append('translate_model', translateModel);
+    form.append('embed_subtitles', document.getElementById('embed-subtitles').checked);
+    form.append('original_volume', document.getElementById('original_volume').value);
+    form.append('no_qa', document.getElementById('no_qa').checked);
+    form.append('no_phrase_level', document.getElementById('no_phrase_level').checked);
+    form.append('no_align', document.getElementById('no_align').checked);
+
+    try {
+      const res = await fetch('/translate', { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatus('error', 'Failed');
+        errorText.textContent = data.error || ('HTTP ' + res.status);
+        errorText.style.display = 'block';
+        btn.disabled = false;
+        btn.textContent = 'Translate';
+        return;
+      }
+      currentJobId = data.job_id;
+      setStatus('running', 'Queued');
+      poll(data.job_id);
+    } catch (err) {
+      setStatus('error', 'Upload failed');
+      errorText.textContent = String(err);
+      errorText.style.display = 'block';
+      btn.disabled = false;
+      btn.textContent = 'Translate';
+    }
+  });
+
+  function toggleAdvanced() {
+    const content = document.getElementById('advanced-content');
+    const toggle = document.getElementById('advanced-toggle');
+    if (!content || !toggle) return;
+    const isOpen = content.style.display !== 'none';
+    content.style.display = isOpen ? 'none' : 'block';
+    toggle.textContent = isOpen ? '▶' : '▼';
+  }
+
+  // Initialize translation model dropdown on page load.
+  loadTranslationModels();
+</script>
+</body>
+</html>

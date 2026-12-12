@@ -1,0 +1,71 @@
+# Qwen3 Voice Translator — Flask web UI
+#
+# The UI is served by app.py (Flask) on http://127.0.0.1:5000/.
+# run_ui.sh is a thin wrapper that starts the same server and opens a browser.
+
+VENV    := .venv
+PY      := $(VENV)/bin/python
+PIP     := $(VENV)/bin/pip
+
+.PHONY: all install install-python run ui stop test test-models clean cleanup help
+
+# Default target
+all: install
+
+# Create the virtual environment and install Python dependencies.
+# qwen-asr and qwen-tts pin conflicting transformers versions, so they are
+# installed with --no-deps and the shared deps are pinned manually (see README).
+install: | $(VENV)/bin/activate
+	$(PIP) install -U pip
+	$(PIP) install --no-deps qwen-asr==0.0.6 qwen-tts==0.1.1
+	$(PIP) install -r requirements.txt
+
+$(VENV)/bin/activate:
+	python3 -m venv $(VENV)
+
+# Install/refresh Python dependencies only (assumes .venv already exists).
+install-python:
+	$(PIP) install -r requirements.txt
+
+# Run the web UI (starts the Flask server and opens a browser).
+run ui:
+	./run_ui.sh
+
+# Stop the web UI if it is running.
+stop:
+	./stop_ui.sh
+
+# Run the test media through the pipeline (smoke test).
+test:
+	$(PY) pipeline.py tests/test_input.mkv --output tests/outputs/test_output.mkv
+
+# Check every translation model downloaded into models/ (structure + a short
+# generate per model); each model's results go to tests/outputs/<name>.*
+# (equivalently: ./run_tests.sh [args])
+test-models:
+	$(PY) tests/test_translation_models.py
+
+# Remove build artifacts and caches.
+clean:
+	rm -rf $(VENV) .pytest_cache
+	find . -type d -name '__pycache__' -prune -exec rm -rf {} +
+
+# Clean temp files created by the UI and the pipeline.
+cleanup:
+	$(PY) -c "import shutil, tempfile, os; [shutil.rmtree(os.path.join(tempfile.gettempdir(), d)) for d in os.listdir(tempfile.gettempdir()) if d.startswith('qwen3_')]"
+
+# Help
+help:
+	@echo "Qwen3 Voice Translator — Makefile"
+	@echo ""
+	@echo "Targets:"
+	@echo "  install        Create .venv and install Python dependencies"
+	@echo "  install-python  Install/refresh Python dependencies (venv must exist)"
+	@echo "  run | ui       Start the web UI (http://127.0.0.1:5000/)"
+	@echo "  stop            Stop the web UI if it is running"
+	@echo "  test            Run the pipeline on the bundled test media"
+	@echo "  test-models     Test every downloaded translation model (structure + generate)"
+	@echo "  clean           Remove the virtualenv and caches"
+	@echo "  cleanup         Clean temp files created by the UI and pipeline"
+	@echo ""
+	@echo "Note: ffmpeg and ffprobe must be on PATH (brew install ffmpeg)."

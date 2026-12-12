@@ -1,0 +1,40 @@
+# Qwen3-ASR-TSS pipeline — pinned dependency set (Python 3.12, Apple Silicon)
+# Install: pip install -r requirements.txt
+# NOTE: qwen-tts pins transformers==4.57.3 but works with 4.57.6 (verified).
+# The requirements below are installed with --no-deps first for the two qwen packages,
+# then this file is used for everything else. See README for details.
+
+# Core ML / frameworks
+torch==2.15.0
+transformers==4.57.6
+accelerate==1.12.0
+safetensors==0.8.0
+tokenizers==0.22.2
+numpy==2.5.5
+
+# ASR / TTS / NLP
+qwen-asr==0.0.6
+qwen-tts==0.1.1
+qwen-omni-utils==0.0.9
+librosa==1.0.1
+soundfile==0.14.0
+torchaudio==2.11.1
+onnxruntime==1.32.0
+einops==0.8.2
+soxr==1.2.0
+scikit-learn==1.9.1
+scipy==1.18.1
+numba==0.68.1
+llvmlite==0.50.0
+nagisa==0.2.11
+soynlp==0.0.493
+
+# Web UI
+flask==3.1.3
+
+# Utilities
+packaging==26.4
+requests==2.34.2
+huggingface_hub==0.36.2
+tqdm==4.70.1
+filelock==4.3.2

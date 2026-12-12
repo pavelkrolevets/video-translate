@@ -1,0 +1,23 @@
+# Virtual environment
+.venv/
+venv/
+
+# Local models (~22GB) — downloaded/copied separately
+models/
+
+# Temp / output artifacts
+work/
+*.translated.mkv
+*.timestamps.json
+*.wav
+tests/outputs/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# OS / editor
+.DS_Store
+.vscode/

@@ -1,0 +1,256 @@
+# Qwen3 ASR → TSS Pipeline
+
+Voice-translate an MKV video end-to-end using local Qwen models:
+
+```
+MKV video → extract audio → Qwen3-ASR (transcribe) → Qwen3-4B (translate to Russian)
+         → Qwen3-TTS CustomVoice (synthesize Russian speech) → mux back into MKV
+```
+
+All models run **locally** on your machine (Apple Silicon MPS / CPU). No external
+API calls.
+
+## Pipeline stages
+
+| # | Stage | Tool | Output |
+|---|-------|------|--------|
+| 1 | Audio extraction | `ffmpeg` | 16 kHz mono WAV |
+| 2 | Transcription | `Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B` | source text + word-level timestamps |
+| 3 | Translation | `Qwen3-4B-Instruct-2507` (chat template, greedy) | Russian text (per ~800-char chunk, three-pass with QA gate) |
+| 4 | Speech synthesis | `Qwen3-TTS-12Hz-1.7B-CustomVoice` (named speaker) **or** `Qwen3-TTS-12Hz-1.7B-Base` (Clone) | per-chunk WAV |
+| 5 | Timestamps | sidecar JSON | `<stem>.timestamps.json` |
+| 6 | Mux | `ffmpeg` (`-c:v copy`, original audio copied as non-default + AAC Russian track = primary) | a new MKV next to the input (`<stem>.translated.mkv`; input file untouched) |
+
+Each translated chunk is placed at the source segment timing (per-segment placement to source
+timing), and the original audio is mixed in underneath at a configurable volume (30% by default,
+`--original-volume`), producing a full Russian
+voice track with the source speech faintly audible. The translated Russian track is written to a new MKV
+next to the input as an additional AAC audio track and marked as the **primary** (default) audio
+track; the original audio track(s) are kept as secondary (copied, not re-encoded, marked
+non-default). The input file is not modified. Output duration = max(video, audio track).
+Word-level timestamps of the source speech are written as a sidecar JSON file
+(`<stem>.timestamps.json`) next to the output file.
+
+## Models (stored at project root)
+
+Downloaded snapshots are copied into a `models/` subdirectory so the pipeline does
+not depend on the HuggingFace cache. Populate it once with:
+
+```bash
+huggingface-cli download Qwen/Qwen3-ASR-1.7B \
+  --local-dir models/Qwen3-ASR-1.7B
+huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+  --local-dir models/Qwen3-TTS-12Hz-1.7B-CustomVoice
+huggingface-cli download Qwen/Qwen3-4B-Instruct-2507 \
+  --local-dir models/Qwen3-4B-Instruct-2507
+huggingface-cli download Qwen/Qwen3-ForcedAligner-0.6B \
+  --local-dir models/Qwen3-ForcedAligner-0.6B
+huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-Base \
+  --local-dir models/Qwen3-TTS-12Hz-1.7B-Base
+```
+
+(If you already have the snapshots in `~/.cache/huggingface/hub/...`, copy them with
+`cp -rL` to dereference symlinks.)
+
+| Model | Purpose | Size |
+|-------|---------|------|
+| `models/Qwen3-ASR-1.7B` | ASR transcription | ~4.4 GB |
+| `models/Qwen3-4B-Instruct-2507` | Translation (Russian) | ~7.5 GB |
+| `models/Qwen3-TTS-12Hz-1.7B-CustomVoice` | TTS synthesis (named speakers) | ~4.2 GB |
+| `models/Qwen3-TTS-12Hz-1.7B-Base` | TTS synthesis (Clone) | ~4.2 GB |
+| `models/Qwen3-ForcedAligner-0.6B` | Word-level timestamps | ~1.7 GB |
+
+The models are git-ignored (see `.gitignore`); they are not part of the source tree.
+
+## Requirements
+
+- macOS with Apple Silicon (MPS) or Linux/CUDA; Python 3.12
+- `ffmpeg` and `ffprobe` on PATH (`brew install ffmpeg`)
+- ~18 GB disk for the models (incl. forced aligner), plus room for temp audio
+
+## Setup
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -U pip
+# qwen-asr and qwen-tts pin conflicting transformers versions, so install
+# them with --no-deps and pin the shared deps manually:
+.venv/bin/pip install --no-deps qwen-asr==0.0.6 qwen-tts==0.1.1
+.venv/bin/pip install -r requirements.txt
+```
+
+> `qwen-tts` pins `transformers==4.57.3` while `qwen-asr` pins `==4.57.6`.
+> Installing both with `--no-deps` and using `transformers==4.57.6` works (verified
+> with TTS + ASR + translation in a smoke test).
+
+> The `sox` binary is **not** required for the CustomVoice path (it is only used by
+> the voice-cloning `XVectorExtractor`). The import-time "SoX could not be found"
+> warning is harmless. `flash-attn` is also optional (manual PyTorch path is used).
+
+## Usage
+
+```bash
+.venv/bin/python pipeline.py input.mkv
+```
+
+Options:
+
+```
+--output PATH        Output MKV path (default: <input stem>.translated.mkv next to the input)
+--in-place           Replace the input file with the result (off by default; the input is not modified)
+--keep-temp          Keep the temp directory (do not delete on exit)
+--chunk-size N       Max chars per translation chunk (default: 800)
+--speaker NAME       TTS speaker (default: Uncle_Fu). `Clone` copies the voice tone from the original track (requires the Base model).
+--language NAME      TTS output language (default: Russian)
+--original-volume P  Volume (%) of the original audio mixed under the translation
+                     (0-100, 0 disables the blend; default: 30)
+--no-qa             Skip the QA gate (back-translation verification) for faster runs
+--device NAME        Compute device for the models: auto (default; prefers the Apple GPU
+                     via the MPS/Metal backend), mps, cuda, or cpu
+--quiet              Suppress progress output
+```
+
+Example:
+
+```bash
+.venv/bin/python pipeline.py input.mkv --keep-temp
+```
+
+By default the result is written to `<input stem>.translated.mkv` next to the input file, which is
+left untouched. Pass `--output out.mkv` for a custom path, or `--in-place` to replace the input
+file itself.
+
+## Web UI
+
+A simple Flask web interface lets you load a video file for translation without touching the CLI:
+
+```bash
+./run_ui.sh
+```
+
+(equivalently: `.venv/bin/python app.py`). `run_ui.sh` opens the UI in your browser at
+http://127.0.0.1:5000/.
+
+Then open <http://127.0.0.1:5000/> in a browser. The page has:
+
+- A compact file picker button for the MKV video (up to 2 GB) — click it or drag a file onto the card.
+- A **🔍 Check models** button that re-checks whether all five model snapshots are present and shows
+  the result (✅ all downloaded / ⚠️ N models missing).
+- A **🧹 Clean up temp files** button that removes all temporary files/folders created by the UI and
+  the pipeline (with a confirmation prompt — any not-yet-downloaded output will be lost).
+- A **⬇️ Download all models** button (shown when models are missing) that downloads the four model
+  snapshots into `models/` with a live status log.
+- Speaker (default `Uncle_Fu`; also **Clone** to copy the voice tone from the original track — requires the Base model), target language (dropdown, default `Russian` — English, Chinese, German, French, Italian, Japanese, Korean, Portuguese, Spanish), original-audio volume (slider, default 30% — how much of the source track is mixed under the translation), and chunk-size controls.
+- A live status log while the translation runs (in a background thread).
+- A download link for the translated MKV and one for the timestamps sidecar JSON.
+
+The UI shells out to `pipeline.py` in a subprocess and streams its progress into the page, so the
+same tested CLI logic is used — nothing is reimplemented. Models are downloaded with
+`huggingface_hub.snapshot_download` directly into `models/`.
+
+## How it works
+
+1. **Extract** — `ffmpeg -i input.mkv -ac 1 -ar 16000 -c:a pcm_s16le audio.wav`
+2. **Transcribe** — `Qwen3ASRModel.from_pretrained(models/Qwen3-ASR-1.7B, forced_aligner=models/Qwen3-ForcedAligner-0.6B)` then
+   `transcribe(audio_path, return_time_stamps=True)` (language auto-detected; word-level
+   timestamps produced by the forced aligner and written to the sidecar JSON).
+3. **Chunk** — source text split into ~800-char chunks, preferring **pauses >300ms**
+   between words as natural break points (pause-aware chunking). This preserves the
+   source's natural rhythm and prevents awkward mid-sentence splits.
+4. **Translate (three-pass with QA gate)** — `Qwen3-4B-Instruct-2507` with the chat
+   template; greedy decode; output stripped of quotes/markdown, repeated words removed.
+   Each chunk goes through three passes:
+   - **Translate** — with sliding-window context (the previous 2 chunks are included in
+     the prompt so terminology and tone stay consistent) and a terminology glossary
+     (named entities extracted once from the full transcript and pinned into every
+     prompt for consistent rendering).
+   - **Review** — the model re-reads its own translation against the source and fixes
+     grammatical errors, wrong word choice, and awkward phrasing.
+   - **QA gate** — the translation is back-translated to the source language and
+     compared word-by-word with the original. If similarity falls below 0.65, the
+     chunk is re-translated with explicit instructions (up to 2 retries).
+     Use `--no-qa` to skip this step for faster runs.
+5. **Synthesize** — `Qwen3TTSModel.from_pretrained(models/Qwen3-TTS-12Hz-1.7B-CustomVoice)`,
+   `generate_custom_voice(text, speaker="Uncle_Fu", language="Russian")` per chunk.
+   With `--speaker Clone`, the Base model is loaded instead and `generate_voice_clone(text,
+   ref_audio=<original track>, x_vector_only_mode=True)` is used — this copies the voice tone from
+   the original speech.
+6. **Assemble** — each chunk is placed at its source segment timing using **word-level
+   proportional placement**: the chunk's audio is distributed across the source word
+   timings, so each translated word gets its own timing window rather than fighting
+   over one shared window. The track is built to the video duration (silence-filled).
+7. **Timestamps** — word/segment-level timing (`{text, start_time, end_time}`) is
+   serialized to `<stem>.timestamps.json` next to the video file.
+8. **Mux** — `ffmpeg -i input.mkv -i translated.wav -c:v copy -map 0:v -map 0:a -map 1:a \
+   -c:a:0 copy -disposition:a:0 -default -c:a:1 aac -b:a:1 192k \
+   -metadata:s:a:1 language=rus -disposition:a:1 default <temp_output>` then atomically moved to
+   the output path (`<stem>.translated.mkv` next to the input; the input file is not touched).
+   (original audio track(s) kept and copied as secondary/non-default; Russian track added as the
+   sole primary/default).
+
+Intermediates (audio WAV + translated WAV) live in a temp directory that is removed
+on exit unless `--keep-temp` is set.
+
+## Model staging (memory-efficient execution)
+
+The pipeline loads models **sequentially**, one stage at a time, rather than all at once:
+
+```
+Stage 1: extract audio → load ASR → transcribe → free ASR
+Stage 2: chunk → load translator → translate (three-pass with QA) → free translator
+Stage 3: load TTS → synthesize → free TTS
+Stage 4: assemble, blend, mux (no models needed)
+```
+
+Each model is explicitly freed (`del` + `gc.collect()` + device cache clear) before the
+next one loads. This keeps peak memory at **one model's worth**, so the pipeline runs on
+hardware that cannot fit ASR + translator + TTS simultaneously. For a 30-minute video,
+expect ~45–60 minutes total runtime (mostly the three translation passes per chunk).
+
+## Verification
+
+After a run, confirm the output with:
+
+```bash
+ffprobe -v error -show_format -show_streams out.mkv
+```
+
+You can also transcribe the output's audio track back with Qwen3-ASR to confirm
+it contains Russian speech.
+
+## Testing translation models
+
+Everything test-related lives in `tests/`: the runner, the 30-second test
+input (`tests/test_input.mkv`), and per-model outputs (`tests/outputs/`).
+
+`tests/test_translation_models.py` checks every translation model downloaded
+into `models/` (same discovery rules as the web UI: a `config.json` with a
+`*ForCausalLM` architecture that is not an ASR/TTS model):
+
+- **structural** — `config.json`, tokenizer files, and a complete set of
+  weights (single `model.safetensors`, or a sharded index whose every shard
+  is present);
+- **functional** — the model is loaded (`AutoTokenizer` +
+  `AutoModelForCausalLM`, as in the pipeline) and asked to translate a short
+  English prompt into Russian; the output must be non-empty.
+
+Each model's results are written to its own subdirectory, whether it passes or
+fails (on failure the error is recorded), so output files are always distinct
+per model:
+
+```
+tests/outputs/<name>/translated.txt   — the translated text (or the error on failure)
+tests/outputs/<name>/translated.json  — prompt, translation, timing, device, dtype
+tests/outputs/<name>/translated.mkv  — the test clip translated end to end with that model
+```
+
+```bash
+./run_tests.sh                                        # ask which model(s) to test, then run
+./run_tests.sh --structural-only                      # skip loading the models
+./run_tests.sh --model qwen3-4b-instruct-2507          # test a single model
+make test-models                                       # test all models (skips the menu)
+make test                                                # pipeline smoke test on tests/test_input.mkv
+```
+
+The functional check loads each model in turn (this takes a while for the
+larger ones) and frees it before moving on to the next.
