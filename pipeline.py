@@ -179,9 +179,9 @@ def parse_args():
     p.add_argument("--device", choices=["auto", "mps", "cuda", "cpu"], default="auto",
                    help="Compute device for the models: auto (default) prefers the Apple GPU "
                         "via the MPS/Metal backend; also accepts mps, cuda, or cpu")
-    p.add_argument("--separate-vocals", action="store_true",
-                   help="Separate vocals from accompaniment before transcription (uses Demucs). "
-                        "This improves ASR accuracy by removing background music/noise.")
+    p.add_argument("--no-separate-vocals", action="store_true",
+                   help="Disable vocal separation (use mixed audio directly for ASR). "
+                        "By default, vocals are separated using Demucs for better accuracy.")
     p.add_argument("--demucs-model", type=str, default=DEMUCS_MODEL,
                    help=f"Demucs model for vocal separation (default: {DEMUCS_MODEL}). "
                         "Available: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx")
@@ -270,8 +270,8 @@ def main() -> int:
         log("Stage 1: Extracting audio and transcribing ...", verbose)
         audio_path = step_extract_audio(input_path, temp_dir, verbose)
         
-        # Optional: Separate vocals from accompaniment for better ASR accuracy
-        if args.separate_vocals:
+        # Separate vocals from accompaniment for better ASR accuracy (unless disabled)
+        if not args.no_separate_vocals:
             log("  Separating vocals using Demucs...", verbose)
             try:
                 vocals_path, accompaniment_path = separate_vocals(

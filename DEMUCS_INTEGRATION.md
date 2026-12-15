@@ -39,11 +39,14 @@ Added Demucs-based vocal separation to improve ASR accuracy by removing backgrou
 ## Usage
 
 ```bash
-# Enable vocal separation
-.venv/bin/python pipeline.py input.mkv --separate-vocals
+# Vocal separation is enabled by default
+.venv/bin/python pipeline.py input.mkv
+
+# Disable vocal separation
+.venv/bin/python pipeline.py input.mkv --no-separate-vocals
 
 # Use a specific Demucs model
-.venv/bin/python pipeline.py input.mkv --separate-vocals --demucs-model htdemucs_ft
+.venv/bin/python pipeline.py input.mkv --demucs-model htdemucs_ft
 ```
 
 ## How it works
@@ -57,7 +60,7 @@ Added Demucs-based vocal separation to improve ASR accuracy by removing backgrou
 
 - **Better ASR accuracy** — removing background music/noise improves transcription quality
 - **Cleaner source audio** — vocals-only input for translation and TTS
-- **Flexible** — optional feature, disabled by default for backward compatibility
+- **Enabled by default** — vocal separation is always on unless explicitly disabled
 
 ## Available Demucs models
 
@@ -70,4 +73,4 @@ Added Demucs-based vocal separation to improve ASR accuracy by removing backgrou
 
 ---
 
-**Impact:** No breaking changes — vocal separation is optional and disabled by default.
+**Impact:** Vocal separation is enabled by default for better ASR accuracy. Use `--no-separate-vocals` to disable.

@@ -112,10 +112,10 @@ Options:
                     as a fraction (default: 0.30 = at most 30% faster/slower; 0 = no stretch)
 --device NAME        Compute device for the models: auto (default; prefers the Apple GPU
                      via the MPS/Metal backend), mps, cuda, or cpu
---separate-vocals   Separate vocals from accompaniment before transcription (uses Demucs).
-                    This improves ASR accuracy by removing background music/noise.
+--no-separate-vocals Disable vocal separation (use mixed audio directly for ASR).
+                     By default, vocals are separated using Demucs for better accuracy.
 --demucs-model NAME Demucs model for vocal separation (default: htdemucs).
-                    Available: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx
+                     Available: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx
 --quiet              Suppress progress output
 ```
 
@@ -129,16 +129,16 @@ By default the result is written to `<input stem>.translated.mkv` next to the in
 left untouched. Pass `--output out.mkv` for a custom path, or `--in-place` to replace the input
 file itself.
 
-## Vocal separation (optional)
+## Vocal separation
 
-For videos with background music or noise, you can separate the vocals from the accompaniment
+For videos with background music or noise, the pipeline automatically separates the vocals from the accompaniment
 before transcription. This uses [Demucs](https://github.com/facebookresearch/demucs), a neural
 network source separation model, to improve ASR accuracy by removing background music/noise.
 
-**Enable with:** `--separate-vocals`
+**Disable with:** `--no-separate-vocals`
 
 ```bash
-.venv/bin/python pipeline.py input.mkv --separate-vocals
+.venv/bin/python pipeline.py input.mkv --no-separate-vocals
 ```
 
 **How it works:**
