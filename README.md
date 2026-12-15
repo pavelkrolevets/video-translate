@@ -105,6 +105,10 @@ Options:
 --original-volume P  Volume (%) of the original audio mixed under the translation
                      (0-100, 0 disables the blend; default: 30)
 --no-qa             Skip the QA gate (back-translation verification) for faster runs
+--no-tempo-match    Do not adjust chunk tempo to follow source segment timing
+                    (play each chunk at its natural duration; tempo matching is on by default)
+--max-tempo-shift F Max tempo shift (either direction) when matching source timing,
+                    as a fraction (default: 0.30 = at most 30% faster/slower; 0 = no stretch)
 --device NAME        Compute device for the models: auto (default; prefers the Apple GPU
                      via the MPS/Metal backend), mps, cuda, or cpu
 --quiet              Suppress progress output
@@ -175,10 +179,11 @@ same tested CLI logic is used — nothing is reimplemented. Models are downloade
    With `--speaker Clone`, the Base model is loaded instead and `generate_voice_clone(text,
    ref_audio=<original track>, x_vector_only_mode=True)` is used — this copies the voice tone from
    the original speech.
-6. **Assemble** — each chunk is placed at its source segment timing using **word-level
-   proportional placement**: the chunk's audio is distributed across the source word
-   timings, so each translated word gets its own timing window rather than fighting
-   over one shared window. The track is built to the video duration (silence-filled).
+6. **Assemble** — each chunk is placed on the timeline at its source segment start time.
+   Its tempo is then nudged (pitch-preserved, clamped to ±30% by default) so the
+   translated audio fills the source segment duration and follows the original pacing.
+   The track is built to the video duration (silence-filled). Disable with `--no-tempo-match`
+   or widen/narrow the clamp with `--max-tempo-shift`.
 7. **Timestamps** — word/segment-level timing (`{text, start_time, end_time}`) is
    serialized to `<stem>.timestamps.json` next to the video file.
 8. **Mux** — `ffmpeg -i input.mkv -i translated.wav -c:v copy -map 0:v -map 0:a -map 1:a \
@@ -250,6 +255,29 @@ tests/outputs/<name>/translated.mkv  — the test clip translated end to end wit
 ./run_tests.sh --model qwen3-4b-instruct-2507          # test a single model
 make test-models                                       # test all models (skips the menu)
 make test                                                # pipeline smoke test on tests/test_input.mkv
+```
+
+## Measuring dubbing quality
+
+`tests/test_dubbing_quality.py` compares an original track with its translated
+counterpart and reports objective quality metrics:
+
+- **signal** — peak/RMS/crest level and clipping rate
+- **loudness** — integrated LUFS, true peak, and LRA (EBU R128) of both tracks
+- **alignment** — speech-activity envelope correlation, best lag, and speech-time
+  overlap between the two tracks
+- **tempo** — pacing ratio (translated speech time / source speech time) and the
+  maximum per-frame energy deviation
+
+Each metric is checked against a threshold; the script exits non-zero if any
+check fails, and writes a machine-readable report with `--json`.
+
+```bash
+# Compare two files directly
+.venv/bin/python tests/test_dubbing_quality.py original.wav translated.wav
+
+# Or evaluate the pipeline's test output end to end
+make test-quality
 ```
 
 The functional check loads each model in turn (this takes a while for the

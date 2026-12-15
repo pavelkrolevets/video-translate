@@ -75,9 +75,6 @@ TEST_ORIGINAL_VOLUME = 60
 # Same threshold as the pipeline's BACKTRANSLATE_SIMILARITY_THRESHOLD.
 MIN_TRANSLATION_SIMILARITY = 0.65
 
-# Minimum character n-gram overlap for a translation to match (same as pipeline's).
-TRANSLATION_NGRAM_OVERLAP = 0.65
-
 # Model discovery mirrors the web UI: a directory under models/ counts as a
 # translation model if its config.json declares a *ForCausalLM architecture.
 # Any size is tested — this script has no 4B-only filter.

@@ -13,7 +13,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -364,7 +363,7 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
                      speaker: str, language: str, chunk_size: int,
                      translate_model: str | None, embed_subtitles: bool = False,
                      original_volume: float = 30.0, no_qa: bool = False,
-                     no_phrase_level: bool = False, no_align: bool = False) -> None:
+                     no_phrase_level: bool = False) -> None:
     """Run the pipeline as a subprocess and stream its output into the job."""
     argv = [
         str(VENV_PYTHON), str(PIPELINE), str(input_path),
@@ -386,8 +385,6 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
         argv.extend(["--no-qa"])
     if no_phrase_level:
         argv.extend(["--no-phrase-level"])
-    if no_align:
-        argv.extend(["--no-align"])
     
     with _JOB_LOCK:
         job = JOBS[job_id]
@@ -450,7 +447,6 @@ def translate():
         original_volume = 30.0
     no_qa = request.form.get("no_qa") == "true"
     no_phrase_level = request.form.get("no_phrase_level") == "true"
-    no_align = request.form.get("no_align") == "true"
 
     # If a specific translation model was requested, check that it's downloaded.
     if translate_model:
@@ -486,13 +482,12 @@ def translate():
             "original_volume": original_volume,
             "no_qa": no_qa,
             "no_phrase_level": no_phrase_level,
-            "no_align": no_align,
         }
 
     t = threading.Thread(
         target=_run_translation,
         args=(job_id, input_path, output_path, speaker, language, chunk_size,
-              translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level, no_align),
+              translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level),
         daemon=True,
     )
     t.start()
@@ -527,7 +522,6 @@ def download(job_id: str):
         output_path = Path(job["output_path"])
         if not output_path.exists():
             abort(404)
-        sidecar = output_path.with_suffix(".timestamps.json")
         stem = output_path.stem
         download_name = stem + ".mkv"
         data = send_file(
@@ -536,7 +530,6 @@ def download(job_id: str):
             download_name=download_name,
             mimetype="video/x-matroska",
         )
-        # stash the sidecar name in the response header (non-standard but harmless)
         return data
 
 

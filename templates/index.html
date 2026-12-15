@@ -313,13 +313,6 @@
             </label>
           </div>
         </div>
-        <div class="row">
-          <div class="field">
-            <label>
-              <input type="checkbox" id="no_align"> Disable aligner-based timing (use proportional)
-            </label>
-          </div>
-        </div>
       </div>
     </div>
 
@@ -1171,7 +1164,6 @@
     form.append('original_volume', document.getElementById('original_volume').value);
     form.append('no_qa', document.getElementById('no_qa').checked);
     form.append('no_phrase_level', document.getElementById('no_phrase_level').checked);
-    form.append('no_align', document.getElementById('no_align').checked);
 
     try {
       const res = await fetch('/translate', { method: 'POST', body: form });

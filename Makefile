@@ -7,7 +7,7 @@ VENV    := .venv
 PY      := $(VENV)/bin/python
 PIP     := $(VENV)/bin/pip
 
-.PHONY: all install install-python run ui stop test test-models clean cleanup help
+.PHONY: all install install-python run ui stop test test-models test-quality clean cleanup help
 
 # Default target
 all: install
@@ -45,6 +45,18 @@ test:
 test-models:
 	$(PY) tests/test_translation_models.py
 
+# Measure the quality of a dubbing output (signal, loudness, timing, tempo).
+# Compares the original and translated tracks; writes a JSON report and
+# exits non-zero if any check fails.
+# Requires a prior `make test` run to produce the output file.
+test-quality:
+	@if [ ! -f tests/outputs/test_output.mkv ]; then \
+		echo "ERROR: no test output found. Run 'make test' first (or pass files manually):"; \
+		echo "  $(PY) tests/test_dubbing_quality.py <original> <translated> [--json report.json]"; \
+		exit 2; \
+	fi
+	$(PY) tests/test_dubbing_quality.py tests/test_input.mkv tests/outputs/test_output.mkv --json tests/outputs/quality_report.json
+
 # Remove build artifacts and caches.
 clean:
 	rm -rf $(VENV) .pytest_cache
@@ -65,6 +77,7 @@ help:
 	@echo "  stop            Stop the web UI if it is running"
 	@echo "  test            Run the pipeline on the bundled test media"
 	@echo "  test-models     Test every downloaded translation model (structure + generate)"
+	@echo "  test-quality    Measure dubbing quality of the test output (signal/loudness/timing)"
 	@echo "  clean           Remove the virtualenv and caches"
 	@echo "  cleanup         Clean temp files created by the UI and pipeline"
 	@echo ""

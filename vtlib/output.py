@@ -1,0 +1,112 @@
+"""Output module."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from .config import SUBTITLE_LINE_MAX_CHARS, SUBTITLE_LINES_PER_CUE
+from .util import log
+from .text import _format_srt_time
+
+
+def step_write_timestamps(asr_result, output_path: Path, verbose: bool) -> Path | None:
+    """Write word/segment-level timestamps next to the output (sidecar JSON).
+
+    Returns the sidecar path, or None if there is nothing to write.
+    """
+    items = asr_result.time_stamps.items if asr_result.time_stamps is not None else []
+    if not items:
+        log("No timestamps to write.", verbose)
+        return None
+    payload = {
+        "language": asr_result.language,
+        "text": asr_result.text,
+        "items": [
+            {"text": it.text, "start_time": it.start_time, "end_time": it.end_time}
+            for it in items
+        ],
+    }
+    sidecar = output_path.parent / (output_path.stem + ".timestamps.json")
+    sidecar.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"Wrote timestamps: {sidecar} ({len(items)} items)", verbose)
+    return sidecar
+
+def step_write_translated(translated: list[str], chunk_ranges: list[tuple[float, float]],
+                          output_path: Path, language: str, verbose: bool) -> Path | None:
+    """Write translated text with per-chunk timing next to the output (sidecar JSON).
+
+    Returns the sidecar path, or None if there is nothing to write.
+    """
+    entries = []
+    for i, text in enumerate(translated):
+        if not text.strip():
+            continue
+        start, end = chunk_ranges[i] if i < len(chunk_ranges) else (0.0, 0.0)
+        entries.append({"text": text, "start_time": start, "end_time": end})
+    if not entries:
+        log("No translated text to write.", verbose)
+        return None
+    payload = {
+        "language": language,
+        "text": " ".join(t for t in translated if t.strip()),
+        "items": entries,
+    }
+    sidecar = output_path.parent / (output_path.stem + ".translated.json")
+    sidecar.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"Wrote translated text: {sidecar} ({len(entries)} chunks)", verbose)
+    return sidecar
+
+def step_write_subtitles(translated: list[str], chunk_ranges: list[tuple[float, float]],
+                         output_path: Path, language: str, verbose: bool) -> Path | None:
+    """Write a multi-line SRT file with timing ranges next to the output.
+
+    Each subtitle cue is *at most* SUBTITLE_LINES_PER_CUE lines, single-line if possible.
+    Lines longer than SUBTITLE_LINE_MAX_CHARS are wrapped (with no overlap).
+
+    Returns the subtitle path, or None if there are no entries.
+    """
+    has_content = any(t.strip() for t in translated)
+    if not has_content:
+        log("No subtitle entries to write.", verbose)
+        return None
+
+    srt_lines: list[str] = []
+    cue_number = 0
+
+    for (text, (start, end)) in zip(translated, chunk_ranges):
+        if not text.strip():
+            continue
+
+        cue_number += 1
+        # Format with -\> to avoid XML escaping issues in some players.
+        start_ts = _format_srt_time(start)
+        end_ts = _format_srt_time(end)
+        srt_lines.append(f"{cue_number}")
+        srt_lines.append(f"{start_ts} --> {end_ts}")
+        # Split into multiple lines if needed, each <= SUBTITLE_LINE_MAX_CHARS.
+        text = " ".join(text.split())  # normalize whitespace
+        words = text.split()
+        line_buf: list[str] = []
+        line_len = 0
+        for w in words:
+            additional = len(w) + (1 if line_buf else 0)
+            if line_buf and (line_len + additional > SUBTITLE_LINE_MAX_CHARS or len(line_buf) >= SUBTITLE_LINES_PER_CUE):
+                srt_lines.append(" ".join(line_buf))
+                line_buf = [w]
+                line_len = len(w)
+            else:
+                line_buf.append(w)
+                line_len += additional
+        if line_buf:
+            srt_lines.append(" ".join(line_buf))
+        srt_lines.append("")
+
+    if not srt_lines:
+        log("No subtitle text to write.", verbose)
+        return None
+
+    subtitle_path = output_path.with_suffix(".srt")
+    subtitle_path.write_text("\n".join(srt_lines), encoding="utf-8")
+    log(f"Wrote subtitles: {subtitle_path} ({cue_number} entries)", verbose)
+    return subtitle_path
+
