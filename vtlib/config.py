@@ -105,3 +105,6 @@ GLOSSARY_MAX_SOURCE_CHARS = 60000
 
 FINAL_QA_MAX_ATTEMPTS = 2          # total verification rounds for the assembled track
 
+# Demucs vocal separation
+DEMUCS_MODEL = "htdemucs"  # default model: drums, bass, other, vocals
+

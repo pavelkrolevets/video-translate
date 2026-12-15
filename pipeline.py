@@ -47,6 +47,7 @@ from vtlib import (
     EMBEDDING_MODEL_ID, SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY,
     LOUDNORM_TARGET_RANGE, TEMPO_TOLERANCE, TEMPO_MAX_SHIFT,
     CONTEXT_WINDOW_CHUNKS, GLOSSARY_MAX_SOURCE_CHARS, FINAL_QA_MAX_ATTEMPTS,
+    DEMUCS_MODEL,
     
     # Utilities
     log, run_cmd,
@@ -54,6 +55,9 @@ from vtlib import (
     # Media I/O
     step_extract_audio, probe_duration, probe_audio_stream_count,
     _measure_loudness, normalize_loudness, step_write_audio,
+    
+    # Vocal separation
+    separate_vocals,
     
     # Audio quality metrics
     measure_audio_quality,
@@ -175,6 +179,12 @@ def parse_args():
     p.add_argument("--device", choices=["auto", "mps", "cuda", "cpu"], default="auto",
                    help="Compute device for the models: auto (default) prefers the Apple GPU "
                         "via the MPS/Metal backend; also accepts mps, cuda, or cpu")
+    p.add_argument("--separate-vocals", action="store_true",
+                   help="Separate vocals from accompaniment before transcription (uses Demucs). "
+                        "This improves ASR accuracy by removing background music/noise.")
+    p.add_argument("--demucs-model", type=str, default=DEMUCS_MODEL,
+                   help=f"Demucs model for vocal separation (default: {DEMUCS_MODEL}). "
+                        "Available: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx")
     p.add_argument("--quiet", action="store_true",
                    help="Suppress progress output")
     args = p.parse_args()
@@ -256,9 +266,25 @@ def main() -> int:
     log(f"Temp dir: {temp_dir}", verbose)
 
     try:
-        # --- Stage 1: Audio extraction + ASR (with forced aligner) -------------
+        # --- Stage 1: Audio extraction + vocal separation + ASR -------------
         log("Stage 1: Extracting audio and transcribing ...", verbose)
         audio_path = step_extract_audio(input_path, temp_dir, verbose)
+        
+        # Optional: Separate vocals from accompaniment for better ASR accuracy
+        if args.separate_vocals:
+            log("  Separating vocals using Demucs...", verbose)
+            try:
+                vocals_path, accompaniment_path = separate_vocals(
+                    audio_path, temp_dir / "separated",
+                    model=args.demucs_model,
+                    verbose=verbose
+                )
+                # Use the separated vocals for ASR
+                audio_path = vocals_path
+                log(f"  Using vocals file for transcription", verbose)
+            except Exception as e:
+                log(f"  WARNING: Vocal separation failed: {e}", verbose)
+                log(f"  Falling back to original audio", verbose)
         
         # Load ASR model
         asr_model = Qwen3ASRModel.from_pretrained(

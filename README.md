@@ -15,11 +15,12 @@ API calls.
 | # | Stage | Tool | Output |
 |---|-------|------|--------|
 | 1 | Audio extraction | `ffmpeg` | 16 kHz mono WAV |
-| 2 | Transcription | `Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B` | source text + word-level timestamps |
-| 3 | Translation | `Qwen3-4B-Instruct-2507` (chat template, greedy) | Russian text (per ~800-char chunk, three-pass with QA gate) |
-| 4 | Speech synthesis | `Qwen3-TTS-12Hz-1.7B-CustomVoice` (named speaker) **or** `Qwen3-TTS-12Hz-1.7B-Base` (Clone) | per-chunk WAV |
-| 5 | Timestamps | sidecar JSON | `<stem>.timestamps.json` |
-| 6 | Mux | `ffmpeg` (`-c:v copy`, original audio copied as non-default + AAC Russian track = primary) | a new MKV next to the input (`<stem>.translated.mkv`; input file untouched) |
+| 2 | Vocal separation (optional) | `Demucs` | vocals + accompaniment stems |
+| 3 | Transcription | `Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B` | source text + word-level timestamps |
+| 4 | Translation | `Qwen3-4B-Instruct-2507` (chat template, greedy) | Russian text (per ~800-char chunk, three-pass with QA gate) |
+| 5 | Speech synthesis | `Qwen3-TTS-12Hz-1.7B-CustomVoice` (named speaker) **or** `Qwen3-TTS-12Hz-1.7B-Base` (Clone) | per-chunk WAV |
+| 6 | Timestamps | sidecar JSON | `<stem>.timestamps.json` |
+| 7 | Mux | `ffmpeg` (`-c:v copy`, original audio copied as non-default + AAC Russian track = primary) | a new MKV next to the input (`<stem>.translated.mkv`; input file untouched) |
 
 Each translated chunk is placed at the source segment timing (per-segment placement to source
 timing), and the original audio is mixed in underneath at a configurable volume (30% by default,
@@ -111,6 +112,10 @@ Options:
                     as a fraction (default: 0.30 = at most 30% faster/slower; 0 = no stretch)
 --device NAME        Compute device for the models: auto (default; prefers the Apple GPU
                      via the MPS/Metal backend), mps, cuda, or cpu
+--separate-vocals   Separate vocals from accompaniment before transcription (uses Demucs).
+                    This improves ASR accuracy by removing background music/noise.
+--demucs-model NAME Demucs model for vocal separation (default: htdemucs).
+                    Available: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx
 --quiet              Suppress progress output
 ```
 
@@ -123,6 +128,39 @@ Example:
 By default the result is written to `<input stem>.translated.mkv` next to the input file, which is
 left untouched. Pass `--output out.mkv` for a custom path, or `--in-place` to replace the input
 file itself.
+
+## Vocal separation (optional)
+
+For videos with background music or noise, you can separate the vocals from the accompaniment
+before transcription. This uses [Demucs](https://github.com/facebookresearch/demucs), a neural
+network source separation model, to improve ASR accuracy by removing background music/noise.
+
+**Enable with:** `--separate-vocals`
+
+```bash
+.venv/bin/python pipeline.py input.mkv --separate-vocals
+```
+
+**How it works:**
+
+1. Audio is extracted from the video as usual
+2. Demucs separates the audio into "vocals" and "accompaniment" stems
+3. The vocals stem is used for transcription (cleaner speech)
+4. The accompaniment stem stays part of the mixed output at low volume
+
+**Demucs models:**
+
+| Model | Notes |
+|-------|-------|
+| `htdemucs` | Default hybrid transformer model, good quality |
+| `htdemucs_ft` | Fine-tuned version, better quality (slower) |
+| `htdemucs_6s` | 6-stem model (adds guitar & piano) |
+| `mdx_extra` | MDX Extra model, great quality |
+
+Choose a model with `--demucs-model NAME` (default: `htdemucs`).
+
+**Note:** Vocal separation may take a few seconds longer and requires additional disk space for
+the separated tracks.
 
 ## Web UI
 
