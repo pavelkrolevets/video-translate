@@ -579,6 +579,25 @@
 
   let verifyPolling = null;
 
+  function renderAudioModelsSection(container) {
+    // Fetch and render the audio models (Demucs + diarization) status
+    fetch('/audio-models/status').then((res) => res.json()).then((audioData) => {
+      const demucs = audioData.demucs || {};
+      const diarization = audioData.diarization || {};
+      const html = `
+        <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+          <div style="font-weight: 600; margin-bottom: 6px;">Audio models</div>
+          <div>Vocal separation: ${demucs.downloaded
+            ? '<span style="color: var(--accent-2);">downloaded</span>'
+            : '<span style="color: #ffd28a;">not downloaded</span>'}</div>
+          <div>Speaker diarization: ${diarization.downloaded
+            ? '<span style="color: var(--accent-2);">downloaded</span>'
+            : '<span style="color: #ffd28a;">not downloaded</span>'}</div>
+        </div>`;
+      container.insertAdjacentHTML('beforeend', html);
+    }).catch(() => {});
+  }
+
   function showVerifySummary(results) {
     const models = Object.keys(results || {});
     let ok = 0, bad = 0, totalFiles = 0, totalIssues = 0;
@@ -621,6 +640,24 @@
     result.className = 'verify-result ' + cls;
     result.style.display = 'block';
     result.innerHTML = html;
+    renderAudioModelsSection(result);
+  }
+
+  function updateAudioModelStatus(audioData) {
+    const demucsStatus = audioData.demucs || {};
+    const demucsTxt = document.getElementById('demucs-status-txt');
+    if (demucsTxt) {
+      demucsTxt.textContent = demucsStatus.downloaded
+        ? `Model: ${audioData.demucs.model} (downloaded)`
+        : `Model: ${audioData.demucs.model} (not downloaded)`;
+    }
+    const diarizeStatus = audioData.diarization || {};
+    const diarizeTxt = document.getElementById('diarize-status-txt');
+    if (diarizeTxt) {
+      diarizeTxt.textContent = diarizeStatus.downloaded
+        ? `Model: ${audioData.diarization.model} (downloaded)`
+        : `Model: ${audioData.diarization.model} (not downloaded)`;
+    }
   }
 
   async function checkModels() {
@@ -633,6 +670,13 @@
     if (cur) cur.textContent = 'Starting…';
 
     try {
+      // Check audio models (Demucs + diarization) status
+      try {
+        const audioRes = await fetch('/audio-models/status');
+        const audioData = await audioRes.json();
+        updateAudioModelStatus(audioData);
+      } catch (_) { /* non-fatal */ }
+
       const res = await fetch('/models/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

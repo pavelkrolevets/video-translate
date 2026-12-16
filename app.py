@@ -331,6 +331,45 @@ def demucs_model_status(model: str) -> dict:
     return {"downloaded": True, "path": str(cache)}
 
 
+def _hf_hub_cache_dir() -> Path:
+    """Return the HuggingFace hub cache directory (where pyannote models live)."""
+    try:
+        from huggingface_hub import constants
+        cache = getattr(constants, "HF_HUB_CACHE", None)
+        if cache:
+            return Path(cache)
+    except Exception:
+        pass
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def diarize_model_status(model: str) -> dict:
+    """Return {'downloaded': bool, ...} for a diarization model.
+
+    Checks the HuggingFace hub cache for the model snapshot without
+    triggering a download (no network calls, no auth prompts).
+    """
+    if "/" not in model:
+        return {"downloaded": False, "error": f"invalid model id '{model}'"}
+    org, name = model.split("/", 1)
+    # HF cache layout: models--<org>--<name>/snapshots/<ref>/...
+    repo_dir = _hf_hub_cache_dir() / f"models--{org}--{name}"
+    if not repo_dir.exists():
+        return {"downloaded": False, "error": "not downloaded"}
+    snapshots = repo_dir / "snapshots"
+    if not snapshots.is_dir():
+        return {"downloaded": False, "error": "no snapshots"}
+    # A model counts as downloaded if at least one snapshot contains
+    # pytorch weights (the pipeline needs config + weight files).
+    for snap in snapshots.iterdir():
+        if not snap.is_dir():
+            continue
+        for f in snap.rglob("*"):
+            if f.is_file() and f.suffix in (".bin", ".pt", ".ckpt", ".safetensors"):
+                return {"downloaded": True, "path": str(repo_dir)}
+    return {"downloaded": False, "error": "no weights found"}
+
+
 def _job_progress(job_id: str) -> dict:
     """Return progress info for a download job: bytes downloaded/total and percent."""
     try:
@@ -769,22 +808,34 @@ def diarize_models():
 def diarize_model_status_endpoint(name: str):
     """Return the download status for a specific diarization model."""
     try:
-        # Check if the model is downloaded by querying pyannote's registry
-        from vtlib.config import DIARIZATION_MODEL
-        if name != DIARIZATION_MODEL:
-            return jsonify({"downloaded": False, "error": f"unknown model '{name}'"}), 400
-        
-        # Try to import and check if the model can be loaded
-        try:
-            from pyannote.audio import Pipeline
-            # If we can create a pipeline, the model is available
-            Pipeline.from_pretrained(name)
-            return jsonify({"downloaded": True})
-        except Exception as e:
-            # Model not downloaded or not accessible
-            return jsonify({"downloaded": False, "error": str(e)}), 200
+        status = diarize_model_status(name)
+        return jsonify(status)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc), "downloaded": False}), 500
+
+
+@app.route("/audio-models/status")
+def audio_models_status():
+    """Return the download status of all audio models (Demucs + diarization).
+
+    Used by the "Check models" button to report whether the vocal separation
+    and speaker diarization models are downloaded, alongside the main models.
+    """
+    try:
+        from vtlib.config import DEMUCS_MODEL, DIARIZATION_MODEL
+        result = {
+            "demucs": {
+                "model": DEMUCS_MODEL,
+                **demucs_model_status(DEMUCS_MODEL),
+            },
+            "diarization": {
+                "model": DIARIZATION_MODEL,
+                **diarize_model_status(DIARIZATION_MODEL),
+            },
+        }
+        return jsonify(result)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 500
 
 
 @app.route("/translation-models")
