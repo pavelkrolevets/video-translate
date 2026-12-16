@@ -114,7 +114,7 @@ Options:
                      via the MPS/Metal backend), mps, cuda, or cpu
 --no-separate-vocals Disable vocal separation (use mixed audio directly for ASR).
                      By default, vocals are separated using Demucs for better accuracy.
---demucs-model NAME Demucs model for vocal separation (default: htdemucs).
+--demucs-model NAME Demucs model for vocal separation (default: mdx_extra).
                      Available: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx
 --quiet              Suppress progress output
 ```
@@ -152,10 +152,10 @@ network source separation model, to improve ASR accuracy by removing background 
 
 | Model | Notes |
 |-------|-------|
-| `htdemucs` | Default hybrid transformer model, good quality |
+| `mdx_extra` | MDX Extra model, great quality (default) |
+| `htdemucs` | Hybrid transformer model, good quality |
 | `htdemucs_ft` | Fine-tuned version, better quality (slower) |
 | `htdemucs_6s` | 6-stem model (adds guitar & piano) |
-| `mdx_extra` | MDX Extra model, great quality |
 
 Choose a model with `--demucs-model NAME` (default: `htdemucs`).
 

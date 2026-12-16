@@ -66,10 +66,10 @@ Added Demucs-based vocal separation to improve ASR accuracy by removing backgrou
 
 | Model | Description |
 |-------|-------------|
-| `htdemucs` | Default hybrid transformer model, good quality |
+| `mdx_extra` | MDX Extra model, great quality (default) |
+| `htdemucs` | Hybrid transformer model, good quality |
 | `htdemucs_ft` | Fine-tuned version, better quality (slower) |
 | `htdemucs_6s` | 6-stem model (adds guitar & piano) |
-| `mdx_extra` | MDX Extra model, great quality |
 
 ---
 
