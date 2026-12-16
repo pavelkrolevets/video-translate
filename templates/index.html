@@ -242,6 +242,16 @@
       </div>
     </div>
 
+    <div class="field" style="margin-top: 12px;">
+      <label for="diarize_model">🗣️ Speaker diarization model</label>
+      <select id="diarize_model">
+        <option value="pyannote/speaker-diarization-3.1" selected>pyannote 3.1 (default)</option>
+      </select>
+      <div id="diarize-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
+        <span id="diarize-status-txt">Model: not downloaded</span>
+      </div>
+    </div>
+
     <div class="row">
       <div class="field">
         <label for="speaker">Speaker</label>
@@ -1261,6 +1271,57 @@
   const demucsSel = document.getElementById('demucs_model');
   if (demucsSel) {
     demucsSel.addEventListener('change', updateDemucsStatus);
+  }
+
+  // --- diarize model status --------------------------------------------------
+  async function loadDiarizeModels() {
+    try {
+      const res = await fetch('/diarize-models');
+      const data = await res.json();
+      window._diarizeModels = data.models || [];
+      updateDiarizeStatus();
+    } catch (err) {
+      console.warn('Could not load diarize models:', err);
+      const statusTxt = document.getElementById('diarize-status-txt');
+      if (statusTxt) statusTxt.textContent = 'Model: error';
+    }
+  }
+
+  function updateDiarizeStatus() {
+    const sel = document.getElementById('diarize_model');
+    const statusTxt = document.getElementById('diarize-status-txt');
+    if (!sel || !statusTxt) return;
+
+    const name = sel.value;
+    
+    if (!name) {
+      statusTxt.textContent = 'Model: none selected';
+      return;
+    }
+
+    // Check if the model is downloaded by querying the status endpoint
+    (async () => {
+      try {
+        const res = await fetch('/diarize-models/status/' + encodeURIComponent(name));
+        const data = await res.json();
+        if (data.downloaded) {
+          statusTxt.textContent = `Model: ${name} (downloaded)`;
+        } else {
+          statusTxt.textContent = `Model: ${name} (not downloaded)`;
+        }
+      } catch (err) {
+        statusTxt.textContent = 'Model: error';
+      }
+    })();
+  }
+
+  // Load diarize models on page load
+  loadDiarizeModels();
+
+  // Update status when selection changes
+  const diarizeSel = document.getElementById('diarize_model');
+  if (diarizeSel) {
+    diarizeSel.addEventListener('change', updateDiarizeStatus);
   }
 </script>
 </body>

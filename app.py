@@ -753,6 +753,40 @@ def demucs_model_status_endpoint(name: str):
         return jsonify({"error": str(exc), "downloaded": False}), 500
 
 
+@app.route("/diarize-models")
+def diarize_models():
+    """List available diarization models with their download status."""
+    try:
+        from vtlib.config import DIARIZATION_MODEL
+        # For now, return the configured model
+        models = [{"name": DIARIZATION_MODEL, "label": "pyannote 3.1 (default)"}]
+        return jsonify({"models": models})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc), "models": []}), 500
+
+
+@app.route("/diarize-models/status/<path:name>")
+def diarize_model_status_endpoint(name: str):
+    """Return the download status for a specific diarization model."""
+    try:
+        # Check if the model is downloaded by querying pyannote's registry
+        from vtlib.config import DIARIZATION_MODEL
+        if name != DIARIZATION_MODEL:
+            return jsonify({"downloaded": False, "error": f"unknown model '{name}'"}), 400
+        
+        # Try to import and check if the model can be loaded
+        try:
+            from pyannote.audio import Pipeline
+            # If we can create a pipeline, the model is available
+            Pipeline.from_pretrained(name)
+            return jsonify({"downloaded": True})
+        except Exception as e:
+            # Model not downloaded or not accessible
+            return jsonify({"downloaded": False, "error": str(e)}), 200
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc), "downloaded": False}), 500
+
+
 @app.route("/translation-models")
 def translation_models():
     """List available translation models with their download status."""
