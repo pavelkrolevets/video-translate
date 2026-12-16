@@ -343,6 +343,70 @@ def _hf_hub_cache_dir() -> Path:
     return Path.home() / ".cache" / "huggingface" / "hub"
 
 
+def _audio_model_downloaded_bytes(kind: str, name: str) -> int:
+    """Sum the on-disk size of an audio model's downloaded files.
+
+    For demucs: the model's weight files in the torch hub cache (including
+    any in-flight .part files, which grow as the download progresses).
+    For pyannote: all files in the model's HF cache snapshot directory.
+    """
+    total = 0
+    if kind == "demucs":
+        cache = _demucs_cache_dir()
+        for fname in _demucs_model_files(name):
+            stem = fname.rsplit(".", 1)[0] if "." in fname else fname
+            for suffix in (".th", ".part"):
+                f = cache / (stem + suffix)
+                if f.is_file():
+                    try:
+                        total += f.stat().st_size
+                    except OSError:
+                        pass
+    elif kind == "diarization":
+        if "/" in name:
+            org, repo = name.split("/", 1)
+            repo_dir = _hf_hub_cache_dir() / f"models--{org}--{repo}"
+            if repo_dir.is_dir():
+                for f in repo_dir.rglob("*"):
+                    if f.is_file() and ".incomplete" not in f.name and ".lock" not in f.name:
+                        try:
+                            total += f.stat().st_size
+                        except OSError:
+                            pass
+    return total
+
+
+def _audio_model_total_bytes(kind: str, name: str) -> int:
+    """Return the expected total size (bytes) of an audio model's files.
+
+    For demucs: open each weight URL with a GET request, read the
+    Content-Length header, and close the connection without downloading
+    the body (same mechanism urlretrieve uses internally).
+    For pyannote: the HF API's file metadata.
+    """
+    total = 0
+    if kind == "demucs":
+        import urllib.request
+        for _filename, url in _demucs_model_urls(name):
+            try:
+                req = urllib.request.Request(url)
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    length = resp.headers.get("Content-Length")
+                    if length:
+                        total += int(length)
+                    resp.close()
+            except Exception:
+                pass
+    elif kind == "diarization":
+        try:
+            from huggingface_hub import HfApi
+            info = HfApi().model_info(name, files_metadata=True)
+            total = sum((getattr(s, "size", 0) or 0) for s in (info.siblings or []))
+        except Exception:
+            pass
+    return total
+
+
 def diarize_model_status(model: str) -> dict:
     """Return {'downloaded': bool, ...} for a diarization model.
 
@@ -997,6 +1061,10 @@ def audio_models_download():
         if not _demucs_model_urls(name):
             return jsonify({"error": f"unknown demucs model '{name}'"}), 400
 
+    # Compute the expected total size once, up front, and cache it in the
+    # job so the status endpoint doesn't repeat the network calls.
+    total_bytes = _audio_model_total_bytes(kind, name)
+
     job_id = uuid.uuid4().hex[:12]
     with _AUDIO_LOCK:
         AUDIO_DOWNLOAD_JOBS[job_id] = {
@@ -1006,6 +1074,7 @@ def audio_models_download():
             "created_at": time.time(),
             "kind": kind,
             "name": name,
+            "total": total_bytes,
         }
     t = threading.Thread(target=_run_audio_download, args=(job_id, kind, name), daemon=True)
     t.start()
@@ -1019,16 +1088,28 @@ def audio_models_download_status(job_id: str):
         job = AUDIO_DOWNLOAD_JOBS.get(job_id)
         if job is None:
             return jsonify({"error": "Unknown job."}), 404
-        response = {
-            "job_id": job_id,
-            "status": job["status"],
-            "last_line": job.get("last_line", ""),
-            "log": job.get("log", []),
-            "error": job.get("error"),
-            "created_at": job.get("created_at", 0),
-            "kind": job.get("kind"),
-            "name": job.get("name"),
-        }
+        kind = job.get("kind")
+        name = job.get("name")
+        total = job.get("total") or 0
+    # Compute progress from the on-disk bytes; the total was cached at
+    # job start so no network calls happen on every poll.
+    downloaded = _audio_model_downloaded_bytes(kind, name) if kind and name else 0
+    percent = 0
+    if total > 0:
+        percent = min(100, round(downloaded * 100 / total))
+    response = {
+        "job_id": job_id,
+        "status": job["status"],
+        "last_line": job.get("last_line", ""),
+        "log": job.get("log", []),
+        "error": job.get("error"),
+        "created_at": job.get("created_at", 0),
+        "kind": kind,
+        "name": name,
+        "downloaded": downloaded,
+        "total": total,
+        "percent": percent,
+    }
     return jsonify(response)
 
 

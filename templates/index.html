@@ -240,6 +240,16 @@
       <div id="demucs-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
         <span id="demucs-status-txt">Model: not downloaded</span>
       </div>
+      <div id="demucs-progress" style="display:none; margin-top: 8px;">
+        <div class="modal-progress-track">
+          <div class="modal-progress-bar" id="demucs-progress-bar"></div>
+        </div>
+        <div class="modal-progress-row">
+          <span id="demucs-progress-text">0%</span>
+          <span id="demucs-progress-speed"></span>
+        </div>
+        <div class="modal-size" id="demucs-progress-size"></div>
+      </div>
       <button id="download-demucs-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
     </div>
 
@@ -250,6 +260,16 @@
       </select>
       <div id="diarize-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
         <span id="diarize-status-txt">Model: not downloaded</span>
+      </div>
+      <div id="diarize-progress" style="display:none; margin-top: 8px;">
+        <div class="modal-progress-track">
+          <div class="modal-progress-bar" id="diarize-progress-bar"></div>
+        </div>
+        <div class="modal-progress-row">
+          <span id="diarize-progress-text">0%</span>
+          <span id="diarize-progress-speed"></span>
+        </div>
+        <div class="modal-size" id="diarize-progress-size"></div>
       </div>
       <button id="download-diarize-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
     </div>
@@ -673,10 +693,56 @@
   }
 
   let audioDownloadPolling = null;
+  // Tracks per-kind download state so we can compute speed between polls.
+  const _audioProgressState = { demucs: null, diarization: null };
+
+  function _audioProgressIds(kind) {
+    const p = kind === 'demucs' ? 'demucs' : 'diarize';
+    return {
+      wrap: document.getElementById(p + '-progress'),
+      bar: document.getElementById(p + '-progress-bar'),
+      text: document.getElementById(p + '-progress-text'),
+      speed: document.getElementById(p + '-progress-speed'),
+      size: document.getElementById(p + '-progress-size'),
+    };
+  }
+
+  function updateAudioProgress(kind, data) {
+    const ids = _audioProgressIds(kind);
+    if (!ids.wrap) return;
+    const downloaded = data.downloaded || 0;
+    const total = data.total || 0;
+    const pct = total > 0 ? Math.min(100, Math.round(downloaded * 100 / total)) : 0;
+
+    // Compute speed from the delta since the previous poll (wall-clock time).
+    let speedStr = '';
+    const prev = _audioProgressState[kind];
+    const now = Date.now() / 1000;
+    if (prev && prev.bytes >= 0 && now > prev.time) {
+      const dt = now - prev.time;
+      if (dt > 0) {
+        const rate = (downloaded - prev.bytes) / dt;
+        if (rate > 0) speedStr = formatSpeed(rate);
+      }
+    }
+    _audioProgressState[kind] = { bytes: downloaded, time: now };
+
+    if (ids.bar) ids.bar.style.width = pct + '%';
+    if (ids.text) ids.text.textContent = pct + '%';
+    if (ids.speed) ids.speed.textContent = speedStr ? `(${speedStr})` : '';
+    if (ids.size) {
+      ids.size.textContent = total > 0
+        ? `${formatSize(downloaded)} / ${formatSize(total)}`
+        : formatSize(downloaded);
+    }
+  }
 
   async function startAudioModelDownload(kind, name) {
     const btn = document.getElementById(kind === 'demucs' ? 'download-demucs-btn' : 'download-diarize-btn');
+    const ids = _audioProgressIds(kind);
     if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; }
+    // Show the progress area immediately.
+    if (ids.wrap) ids.wrap.style.display = 'block';
 
     try {
       const res = await fetch('/audio-models/download', {
@@ -688,12 +754,14 @@
       if (!res.ok) {
         alert(data.error || 'Download failed to start');
         if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+        if (ids.wrap) ids.wrap.style.display = 'none';
         return;
       }
       pollAudioDownload(data.job_id, kind);
     } catch (err) {
       alert(String(err));
       if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+      if (ids.wrap) ids.wrap.style.display = 'none';
     }
   }
 
@@ -702,9 +770,14 @@
       const res = await fetch('/audio-models/download/status/' + jobId);
       const data = await res.json();
       if (data.status === 'running' || data.status === 'queued') {
+        updateAudioProgress(kind, data);
         await sleep(1500);
         pollAudioDownload(jobId, kind);
       } else {
+        const btn = document.getElementById(kind === 'demucs' ? 'download-demucs-btn' : 'download-diarize-btn');
+        const ids = _audioProgressIds(kind);
+        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+        if (ids.wrap) ids.wrap.style.display = 'none';
         refreshAudioModels();
       }
     } catch (err) {
