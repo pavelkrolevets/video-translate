@@ -36,6 +36,9 @@ lameenc==1.9.0
 sphn==0.2.1
 pyyaml==6.0.3
 
+# Speaker diarization (pyannote-audio)
+pyannote-audio==4.2.0
+
 # Web UI
 flask==3.1.3
 

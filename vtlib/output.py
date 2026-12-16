@@ -9,8 +9,15 @@ from .util import log
 from .text import _format_srt_time
 
 
-def step_write_timestamps(asr_result, output_path: Path, verbose: bool) -> Path | None:
+def step_write_timestamps(asr_result, output_path: Path, verbose: bool,
+                          speaker_segments: list[tuple[float, float, str]] | None = None) -> Path | None:
     """Write word/segment-level timestamps next to the output (sidecar JSON).
+
+    Args:
+        asr_result: ASR result with word-level timestamps
+        output_path: Path where the output video will be written (used to derive sidecar name)
+        verbose: Print progress messages
+        speaker_segments: Optional list of (start, end, speaker) tuples from diarization
 
     Returns the sidecar path, or None if there is nothing to write.
     """
@@ -26,6 +33,14 @@ def step_write_timestamps(asr_result, output_path: Path, verbose: bool) -> Path 
             for it in items
         ],
     }
+    # Add speaker segments if available
+    if speaker_segments:
+        payload["speakers"] = {
+            "segments": [
+                {"start_time": start, "end_time": end, "speaker": speaker}
+                for start, end, speaker in speaker_segments
+            ]
+        }
     sidecar = output_path.parent / (output_path.stem + ".timestamps.json")
     sidecar.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"Wrote timestamps: {sidecar} ({len(items)} items)", verbose)

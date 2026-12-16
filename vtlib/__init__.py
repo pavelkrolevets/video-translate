@@ -20,6 +20,7 @@ from .text import *
 from .media import step_extract_audio, probe_duration, probe_audio_stream_count, _measure_loudness, normalize_loudness, step_write_audio
 from .metrics import measure_audio_quality
 from .separate import separate_vocals, separate_vocals_fallback, get_demucs_model_info
+from .diarize import step_diarize, segments_to_speaker_map, assign_speaker_to_text
 from .translate import step_translate, _generate, _backtranslate, _retry_translation, _qa_gate, _load_translation_model
 from .tts import step_synthesize, _tts_generate, _synthesize_text, _load_tts_model
 from .asr import step_transcribe, _transcribe_audio, _word_timings_from_asr, _load_asr_model
@@ -39,7 +40,7 @@ __all__ = [
     "EMBEDDING_MODEL_ID", "SPEECH_QA_MAX_ATTEMPTS", "SPEECH_QA_MIN_SIMILARITY",
     "LOUDNORM_TARGET_RANGE", "TEMPO_TOLERANCE", "TEMPO_MAX_SHIFT",
     "CONTEXT_WINDOW_CHUNKS", "GLOSSARY_MAX_SOURCE_CHARS", "FINAL_QA_MAX_ATTEMPTS",
-    "DEMUCS_MODEL",
+    "DEMUCS_MODEL", "DIARIZATION_MODEL",
     
     # Utilities
     "log", "run_cmd",
@@ -50,6 +51,9 @@ __all__ = [
     
     # Vocal separation
     "separate_vocals", "separate_vocals_fallback", "get_demucs_model_info",
+    
+    # Speaker diarization
+    "step_diarize", "segments_to_speaker_map", "assign_speaker_to_text",
     
     # Audio quality metrics
     "measure_audio_quality",

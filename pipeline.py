@@ -47,7 +47,7 @@ from vtlib import (
     EMBEDDING_MODEL_ID, SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY,
     LOUDNORM_TARGET_RANGE, TEMPO_TOLERANCE, TEMPO_MAX_SHIFT,
     CONTEXT_WINDOW_CHUNKS, GLOSSARY_MAX_SOURCE_CHARS, FINAL_QA_MAX_ATTEMPTS,
-    DEMUCS_MODEL,
+    DEMUCS_MODEL, DIARIZATION_MODEL,
     
     # Utilities
     log, run_cmd,
@@ -58,6 +58,9 @@ from vtlib import (
     
     # Vocal separation
     separate_vocals,
+    
+    # Speaker diarization
+    step_diarize,
     
     # Audio quality metrics
     measure_audio_quality,
@@ -185,6 +188,12 @@ def parse_args():
     p.add_argument("--demucs-model", type=str, default=DEMUCS_MODEL,
                    help=f"Demucs model for vocal separation (default: {DEMUCS_MODEL}). "
                         "Available: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx")
+    p.add_argument("--no-diarize", action="store_true",
+                   help="Disable speaker diarization (skip pyannote-audio; single-speaker output). "
+                        "By default, speakers are detected using pyannote-audio for multi-speaker content.")
+    p.add_argument("--num-speakers", type=int, default=None, metavar="N",
+                   help="Number of speakers for diarization (default: auto-detect). "
+                        "Only used when diarization is enabled.")
     p.add_argument("--quiet", action="store_true",
                    help="Suppress progress output")
     args = p.parse_args()
@@ -266,7 +275,7 @@ def main() -> int:
     log(f"Temp dir: {temp_dir}", verbose)
 
     try:
-        # --- Stage 1: Audio extraction + vocal separation + ASR -------------
+        # --- Stage 1: Audio extraction + vocal separation + diarization + ASR ---
         log("Stage 1: Extracting audio and transcribing ...", verbose)
         audio_path = step_extract_audio(input_path, temp_dir, verbose)
         
@@ -285,6 +294,21 @@ def main() -> int:
             except Exception as e:
                 log(f"  WARNING: Vocal separation failed: {e}", verbose)
                 log(f"  Falling back to original audio", verbose)
+        
+        # Speaker diarization (unless disabled)
+        speaker_segments: list[tuple[float, float, str]] = []
+        if not args.no_diarize:
+            log("  Performing speaker diarization (pyannote-audio)...", verbose)
+            try:
+                speaker_segments = step_diarize(audio_path, verbose=verbose, num_speakers=args.num_speakers)
+                log(f"  Diarization identified {len(set(s for _, _, s in speaker_segments))} speaker(s)", verbose)
+                # If no segments found, it's a single speaker (or monologue)
+                if not speaker_segments:
+                    log("  No speaker segments found, using single speaker mode", verbose)
+            except Exception as e:
+                log(f"  WARNING: Diarization failed: {e}", verbose)
+                log(f"  Falling back to single speaker mode", verbose)
+                speaker_segments = []
         
         # Load ASR model
         asr_model = Qwen3ASRModel.from_pretrained(
@@ -446,7 +470,7 @@ def main() -> int:
         log(f"Wrote quality metrics: {quality_path}", verbose)
         
         # Write timestamps sidecar
-        step_write_timestamps(asr_result, output_path, verbose)
+        step_write_timestamps(asr_result, output_path, verbose, speaker_segments=speaker_segments)
         
         # Write translated-text sidecar (for subtitles)
         step_write_translated(translated, chunk_ranges, output_path, args.language, verbose)

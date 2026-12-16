@@ -16,11 +16,12 @@ API calls.
 |---|-------|------|--------|
 | 1 | Audio extraction | `ffmpeg` | 16 kHz mono WAV |
 | 2 | Vocal separation (optional) | `Demucs` | vocals + accompaniment stems |
-| 3 | Transcription | `Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B` | source text + word-level timestamps |
-| 4 | Translation | `Qwen3-4B-Instruct-2507` (chat template, greedy) | Russian text (per ~800-char chunk, three-pass with QA gate) |
-| 5 | Speech synthesis | `Qwen3-TTS-12Hz-1.7B-CustomVoice` (named speaker) **or** `Qwen3-TTS-12Hz-1.7B-Base` (Clone) | per-chunk WAV |
-| 6 | Timestamps | sidecar JSON | `<stem>.timestamps.json` |
-| 7 | Mux | `ffmpeg` (`-c:v copy`, original audio copied as non-default + AAC Russian track = primary) | a new MKV next to the input (`<stem>.translated.mkv`; input file untouched) |
+| 3 | Speaker diarization (optional) | `pyannote-audio` | speaker segments (start, end, speaker) |
+| 4 | Transcription | `Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B` | source text + word-level timestamps |
+| 5 | Translation | `Qwen3-4B-Instruct-2507` (chat template, greedy) | Russian text (per ~800-char chunk, three-pass with QA gate) |
+| 6 | Speech synthesis | `Qwen3-TTS-12Hz-1.7B-CustomVoice` (named speaker) **or** `Qwen3-TTS-12Hz-1.7B-Base` (Clone) | per-chunk WAV |
+| 7 | Timestamps | sidecar JSON | `<stem>.timestamps.json` (includes speaker segments if diarization enabled) |
+| 8 | Mux | `ffmpeg` (`-c:v copy`, original audio copied as non-default + AAC Russian track = primary) | a new MKV next to the input (`<stem>.translated.mkv`; input file untouched) |
 
 Each translated chunk is placed at the source segment timing (per-segment placement to source
 timing), and the original audio is mixed in underneath at a configurable volume (30% by default,
@@ -161,6 +162,33 @@ Choose a model with `--demucs-model NAME` (default: `htdemucs`).
 
 **Note:** Vocal separation may take a few seconds longer and requires additional disk space for
 the separated tracks.
+
+## Speaker diarization
+
+For videos with multiple speakers, the pipeline can automatically detect who speaks when using
+[pyannote-audio](https://github.com/pyannote/pyannote-audio), a leading speaker diarization toolkit.
+
+**Disable with:** `--no-diarize`
+
+```bash
+.venv/bin/python pipeline.py input.mkv --no-diarize
+```
+
+**Specify number of speakers:**
+
+```bash
+.venv/bin/python pipeline.py input.mkv --num-speakers 3
+```
+
+**How it works:**
+
+1. Audio is extracted and (optionally) separated into vocals
+2. pyannote-audio analyzes the vocals and segments by speaker
+3. Speaker timestamps are included in the sidecar JSON output
+4. The pipeline remains single-voice (all speakers use the same TTS voice)
+
+**Note:** Speaker diarization may take a few seconds longer and requires downloading the
+pyannote-audio model (~50 MB) on first use.
 
 ## Web UI
 
