@@ -246,6 +246,91 @@ def _remote_repo_size(repo_id: str) -> int:
     return total
 
 
+def _demucs_cache_dir() -> Path:
+    """Return the directory where Demucs (torch.hub) caches downloaded weights."""
+    try:
+        import torch
+        return Path(torch.hub.get_dir()) / "checkpoints"
+    except Exception:
+        return Path.home() / ".cache" / "torch" / "hub" / "checkpoints"
+
+
+def _demucs_remote_dir() -> Path | None:
+    """Return the demucs package's remote/ directory (yaml + files.txt), or None."""
+    try:
+        import demucs
+        remote = Path(demucs.__file__).parent / "remote"
+        return remote if remote.is_dir() else None
+    except Exception:
+        return None
+
+
+def _demucs_model_files(model: str) -> list[str]:
+    """Resolve a demucs model name to the weight filenames it needs.
+
+    Reads the model's yaml (which lists member signatures) and maps each
+    signature to its weight file via the package's files.txt index.
+    """
+    remote = _demucs_remote_dir()
+    if remote is None:
+        return []
+    yaml_path = remote / f"{model}.yaml"
+    if not yaml_path.exists():
+        return []
+    try:
+        import yaml
+        with open(yaml_path, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        sigs = (cfg.get("models") or [])
+    except Exception:
+        return []
+
+    # files.txt maps "<sig> <filename>" per line (with '#' comments and
+    # 'root:' lines). Build sig -> filename.
+    sig_to_file: dict[str, str] = {}
+    files_txt = remote / "files.txt"
+    if files_txt.exists():
+        try:
+            for line in files_txt.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or line.startswith("root:"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    sig_to_file[parts[0]] = parts[1]
+        except Exception:
+            pass
+
+    # Each yaml member is a signature; the weight file is "<sig>-<hash>.th".
+    # files.txt keys are the full filename stems, so match by prefix.
+    out: list[str] = []
+    for sig in sigs:
+        # Try exact match first, then prefix match.
+        found = None
+        for fname in sig_to_file.values():
+            if fname.startswith(sig + "-") or fname == sig + ".th":
+                found = fname
+                break
+        if found:
+            out.append(found)
+        else:
+            # Fallback: assume <sig>.th exists (some older demucs versions).
+            out.append(sig + ".th")
+    return out
+
+
+def demucs_model_status(model: str) -> dict:
+    """Return {'downloaded': bool, 'path': str | None} for a demucs model."""
+    files = _demucs_model_files(model)
+    if not files:
+        return {"downloaded": False, "path": None, "error": f"unknown model '{model}'"}
+    cache = _demucs_cache_dir()
+    missing = [f for f in files if not (cache / f).exists()]
+    if missing:
+        return {"downloaded": False, "path": str(cache), "missing": missing}
+    return {"downloaded": True, "path": str(cache)}
+
+
 def _job_progress(job_id: str) -> dict:
     """Return progress info for a download job: bytes downloaded/total and percent."""
     try:
@@ -629,6 +714,43 @@ def models_status():
         "missing": missing,
         "total": len(MODELS),
     })
+
+
+@app.route("/demucs-models")
+def demucs_models():
+    """List available Demucs models with their download status."""
+    try:
+        remote = _demucs_remote_dir()
+        if remote is None:
+            return jsonify({"error": "demucs not installed", "models": []}), 500
+
+        models = []
+        for yaml_path in sorted(remote.glob("*.yaml")):
+            name = yaml_path.stem
+            try:
+                import yaml
+                with open(yaml_path, encoding="utf-8") as f:
+                    cfg = yaml.safe_load(f)
+                sigs = (cfg.get("models") or [])
+            except Exception:
+                sigs = []
+            models.append({
+                "name": name,
+                "signatures": ", ".join(sigs[:2]) + ("…" if len(sigs) > 2 else "") if len(sigs) > 1 else (sigs[0] if sigs else "none"),
+            })
+        return jsonify({"models": models})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc), "models": []}), 500
+
+
+@app.route("/demucs-models/status/<name>")
+def demucs_model_status_endpoint(name: str):
+    """Return the download status for a specific Demucs model."""
+    try:
+        status = demucs_model_status(name)
+        return jsonify(status)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc), "downloaded": False}), 500
 
 
 @app.route("/translation-models")

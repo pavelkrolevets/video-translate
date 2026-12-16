@@ -232,6 +232,16 @@
       <button id="download-models-btn" class="secondary-btn accent-warning" type="button" {% if models_present %}style="display:none"{% endif %}>⬇️ Download all models</button>
     </div>
 
+    <div class="field" style="margin-top: 12px;">
+      <label for="demucs_model">🎤 Vocal separation model</label>
+      <select id="demucs_model">
+        <option value="mdx_extra" selected>MDX Extra (default)</option>
+      </select>
+      <div id="demucs-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
+        <span id="demucs-status-txt">Model: not downloaded</span>
+      </div>
+    </div>
+
     <div class="row">
       <div class="field">
         <label for="speaker">Speaker</label>
@@ -1199,6 +1209,59 @@
 
   // Initialize translation model dropdown on page load.
   loadTranslationModels();
+
+  // --- demucs model status --------------------------------------------------
+  async function loadDemucsModels() {
+    try {
+      const res = await fetch('/demucs-models');
+      const data = await res.json();
+      window._demucsModels = data.models || [];
+      updateDemucsStatus();
+    } catch (err) {
+      console.warn('Could not load demucs models:', err);
+      const statusTxt = document.getElementById('demucs-status-txt');
+      if (statusTxt) statusTxt.textContent = 'Model: error';
+    }
+  }
+
+  function updateDemucsStatus() {
+    const sel = document.getElementById('demucs_model');
+    const statusTxt = document.getElementById('demucs-status-txt');
+    if (!sel || !statusTxt) return;
+
+    const name = sel.value;
+    const models = window._demucsModels || [];
+    const m = models.find((x) => x.name === name);
+    
+    if (!m) {
+      statusTxt.textContent = 'Model: unknown';
+      return;
+    }
+
+    // Check if the model is downloaded by querying the status endpoint
+    (async () => {
+      try {
+        const res = await fetch('/demucs-models/status/' + encodeURIComponent(name));
+        const data = await res.json();
+        if (data.downloaded) {
+          statusTxt.textContent = `Model: ${name} (downloaded)`;
+        } else {
+          statusTxt.textContent = `Model: ${name} (not downloaded)`;
+        }
+      } catch (err) {
+        statusTxt.textContent = 'Model: error';
+      }
+    })();
+  }
+
+  // Load demucs models on page load
+  loadDemucsModels();
+
+  // Update status when selection changes
+  const demucsSel = document.getElementById('demucs_model');
+  if (demucsSel) {
+    demucsSel.addEventListener('change', updateDemucsStatus);
+  }
 </script>
 </body>
 </html>
