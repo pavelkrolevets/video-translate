@@ -240,6 +240,7 @@
       <div id="demucs-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
         <span id="demucs-status-txt">Model: not downloaded</span>
       </div>
+      <button id="download-demucs-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
     </div>
 
     <div class="field" style="margin-top: 12px;">
@@ -250,6 +251,7 @@
       <div id="diarize-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
         <span id="diarize-status-txt">Model: not downloaded</span>
       </div>
+      <button id="download-diarize-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
     </div>
 
     <div class="row">
@@ -646,19 +648,80 @@
   function updateAudioModelStatus(audioData) {
     const demucsStatus = audioData.demucs || {};
     const demucsTxt = document.getElementById('demucs-status-txt');
+    const demucsBtn = document.getElementById('download-demucs-btn');
     if (demucsTxt) {
       demucsTxt.textContent = demucsStatus.downloaded
         ? `Model: ${audioData.demucs.model} (downloaded)`
         : `Model: ${audioData.demucs.model} (not downloaded)`;
     }
+    if (demucsBtn) {
+      demucsBtn.style.display = demucsStatus.downloaded ? 'none' : 'inline-block';
+      demucsBtn.onclick = () => startAudioModelDownload('demucs', audioData.demucs.model);
+    }
     const diarizeStatus = audioData.diarization || {};
     const diarizeTxt = document.getElementById('diarize-status-txt');
+    const diarizeBtn = document.getElementById('download-diarize-btn');
     if (diarizeTxt) {
       diarizeTxt.textContent = diarizeStatus.downloaded
         ? `Model: ${audioData.diarization.model} (downloaded)`
         : `Model: ${audioData.diarization.model} (not downloaded)`;
     }
+    if (diarizeBtn) {
+      diarizeBtn.style.display = diarizeStatus.downloaded ? 'none' : 'inline-block';
+      diarizeBtn.onclick = () => startAudioModelDownload('diarization', audioData.diarization.model);
+    }
   }
+
+  let audioDownloadPolling = null;
+
+  async function startAudioModelDownload(kind, name) {
+    const btn = document.getElementById(kind === 'demucs' ? 'download-demucs-btn' : 'download-diarize-btn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; }
+
+    try {
+      const res = await fetch('/audio-models/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: kind, name: name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Download failed to start');
+        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+        return;
+      }
+      pollAudioDownload(data.job_id, kind);
+    } catch (err) {
+      alert(String(err));
+      if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+    }
+  }
+
+  async function pollAudioDownload(jobId, kind) {
+    try {
+      const res = await fetch('/audio-models/download/status/' + jobId);
+      const data = await res.json();
+      if (data.status === 'running' || data.status === 'queued') {
+        await sleep(1500);
+        pollAudioDownload(jobId, kind);
+      } else {
+        refreshAudioModels();
+      }
+    } catch (err) {
+      console.error('Audio download polling error:', err);
+      refreshAudioModels();
+    }
+  }
+
+  async function refreshAudioModels() {
+    try {
+      const res = await fetch('/audio-models/status');
+      const data = await res.json();
+      updateAudioModelStatus(data);
+    } catch (_) {}
+  }
+
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
   async function checkModels() {
     checkBtn.disabled = true;

@@ -370,6 +370,134 @@ def diarize_model_status(model: str) -> dict:
     return {"downloaded": False, "error": "no weights found"}
 
 
+# --- audio model downloads (Demucs + pyannote) ---------------------------------
+
+AUDIO_DOWNLOAD_JOBS: dict[str, dict] = {}
+_AUDIO_LOCK = threading.Lock()
+
+
+def _demucs_model_urls(model: str) -> list[tuple[str, str]]:
+    """Resolve a demucs model name to a list of (filename, url) weight files.
+
+    Reads the model's yaml (member signatures) and the package's files.txt
+    index (signature -> filename), then builds the full download URL from
+    the package's ROOT_URL.
+    """
+    remote = _demucs_remote_dir()
+    if remote is None:
+        return []
+    try:
+        from demucs.pretrained import ROOT_URL
+    except Exception:
+        ROOT_URL = "https://dl.fbaipublicfiles.com/demucs/"
+
+    yaml_path = remote / f"{model}.yaml"
+    if not yaml_path.exists():
+        return []
+    try:
+        import yaml
+        with open(yaml_path, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        sigs = (cfg.get("models") or [])
+    except Exception:
+        return []
+
+    # files.txt maps signatures to filenames, with 'root:' lines setting the
+    # path prefix. Build sig -> (root, filename).
+    sig_to_file: dict[str, tuple[str, str]] = {}
+    files_txt = remote / "files.txt"
+    if files_txt.exists():
+        try:
+            root = ""
+            for line in files_txt.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("root:"):
+                    root = line.split(":", 1)[1].strip()
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    sig_to_file[parts[0]] = (root, parts[1])
+        except Exception:
+            pass
+
+    out: list[tuple[str, str]] = []
+    for sig in sigs:
+        # Match the signature to a file (exact stem match, then prefix match).
+        found = None
+        for fname, (root, filename) in sig_to_file.items():
+            if fname == sig or fname.startswith(sig + "-") or fname == sig + ".th":
+                found = (root, filename)
+                break
+        if found is None:
+            # Fallback: assume <sig>.th under the default root.
+            found = ("", sig + ".th")
+        root, filename = found
+        out.append((filename, ROOT_URL + root + filename))
+    return out
+
+
+def _run_audio_download(job_id: str, kind: str, name: str) -> None:
+    """Download an audio model (demucs or pyannote) in the background."""
+    def _log(msg: str) -> None:
+        with _AUDIO_LOCK:
+            if job_id in AUDIO_DOWNLOAD_JOBS:
+                AUDIO_DOWNLOAD_JOBS[job_id]["log"].append(msg)
+                AUDIO_DOWNLOAD_JOBS[job_id]["last_line"] = msg
+
+    try:
+        with _AUDIO_LOCK:
+            AUDIO_DOWNLOAD_JOBS[job_id]["status"] = "running"
+
+        if kind == "demucs":
+            _log(f"[download] demucs model '{name}'")
+            urls = _demucs_model_urls(name)
+            if not urls:
+                raise RuntimeError(f"unknown demucs model '{name}'")
+            cache = _demucs_cache_dir()
+            cache.mkdir(parents=True, exist_ok=True)
+            for filename, url in urls:
+                target = cache / filename
+                if target.exists() and target.stat().st_size > 0:
+                    _log(f"[skip] {filename} already present")
+                    continue
+                _log(f"[download] {filename}")
+                try:
+                    import urllib.request
+                    temp = target.with_suffix(".part")
+                    urllib.request.urlretrieve(url, str(temp))
+                    temp.replace(target)
+                    _log(f"[done] {filename}")
+                except Exception as exc:  # noqa: BLE001
+                    if temp.exists():
+                        temp.unlink(missing_ok=True)
+                    raise RuntimeError(f"failed to download {filename}: {exc}")
+
+        elif kind == "diarization":
+            _log(f"[download] pyannote model '{name}'")
+            try:
+                from pyannote.audio import Pipeline
+                # Pipeline.from_pretrained triggers the download (requires an
+                # HF token for gated models; uses the cached login if present).
+                Pipeline.from_pretrained(name)
+                _log(f"[done] {name}")
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"failed to download {name}: {exc}")
+
+        else:
+            raise RuntimeError(f"unknown model kind '{kind}'")
+
+        with _AUDIO_LOCK:
+            AUDIO_DOWNLOAD_JOBS[job_id]["status"] = "done"
+            AUDIO_DOWNLOAD_JOBS[job_id]["result"] = {"kind": kind, "name": name}
+    except Exception as exc:  # noqa: BLE001
+        with _AUDIO_LOCK:
+            AUDIO_DOWNLOAD_JOBS[job_id]["status"] = "error"
+            AUDIO_DOWNLOAD_JOBS[job_id]["error"] = str(exc)
+        _log(f"[error] {exc}")
+
+
 def _job_progress(job_id: str) -> dict:
     """Return progress info for a download job: bytes downloaded/total and percent."""
     try:
@@ -836,6 +964,72 @@ def audio_models_status():
         return jsonify(result)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/audio-models/download", methods=["POST"])
+def audio_models_download():
+    """Start a download job for a specific audio model.
+
+    Accepts JSON: {"kind": "demucs"|"diarization", "name": "<model>"}
+    The download runs in a background thread; poll
+    /audio-models/download/status/<job_id> for progress.
+    """
+    data = request.get_json(silent=True) or {}
+    kind = (data.get("kind") or "").strip()
+    name = (data.get("name") or "").strip()
+
+    if kind not in ("demucs", "diarization"):
+        return jsonify({"error": "kind must be 'demucs' or 'diarization'"}), 400
+    if not name:
+        # Default to the configured model for the given kind.
+        try:
+            if kind == "demucs":
+                from vtlib.config import DEMUCS_MODEL
+                name = DEMUCS_MODEL
+            else:
+                from vtlib.config import DIARIZATION_MODEL
+                name = DIARIZATION_MODEL
+        except Exception:
+            return jsonify({"error": "no default model configured"}), 400
+
+    # Validate the model is known before starting the job.
+    if kind == "demucs":
+        if not _demucs_model_urls(name):
+            return jsonify({"error": f"unknown demucs model '{name}'"}), 400
+
+    job_id = uuid.uuid4().hex[:12]
+    with _AUDIO_LOCK:
+        AUDIO_DOWNLOAD_JOBS[job_id] = {
+            "status": "queued",
+            "log": [],
+            "last_line": "Queued...",
+            "created_at": time.time(),
+            "kind": kind,
+            "name": name,
+        }
+    t = threading.Thread(target=_run_audio_download, args=(job_id, kind, name), daemon=True)
+    t.start()
+    return jsonify({"job_id": job_id, "kind": kind, "name": name})
+
+
+@app.route("/audio-models/download/status/<job_id>")
+def audio_models_download_status(job_id: str):
+    """Return the progress of a audio model download job."""
+    with _AUDIO_LOCK:
+        job = AUDIO_DOWNLOAD_JOBS.get(job_id)
+        if job is None:
+            return jsonify({"error": "Unknown job."}), 404
+        response = {
+            "job_id": job_id,
+            "status": job["status"],
+            "last_line": job.get("last_line", ""),
+            "log": job.get("log", []),
+            "error": job.get("error"),
+            "created_at": job.get("created_at", 0),
+            "kind": job.get("kind"),
+            "name": job.get("name"),
+        }
+    return jsonify(response)
 
 
 @app.route("/translation-models")
