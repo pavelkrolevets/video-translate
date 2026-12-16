@@ -249,6 +249,7 @@
           <span id="demucs-progress-speed"></span>
         </div>
         <div class="modal-size" id="demucs-progress-size"></div>
+        <div class="error-text" id="demucs-progress-error" style="display:none; margin-top: 6px;"></div>
       </div>
       <button id="download-demucs-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
     </div>
@@ -270,6 +271,7 @@
           <span id="diarize-progress-speed"></span>
         </div>
         <div class="modal-size" id="diarize-progress-size"></div>
+        <div class="error-text" id="diarize-progress-error" style="display:none; margin-top: 6px;"></div>
       </div>
       <button id="download-diarize-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
     </div>
@@ -704,6 +706,7 @@
       text: document.getElementById(p + '-progress-text'),
       speed: document.getElementById(p + '-progress-speed'),
       size: document.getElementById(p + '-progress-size'),
+      error: document.getElementById(p + '-progress-error'),
     };
   }
 
@@ -741,7 +744,8 @@
     const btn = document.getElementById(kind === 'demucs' ? 'download-demucs-btn' : 'download-diarize-btn');
     const ids = _audioProgressIds(kind);
     if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; }
-    // Show the progress area immediately.
+    // Show the progress area immediately and clear any previous error.
+    if (ids.error) { ids.error.style.display = 'none'; ids.error.textContent = ''; }
     if (ids.wrap) ids.wrap.style.display = 'block';
 
     try {
@@ -769,20 +773,29 @@
     try {
       const res = await fetch('/audio-models/download/status/' + jobId);
       const data = await res.json();
+      const btn = document.getElementById(kind === 'demucs' ? 'download-demucs-btn' : 'download-diarize-btn');
+      const ids = _audioProgressIds(kind);
       if (data.status === 'running' || data.status === 'queued') {
         updateAudioProgress(kind, data);
         await sleep(1500);
         pollAudioDownload(jobId, kind);
-      } else {
-        const btn = document.getElementById(kind === 'demucs' ? 'download-demucs-btn' : 'download-diarize-btn');
-        const ids = _audioProgressIds(kind);
+      } else if (data.status === 'done') {
         if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+        if (ids.error) { ids.error.style.display = 'none'; ids.error.textContent = ''; }
         if (ids.wrap) ids.wrap.style.display = 'none';
-        refreshAudioModels();
+        await refreshAudioModels();
+      } else {
+        // error
+        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+        if (ids.error) {
+          ids.error.textContent = data.error || 'Download failed';
+          ids.error.style.display = 'block';
+        }
+        await refreshAudioModels();
       }
     } catch (err) {
       console.error('Audio download polling error:', err);
-      refreshAudioModels();
+      await refreshAudioModels();
     }
   }
 
