@@ -5,10 +5,11 @@ from __future__ import annotations
 import gc
 from pathlib import Path
 import numpy as np
+import torch
 from .config import SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY, DEFAULT_MAX_NEW_TOKENS_TRANSLATE, FINAL_QA_MAX_ATTEMPTS, TEMPO_MAX_SHIFT
 from .util import log
 from .translate import _load_translation_model, _generate, _retry_translation_messages
-from .tts import _load_tts_model, _synthesize_text
+from .tts import _load_tts_model, _synthesize_text, step_synthesize
 from .asr import _load_asr_model, _transcribe_audio
 from .text import _text_similarity
 from .track import _assemble_track

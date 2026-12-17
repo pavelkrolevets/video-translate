@@ -285,8 +285,9 @@ def _demucs_model_files(model: str) -> list[str]:
     except Exception:
         return []
 
-    # files.txt maps "<sig> <filename>" per line (with '#' comments and
-    # 'root:' lines). Build sig -> filename.
+    # files.txt lists one weight filename per line (with '#' comments and
+    # 'root:' lines). Each filename is "<sig>-<hash>.th", where <sig> is the
+    # model signature (the part before the first '-').
     sig_to_file: dict[str, str] = {}
     files_txt = remote / "files.txt"
     if files_txt.exists():
@@ -295,22 +296,14 @@ def _demucs_model_files(model: str) -> list[str]:
                 line = line.strip()
                 if not line or line.startswith("#") or line.startswith("root:"):
                     continue
-                parts = line.split()
-                if len(parts) >= 2:
-                    sig_to_file[parts[0]] = parts[1]
+                sig = line.split("-", 1)[0]
+                sig_to_file[sig] = line
         except Exception:
             pass
 
-    # Each yaml member is a signature; the weight file is "<sig>-<hash>.th".
-    # files.txt keys are the full filename stems, so match by prefix.
     out: list[str] = []
     for sig in sigs:
-        # Try exact match first, then prefix match.
-        found = None
-        for fname in sig_to_file.values():
-            if fname.startswith(sig + "-") or fname == sig + ".th":
-                found = fname
-                break
+        found = sig_to_file.get(sig)
         if found:
             out.append(found)
         else:
@@ -332,7 +325,7 @@ def demucs_model_status(model: str) -> dict:
 
 
 def _hf_hub_cache_dir() -> Path:
-    """Return the HuggingFace hub cache directory (where pyannote models live)."""
+    """Return the HuggingFace hub cache directory (where HF-hosted diarization models live)."""
     try:
         from huggingface_hub import constants
         cache = getattr(constants, "HF_HUB_CACHE", None)
@@ -348,7 +341,7 @@ def _audio_model_downloaded_bytes(kind: str, name: str) -> int:
 
     For demucs: the model's weight files in the torch hub cache (including
     any in-flight .part files, which grow as the download progresses).
-    For pyannote: all files in the model's HF cache snapshot directory.
+    For diarization: all files in the model's HF cache snapshot directory.
     """
     total = 0
     if kind == "demucs":
@@ -382,7 +375,7 @@ def _audio_model_total_bytes(kind: str, name: str) -> int:
     For demucs: open each weight URL with a GET request, read the
     Content-Length header, and close the connection without downloading
     the body (same mechanism urlretrieve uses internally).
-    For pyannote: the HF API's file metadata.
+    For diarization: the HF API's file metadata.
     """
     total = 0
     if kind == "demucs":
@@ -434,7 +427,83 @@ def diarize_model_status(model: str) -> dict:
     return {"downloaded": False, "error": "no weights found"}
 
 
-# --- audio model downloads (Demucs + pyannote) ---------------------------------
+# --- HuggingFace access checks (for gated repos) ---------------------------------
+
+
+def _hf_login_status() -> dict:
+    """Return the current HuggingFace login status."""
+    try:
+        from huggingface_hub import whoami
+
+        ident = whoami()
+        name = ""
+        if isinstance(ident, dict):
+            name = (ident.get("name") or "").strip()
+        return {"logged_in": bool(name), "username": name or None}
+    except Exception:  # noqa: BLE001
+        return {"logged_in": False, "username": None}
+
+
+def _hf_repo_access(repo_id: str) -> dict:
+    """Check whether the current HF user can access a (possibly gated) repo.
+
+    Uses a lightweight HEAD request on a small file so no weights are
+    downloaded. Returns {'accessible': bool, 'gated': bool, 'error': str|None}.
+    """
+    result = {"accessible": False, "gated": False, "error": None}
+
+    # Resolve the token the same way huggingface_hub does.
+    try:
+        from huggingface_hub import get_token
+
+        token = get_token()
+    except Exception:  # noqa: BLE001
+        token = None
+
+    # Pick a small, likely-present file to probe access with (prefer config/
+    # readme over weights so the check is fast and doesn't pull large files).
+    probe = None
+    try:
+        from huggingface_hub import HfApi
+
+        files = HfApi().list_repo_files(repo_id)
+        for suffix in (".yaml", ".yml", ".md", ".txt", ".json"):
+            for f in files:
+                if f.endswith(suffix) and "/" not in f:
+                    probe = f
+                    break
+            if probe:
+                break
+        if not probe and files:
+            probe = files[0]
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = str(exc)
+        return result
+
+    if not probe:
+        result["error"] = "repository has no files"
+        return result
+
+    url = f"https://huggingface.co/{repo_id}/resolve/main/{probe}"
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    try:
+        import requests
+
+        r = requests.head(url, headers=headers, allow_redirects=True, timeout=10)
+        if r.status_code == 403:
+            result["gated"] = True
+            result["error"] = "access denied (gated repository)"
+        elif r.status_code in (200, 302):
+            result["accessible"] = True
+        else:
+            result["error"] = f"HTTP {r.status_code}"
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = str(exc)
+
+    return result
+
+
+# --- audio model downloads (Demucs + diarization) ---------------------------------
 
 AUDIO_DOWNLOAD_JOBS: dict[str, dict] = {}
 _AUDIO_LOCK = threading.Lock()
@@ -480,20 +549,14 @@ def _demucs_model_urls(model: str) -> list[tuple[str, str]]:
                 if line.startswith("root:"):
                     root = line.split(":", 1)[1].strip()
                     continue
-                parts = line.split()
-                if len(parts) >= 2:
-                    sig_to_file[parts[0]] = (root, parts[1])
+                sig = line.split("-", 1)[0]
+                sig_to_file[sig] = (root, line)
         except Exception:
             pass
 
     out: list[tuple[str, str]] = []
     for sig in sigs:
-        # Match the signature to a file (exact stem match, then prefix match).
-        found = None
-        for fname, (root, filename) in sig_to_file.items():
-            if fname == sig or fname.startswith(sig + "-") or fname == sig + ".th":
-                found = (root, filename)
-                break
+        found = sig_to_file.get(sig)
         if found is None:
             # Fallback: assume <sig>.th under the default root.
             found = ("", sig + ".th")
@@ -502,8 +565,24 @@ def _demucs_model_urls(model: str) -> list[tuple[str, str]]:
     return out
 
 
+def _audio_download_error(name: str, exc: Exception) -> str:
+    """Turn a download exception into an actionable message (esp. gated repos)."""
+    msg = str(exc)
+    low = msg.lower()
+    if "403" in msg or "gated" in low or "restricted" in low or "authorized" in low:
+        return (
+            f"You do not have access to '{name}'.\n"
+            f"This is a gated repository on HuggingFace.\n"
+            f"To download it:\n"
+            f"  1. Request access: https://huggingface.co/{name}\n"
+            f"  2. Log in to HuggingFace and accept the model terms.\n"
+            f"Original error: {msg}"
+        )
+    return f"failed to download {name}: {msg}"
+
+
 def _run_audio_download(job_id: str, kind: str, name: str) -> None:
-    """Download an audio model (demucs or pyannote) in the background."""
+    """Download an audio model (demucs or diarization) in the background."""
     def _log(msg: str) -> None:
         with _AUDIO_LOCK:
             if job_id in AUDIO_DOWNLOAD_JOBS:
@@ -539,15 +618,29 @@ def _run_audio_download(job_id: str, kind: str, name: str) -> None:
                     raise RuntimeError(f"failed to download {filename}: {exc}")
 
         elif kind == "diarization":
-            _log(f"[download] pyannote model '{name}'")
+            _log(f"[download] diarization model '{name}'")
             try:
-                from pyannote.audio import Pipeline
-                # Pipeline.from_pretrained triggers the download (requires an
-                # HF token for gated models; uses the cached login if present).
-                Pipeline.from_pretrained(name)
+                # Download via the diarizen sub-environment (it has its own
+                # pinned huggingface-hub compatible with the DiariZen stack).
+                diarizen_py = PROJECT_ROOT / ".venv-diarizen" / "bin" / "python"
+                if not diarizen_py.exists():
+                    raise RuntimeError(
+                        "DiariZen sub-environment not found. "
+                        "Run ./install_dependencies.sh first."
+                    )
+                download_script = (
+                    "from huggingface_hub import snapshot_download; "
+                    f"snapshot_download({name!r})"
+                )
+                result = subprocess.run(
+                    [str(diarizen_py), "-c", download_script],
+                    capture_output=True, text=True, timeout=600,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(result.stderr.strip() or "download failed")
                 _log(f"[done] {name}")
             except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(f"failed to download {name}: {exc}")
+                raise RuntimeError(_audio_download_error(name, exc))
 
         else:
             raise RuntimeError(f"unknown model kind '{kind}'")
@@ -676,7 +769,7 @@ def _job_dir(job_id: str) -> Path:
 
 
 def _run_translation(job_id: str, input_path: Path, output_path: Path,
-                     speaker: str, language: str, chunk_size: int,
+                     speaker: str, language: str,
                      translate_model: str | None, embed_subtitles: bool = False,
                      original_volume: float = 30.0, no_qa: bool = False,
                      no_phrase_level: bool = False) -> None:
@@ -686,7 +779,6 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
         "--output", str(output_path),
         "--speaker", speaker,
         "--language", language,
-        "--chunk-size", str(chunk_size),
         "--original-volume", str(original_volume),
     ]
     if translate_model:
@@ -751,10 +843,6 @@ def translate():
 
     speaker = (request.form.get("speaker") or "Uncle_Fu").strip() or "Uncle_Fu"
     language = (request.form.get("language") or "Russian").strip() or "Russian"
-    try:
-        chunk_size = int(request.form.get("chunk_size") or 150)
-    except ValueError:
-        chunk_size = 150
     embed_subtitles = request.form.get("embed_subtitles") == "true"
     translate_model = (request.form.get("translate_model") or "").strip() or None
     try:
@@ -792,7 +880,6 @@ def translate():
             "argv": [],
             "speaker": speaker,
             "language": language,
-            "chunk_size": chunk_size,
             "translate_model": translate_model,
             "embed_subtitles": embed_subtitles,
             "original_volume": original_volume,
@@ -802,7 +889,7 @@ def translate():
 
     t = threading.Thread(
         target=_run_translation,
-        args=(job_id, input_path, output_path, speaker, language, chunk_size,
+        args=(job_id, input_path, output_path, speaker, language,
               translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level),
         daemon=True,
     )
@@ -990,7 +1077,7 @@ def diarize_models():
     try:
         from vtlib.config import DIARIZATION_MODEL
         # For now, return the configured model
-        models = [{"name": DIARIZATION_MODEL, "label": "pyannote 3.1 (default)"}]
+        models = [{"name": DIARIZATION_MODEL, "label": "DiariZen WavLM Large (default)"}]
         return jsonify({"models": models})
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc), "models": []}), 500
@@ -1012,10 +1099,13 @@ def audio_models_status():
 
     Used by the "Check models" button to report whether the vocal separation
     and speaker diarization models are downloaded, alongside the main models.
+    Also reports the current HuggingFace login status so the UI can warn about
+    gated repositories before a download is attempted.
     """
     try:
         from vtlib.config import DEMUCS_MODEL, DIARIZATION_MODEL
         result = {
+            "hf": _hf_login_status(),
             "demucs": {
                 "model": DEMUCS_MODEL,
                 **demucs_model_status(DEMUCS_MODEL),
@@ -1028,6 +1118,23 @@ def audio_models_status():
         return jsonify(result)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/audio-models/hf-access", methods=["GET"])
+def audio_models_hf_access():
+    """Check whether the current HF user can access a (possibly gated) repo.
+
+    Query param: ?repo=<repo_id>  (e.g. BUT-FIT/diarizen-wavlm-large-s80-md)
+    Returns: {logged_in, username, accessible, gated, error}
+    """
+    repo = (request.args.get("repo") or "").strip()
+    if not repo:
+        return jsonify({"error": "missing 'repo' parameter", "accessible": False}), 400
+    try:
+        access = _hf_repo_access(repo)
+        return jsonify({"repo": repo, **_hf_login_status(), **access})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"repo": repo, "error": str(exc), "accessible": False}), 500
 
 
 @app.route("/audio-models/download", methods=["POST"])

@@ -81,6 +81,10 @@
   .models-status { font-size: 13px; font-weight: 600; }
   .models-status.ok { color: var(--accent-2); }
   .models-status.missing { color: #ffd28a; }
+  .hf-warning {
+    margin-top: 4px; font-size: 11px; line-height: 1.5; color: #ffd28a;
+  }
+  .hf-warning a { color: #ffd28a; text-decoration: underline; }
   .status {
     margin-top: 20px; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: none;
   }
@@ -236,9 +240,14 @@
       <label for="demucs_model">🎤 Vocal separation model</label>
       <select id="demucs_model">
         <option value="mdx_extra" selected>MDX Extra (default)</option>
+        <option value="htdemucs">Hybrid Transformer Demucs</option>
+        <option value="htdemucs_ft">Fine-tuned Hybrid Transformer</option>
+        <option value="htdemucs_6s">6-stem Hybrid Transformer</option>
+        <option value="mdx">MDX</option>
       </select>
       <div id="demucs-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
         <span id="demucs-status-txt">Model: not downloaded</span>
+        <div id="demucs-hf-warning" class="hf-warning" style="display:none;"></div>
       </div>
       <div id="demucs-progress" style="display:none; margin-top: 8px;">
         <div class="modal-progress-track">
@@ -257,10 +266,11 @@
     <div class="field" style="margin-top: 12px;">
       <label for="diarize_model">🗣️ Speaker diarization model</label>
       <select id="diarize_model">
-        <option value="pyannote/speaker-diarization-3.1" selected>pyannote 3.1 (default)</option>
+        <option value="BUT-FIT/diarizen-wavlm-large-s80-md" selected>DiariZen WavLM Large (default)</option>
       </select>
       <div id="diarize-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
         <span id="diarize-status-txt">Model: not downloaded</span>
+        <div id="diarize-hf-warning" class="hf-warning" style="display:none;"></div>
       </div>
       <div id="diarize-progress" style="display:none; margin-top: 8px;">
         <div class="modal-progress-track">
@@ -318,10 +328,6 @@
           <span id="model-status-txt">Model: Default (auto)</span>
         </div>
         <button id="download-model-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
-      </div>
-      <div class="field">
-        <label for="chunk_size">Chunk size (chars) — smaller = finer timing</label>
-        <input type="text" id="chunk_size" value="150" inputmode="numeric">
       </div>
     </div>
 
@@ -667,7 +673,28 @@
     renderAudioModelsSection(result);
   }
 
+  function _setAudioHfWarning(kind, message) {
+    const p = kind === 'demucs' ? 'demucs' : 'diarize';
+    const el = document.getElementById(p + '-hf-warning');
+    if (!el) return;
+    if (message) {
+      el.innerHTML = message;
+      el.style.display = 'block';
+    } else {
+      el.style.display = 'none';
+      el.innerHTML = '';
+    }
+  }
+
   function updateAudioModelStatus(audioData) {
+    // Warn when not logged in to HuggingFace (needed for gated models).
+    const hf = audioData.hf || {};
+    const loginWarn = hf.logged_in
+      ? ''
+      : 'You are not logged in to HuggingFace. <a href="https://huggingface.co/login" target="_blank" rel="noopener">Log in</a> to download gated models.';
+    _setAudioHfWarning('demucs', loginWarn);
+    _setAudioHfWarning('diarization', loginWarn);
+
     const demucsStatus = audioData.demucs || {};
     const demucsTxt = document.getElementById('demucs-status-txt');
     const demucsBtn = document.getElementById('download-demucs-btn');
@@ -743,6 +770,21 @@
   async function startAudioModelDownload(kind, name) {
     const btn = document.getElementById(kind === 'demucs' ? 'download-demucs-btn' : 'download-diarize-btn');
     const ids = _audioProgressIds(kind);
+
+    // Pre-flight access check for gated repos. Only block when
+    // the repo is confirmed gated and this account lacks access.
+    try {
+      const acRes = await fetch('/audio-models/hf-access?repo=' + encodeURIComponent(name));
+      const ac = await acRes.json();
+      if (acRes.ok && ac.gated && !ac.accessible) {
+        _setAudioHfWarning(kind,
+          `You do not have access to '<code>${name}</code>'. Request access at ` +
+          `<a href="https://huggingface.co/${name}" target="_blank" rel="noopener">huggingface.co/${name}</a>, then try again.`);
+        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+        return;
+      }
+    } catch (_) { /* non-fatal: proceed with the download attempt */ }
+
     if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; }
     // Show the progress area immediately and clear any previous error.
     if (ids.error) { ids.error.style.display = 'none'; ids.error.textContent = ''; }
@@ -1370,7 +1412,6 @@
     form.append('video', file);
     form.append('speaker', document.getElementById('speaker').value);
     form.append('language', document.getElementById('language').value.trim() || 'Russian');
-    form.append('chunk_size', document.getElementById('chunk_size').value.trim() || '150');
     const translateModel = document.getElementById('translate_model').value;
     if (translateModel) form.append('translate_model', translateModel);
     form.append('embed_subtitles', document.getElementById('embed-subtitles').checked);
@@ -1430,6 +1471,7 @@
   function updateDemucsStatus() {
     const sel = document.getElementById('demucs_model');
     const statusTxt = document.getElementById('demucs-status-txt');
+    const btn = document.getElementById('download-demucs-btn');
     if (!sel || !statusTxt) return;
 
     const name = sel.value;
@@ -1438,6 +1480,7 @@
     
     if (!m) {
       statusTxt.textContent = 'Model: unknown';
+      if (btn) btn.style.display = 'none';
       return;
     }
 
@@ -1448,11 +1491,17 @@
         const data = await res.json();
         if (data.downloaded) {
           statusTxt.textContent = `Model: ${name} (downloaded)`;
+          if (btn) btn.style.display = 'none';
         } else {
           statusTxt.textContent = `Model: ${name} (not downloaded)`;
+          if (btn) {
+            btn.style.display = 'inline-block';
+            btn.onclick = () => startAudioModelDownload('demucs', name);
+          }
         }
       } catch (err) {
         statusTxt.textContent = 'Model: error';
+        if (btn) btn.style.display = 'none';
       }
     })();
   }
@@ -1483,12 +1532,14 @@
   function updateDiarizeStatus() {
     const sel = document.getElementById('diarize_model');
     const statusTxt = document.getElementById('diarize-status-txt');
+    const btn = document.getElementById('download-diarize-btn');
     if (!sel || !statusTxt) return;
 
     const name = sel.value;
     
     if (!name) {
       statusTxt.textContent = 'Model: none selected';
+      if (btn) btn.style.display = 'none';
       return;
     }
 
@@ -1499,11 +1550,17 @@
         const data = await res.json();
         if (data.downloaded) {
           statusTxt.textContent = `Model: ${name} (downloaded)`;
+          if (btn) btn.style.display = 'none';
         } else {
           statusTxt.textContent = `Model: ${name} (not downloaded)`;
+          if (btn) {
+            btn.style.display = 'inline-block';
+            btn.onclick = () => startAudioModelDownload('diarization', name);
+          }
         }
       } catch (err) {
         statusTxt.textContent = 'Model: error';
+        if (btn) btn.style.display = 'none';
       }
     })();
   }

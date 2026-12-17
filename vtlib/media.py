@@ -10,7 +10,7 @@ import numpy as np
 import soundfile as sf
 import scipy.signal
 from .config import DEFAULT_AUDIO_SR
-from .util import log
+from .util import log, run_cmd
 
 
 def step_extract_audio(input_path: Path, temp_dir: Path, verbose: bool) -> Path:

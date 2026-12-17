@@ -1,0 +1,10 @@
+# DiariZen sub-environment dependency constraints
+# DiariZen requires an older stack (numpy<2, older torch) that conflicts with
+# the main environment. Isolate it here; vtlib/diarize.py calls it via
+# .venv-diarizen/bin/python.
+#
+# NOTE: These are intentionally different from the main requirements.txt.
+torch==2.2.0
+torchaudio==2.2.0
+numpy==1.26.4
+scipy==1.13.1

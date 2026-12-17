@@ -37,9 +37,9 @@ import soundfile as sf
 
 from vtlib import (
     # Config and constants
-    ASR_MODEL_PATH, TTS_MODEL_PATH, TRANSLATE_MODEL_PATH,
+    ASR_MODEL_PATH, TTS_MODEL_PATH, TRANSLATE_MODEL_PATH, MODELS_DIR,
     FORCED_ALIGNER_MODEL_PATH, BASE_TTS_MODEL_PATH,
-    DEFAULT_CHUNK_SIZE, DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
+    DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
     DEFAULT_AUDIO_SR, DEFAULT_TTS_SR, DEFAULT_AAC_BITRATE,
     ORIGINAL_BLEND_VOLUME, BACKTRANSLATE_SIMILARITY_THRESHOLD,
     FALLBACK_CHARS_PER_SECOND, LANG_CHARS_PER_SECOND,
@@ -47,10 +47,16 @@ from vtlib import (
     EMBEDDING_MODEL_ID, SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY,
     LOUDNORM_TARGET_RANGE, TEMPO_TOLERANCE, TEMPO_MAX_SHIFT,
     CONTEXT_WINDOW_CHUNKS, GLOSSARY_MAX_SOURCE_CHARS, FINAL_QA_MAX_ATTEMPTS,
-    DEMUCS_MODEL, DIARIZATION_MODEL,
+    DEMUCS_MODEL, DIARIZATION_MODEL, DIARIZATION_BACKEND,
     
     # Utilities
     log, run_cmd,
+    
+    # Text processing
+    split_text,
+    
+    # Adaptive chunking
+    calculate_optimal_chunk_size,
     
     # Media I/O
     step_extract_audio, probe_duration, probe_audio_stream_count,
@@ -87,8 +93,11 @@ from vtlib import (
     step_speech_qa, step_track_qa,
 )
 
+from qwen_asr import Qwen3ASRModel
+from transformers import AutoTokenizer, AutoModelForCausalLM
+from vtlib.text import split_text, chunk_time_ranges
+from vtlib.translate import _load_translation_model, _generate, _free_embedding_model
 from vtlib.asr import _load_asr_model, _word_timings_from_asr
-from vtlib.translate import _load_translation_model, _generate
 from vtlib.tts import _load_tts_model, _synthesize_text
 from vtlib.track import _assemble_track, _stretch_wav
 
@@ -189,11 +198,15 @@ def parse_args():
                    help=f"Demucs model for vocal separation (default: {DEMUCS_MODEL}). "
                         "Available: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx")
     p.add_argument("--no-diarize", action="store_true",
-                   help="Disable speaker diarization (skip pyannote-audio; single-speaker output). "
-                        "By default, speakers are detected using pyannote-audio for multi-speaker content.")
+                   help="Disable speaker diarization (skip DiariZen; single-speaker output). "
+                        "By default, speakers are detected using DiariZen for multi-speaker content.")
     p.add_argument("--num-speakers", type=int, default=None, metavar="N",
                    help="Number of speakers for diarization (default: auto-detect). "
                         "Only used when diarization is enabled.")
+    p.add_argument("--diarization-backend", type=str, default=None,
+                   choices=["diarizen"],
+                   help="Diarization backend to use (default: diarizen). "
+                        "diarizen: BUT Speech@FIT DiariZen toolkit (WavLM Large).")
     p.add_argument("--quiet", action="store_true",
                    help="Suppress progress output")
     args = p.parse_args()
@@ -203,22 +216,6 @@ def parse_args():
     if args.max_tempo_shift > 1.0:
         p.error("--max-tempo-shift must be <= 1.0 (100% tempo shift is never useful)")
     return args
-
-
-def _free_model(model):
-    """Free a model from memory and clear the device cache."""
-    if model is None:
-        return
-    del model
-    import gc
-    gc.collect()
-    try:
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        elif hasattr(torch, "mps") and torch.mps.is_available():
-            torch.mps.empty_cache()
-    except Exception:
-        pass
 
 
 def main() -> int:
@@ -298,9 +295,10 @@ def main() -> int:
         # Speaker diarization (unless disabled)
         speaker_segments: list[tuple[float, float, str]] = []
         if not args.no_diarize:
-            log("  Performing speaker diarization (pyannote-audio)...", verbose)
+            backend = args.diarization_backend or DIARIZATION_BACKEND
+            log(f"  Performing speaker diarization ({backend})...", verbose)
             try:
-                speaker_segments = step_diarize(audio_path, verbose=verbose, num_speakers=args.num_speakers)
+                speaker_segments = step_diarize(audio_path, verbose=verbose, num_speakers=args.num_speakers, backend=backend)
                 log(f"  Diarization identified {len(set(s for _, _, s in speaker_segments))} speaker(s)", verbose)
                 # If no segments found, it's a single speaker (or monologue)
                 if not speaker_segments:
@@ -338,7 +336,20 @@ def main() -> int:
         
         # Extract word-level timings from ASR result for pause-aware chunking
         word_timings = _word_timings_from_asr(asr_result)
-        chunks = split_text(source_text, args.chunk_size, word_timings if word_timings else None)
+        
+        # Calculate optimal chunk size based on language and timing
+        # Use adaptive chunking to maximize chunk size while ensuring timing constraints
+        target_lang = args.language
+        optimal_chunk_size = calculate_optimal_chunk_size(
+            source_text,
+            target_lang,
+            max_time=0.0,  # No time constraint, use base size
+            base_chunk_size=1200,  # Default base chunk size
+            security_factor=0.9
+        )
+        log(f"  Using adaptive chunk size: {optimal_chunk_size} chars", verbose)
+        
+        chunks = split_text(source_text, optimal_chunk_size, word_timings if word_timings else None)
         log(f"  Split into {len(chunks)} chunk(s)", verbose)
         
         # Map each chunk to its source time range (word-level timestamps)

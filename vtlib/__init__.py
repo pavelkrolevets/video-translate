@@ -17,6 +17,12 @@ Main entry points:
 from .config import *
 from .util import log, run_cmd
 from .text import *
+from .chunking import (
+    get_lang_chars_per_second,
+    estimate_text_speech_rate,
+    calculate_optimal_chunk_size,
+    chunk_text,
+)
 from .media import step_extract_audio, probe_duration, probe_audio_stream_count, _measure_loudness, normalize_loudness, step_write_audio
 from .metrics import measure_audio_quality
 from .separate import separate_vocals, separate_vocals_fallback, get_demucs_model_info
@@ -40,10 +46,13 @@ __all__ = [
     "EMBEDDING_MODEL_ID", "SPEECH_QA_MAX_ATTEMPTS", "SPEECH_QA_MIN_SIMILARITY",
     "LOUDNORM_TARGET_RANGE", "TEMPO_TOLERANCE", "TEMPO_MAX_SHIFT",
     "CONTEXT_WINDOW_CHUNKS", "GLOSSARY_MAX_SOURCE_CHARS", "FINAL_QA_MAX_ATTEMPTS",
-    "DEMUCS_MODEL", "DIARIZATION_MODEL",
+    "DEMUCS_MODEL", "DIARIZATION_MODEL", "DIARIZATION_MODEL_DIARIZEN", "DIARIZATION_BACKEND",
     
     # Utilities
     "log", "run_cmd",
+    
+    # Adaptive chunking
+    "get_lang_chars_per_second", "estimate_text_speech_rate", "calculate_optimal_chunk_size", "chunk_text",
     
     # Media I/O
     "step_extract_audio", "probe_duration", "probe_audio_stream_count",

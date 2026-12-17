@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 from pathlib import Path
+import numpy as np
 from qwen_asr import Qwen3ASRModel
 from .util import log
 

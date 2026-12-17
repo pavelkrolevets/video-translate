@@ -1,0 +1,21 @@
+# DiariZen sub-environment requirements
+#
+# Installed into .venv-diarizen (created by install_dependencies.sh).
+#
+# DiariZen / pyannote.audio 3.x require the legacy stack (numpy<2,
+# torch 2.2-era API), which conflicts with the latest releases of
+# torch, numpy, pandas, etc. All versions below are pinned deliberately
+# — do NOT bump them without re-testing diarization.
+torch==2.2.0
+torchaudio==2.2.0
+numpy==1.26.4
+scipy==1.13.1
+pandas<3.2
+soundfile
+soundfile>=0.12.1
+toml
+h5py
+joblib
+
+# pyannote-audio fork bundled with DiariZen (installed separately by
+# install_dependencies.sh from DiariZen/pyannote-audio).

@@ -7,24 +7,25 @@ Facebook's Demucs source separation model.
 from __future__ import annotations
 
 import subprocess
-import tempfile
+import shutil
+import sys
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
-from .config import DEFAULT_AUDIO_SR
+from .config import DEFAULT_AUDIO_SR, DEMUCS_MODEL
 from .util import log
 
 
-def separate_vocals(audio_path: Path, output_dir: Path, model: str = "htdemucs",
+def separate_vocals(audio_path: Path, output_dir: Path, model: str = DEMUCS_MODEL,
                     verbose: bool = True) -> tuple[Path, Path]:
     """Separate audio into vocals and accompaniment using Demucs.
 
     Args:
         audio_path: Path to the input audio file
         output_dir: Directory where separated tracks will be written
-        model: Demucs model to use (default: htdemucs)
+        model: Demucs model to use (default: from config)
                Available: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx
 
     Returns:
@@ -55,41 +56,13 @@ def separate_vocals(audio_path: Path, output_dir: Path, model: str = "htdemucs",
         # demucs CLI: demucs --two-stems=vocals -o <output_dir> <input_file>
         # But we'll use the Python API for more control
 
-        from demucs.separate import main as demucs_main
-        import sys
-        from argparse import Namespace
-
-        # Prepare arguments for demucs
-        args = Namespace(
-            forwards=True,
-            jobs=1,
-            mp3=False,
-            flac=False,
-            wav=True,
-            clip=False,
-            int24=False,
-            out=demucs_output,
-            export=None,
-            model=model,
-            dataset=str(audio_path),
-            two_stems="vocals",  # Only extract vocals and accompaniment
-            fiq=False,  # Disable fast inference (not available in 4.1.0)
-            shift=0,  # No shift
-            overlap=0.5,  # 50% overlap
-            no_overlap=False,
-            transition=False,  # No transition
-            weight=0,  # Default weight
-            instance=None,  # Default instance
-            weight_upload=False,  # Don't upload weights
-        )
-
         log(f"  Running Demucs separation...", verbose)
 
-        # Run demucs
-        # Note: demucs.main() expects sys.argv, so we'll use subprocess instead
+        # Run demucs using the Python module directly
+        # This ensures we use the correct Python environment
         cmd = [
-            "demucs",
-            "--wav",
+            sys.executable,
+            "-m", "demucs.separate",
             "--two-stems=vocals",
             "-o", str(demucs_output),
             str(audio_path),

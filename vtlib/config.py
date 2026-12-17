@@ -108,6 +108,15 @@ FINAL_QA_MAX_ATTEMPTS = 2          # total verification rounds for the assembled
 # Demucs vocal separation
 DEMUCS_MODEL = "mdx_extra"  # default model: MDX Extra challenge winner, great quality
 
-# Speaker diarization (pyannote-audio)
-DIARIZATION_MODEL = "pyannote/speaker-diarization-3.1"  # HF model id
+# Speaker diarization (DiariZen via isolated sub-environment)
+# DiariZen is installed into .venv-diarizen by install_dependencies.sh;
+# vtlib/diarize.py calls it via subprocess (it requires numpy<2 /
+# torch 2.2-era API which conflicts with the main environment).
+DIARIZATION_BACKEND = "diarizen"
+
+# DiariZen models
+DIARIZATION_MODEL_DIARIZEN = "BUT-FIT/diarizen-wavlm-large-s80-md"  # HF model id
+
+# Default model (can be overridden by config)
+DIARIZATION_MODEL = DIARIZATION_MODEL_DIARIZEN
 

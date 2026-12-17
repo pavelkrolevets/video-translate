@@ -10,7 +10,13 @@ import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 from .config import *
 from .util import log
-from .text import clean_translation, _fix_repeated_words, _words, _text_similarity
+from .text import clean_translation, _fix_repeated_words, _words, _text_similarity, _char_budget
+
+
+# Module-level cache for the multilingual sentence-embedding model (model,
+# tokenizer, device). Populated lazily by _load_embedding_model(); reset to
+# None-valued entries by _free_embedding_model().
+_embed_state: dict = {"model": None, "tokenizer": None, "device": None}
 
 
 def _load_embedding_model(device: str) -> bool:
