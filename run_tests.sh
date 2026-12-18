@@ -20,8 +20,8 @@
 #   ./run_tests.sh                                      # run all tests
 #   ./run_tests.sh --audio /path/to/file.wav            # run diarization test with specific audio
 #
-# The full pipeline test (translating tests/test_input.mkv end to end) is a
-# separate, heavier run: use `make test` for that.
+# The full pipeline test runs on the bundled speech-rate ramp (tests/test_speech_rate.mkv
+# end to end) and cleans outputs before each run; `make test` runs the generic smoke test.
 #
 # The dubbing-quality suite (signal/loudness/timing/tempo metrics) is also
 # available: `make test-quality` or
@@ -87,14 +87,18 @@ overall_status=0
 if [ -f "tests/test_full_pipeline.py" ]; then
   echo "Running full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux)..."
   
-  # Use the bundled test input
-  TEST_INPUT="$PROJECT_DIR/tests/test_input.mkv"
-  TEST_OUTPUT="$PROJECT_DIR/tests/outputs/test_output.mkv"
+  # Use the bundled speech-rate ramp test input (5-minute ramp: very slow -> very very fast)
+  TEST_INPUT="$PROJECT_DIR/tests/test_speech_rate.mkv"
+  TEST_OUTPUT="$PROJECT_DIR/tests/outputs/speech_rate/test_speech_rate.translated.mkv"
   
   if [ ! -f "$TEST_INPUT" ]; then
     echo "ERROR: Test input not found: $TEST_INPUT" >&2
     overall_status=1
   else
+    # Clean outputs from any previous run before starting
+    rm -rf "$PROJECT_DIR/tests/outputs"
+    mkdir -p "$PROJECT_DIR/tests/outputs"
+
     # Run the test and capture output
     if "$PY" tests/test_full_pipeline.py "$TEST_INPUT" "$TEST_OUTPUT" --verbose 2>&1 | tee "$PROJECT_DIR/tests/outputs/pipeline_test.log"; then
       if [ -f "$TEST_OUTPUT" ]; then
@@ -102,8 +106,8 @@ if [ -f "tests/test_full_pipeline.py" ]; then
         ls -lh "$TEST_OUTPUT"
         
         # Create quality report
-        if [ -f "$PROJECT_DIR/tests/outputs/pipeline_test_results.json" ]; then
-          QUALITY_JSON="$PROJECT_DIR/tests/outputs/pipeline_test_results.json"
+        if [ -f "$PROJECT_DIR/tests/outputs/speech_rate/pipeline_test_results.json" ]; then
+          QUALITY_JSON="$PROJECT_DIR/tests/outputs/speech_rate/pipeline_test_results.json"
           
           # Count passed checks
           PASSED=$(grep -o '"[a-z_]*": true' "$QUALITY_JSON" | wc -l | tr -d ' ')
@@ -198,9 +202,12 @@ if [ -f "tests/test_translation_models.py" ]; then
 fi
 
 # --- Dubbing quality suite --------------------------------------------------
-if [ -f "tests/test_dubbing_quality.py" ] && [ -f "tests/outputs/test_output.mkv" ]; then
+if [ -f "tests/test_dubbing_quality.py" ] && [ -f "$PROJECT_DIR/tests/outputs/speech_rate/test_speech_rate.translated.mkv" ]; then
   echo "Running dubbing-quality suite..."
-  if "$PY" tests/test_dubbing_quality.py tests/test_input.mkv tests/outputs/test_output.mkv --json tests/outputs/quality_report.json; then
+  if "$PY" tests/test_dubbing_quality.py \
+      "$PROJECT_DIR/tests/test_speech_rate.mkv" \
+      "$PROJECT_DIR/tests/outputs/speech_rate/test_speech_rate.translated.mkv" \
+      --json "$PROJECT_DIR/tests/outputs/speech_rate/quality_report.json"; then
     echo "Quality checks passed."
   else
     echo "Quality checks FAILED." >&2
@@ -210,14 +217,14 @@ if [ -f "tests/test_dubbing_quality.py" ] && [ -f "tests/outputs/test_output.mkv
 fi
 
 # --- Subtitle timing test ----------------------------------------------------
-if [ -f "tests/test_subtitle_timing.py" ] && [ -f "tests/test_input.mkv" ] && [ -f "tests/outputs/test_output.mkv" ]; then
+if [ -f "tests/test_subtitle_timing.py" ] && [ -f "$PROJECT_DIR/tests/test_speech_rate.mkv" ] && [ -f "$PROJECT_DIR/tests/outputs/speech_rate/test_speech_rate.translated.mkv" ]; then
   echo "Running subtitle timing test..."
   
   # Generate subtitle file from the translated output
-  TEST_SRT="$PROJECT_DIR/tests/outputs/test_output.srt"
+  TEST_SRT="$PROJECT_DIR/tests/outputs/speech_rate/test_speech_rate.translated.srt"
   
   # Extract subtitles from the translated video (if embedded) or generate from timestamps
-  if [ -f "$PROJECT_DIR/tests/outputs/test_output.srt" ]; then
+  if [ -f "$TEST_SRT" ]; then
     echo "  Using existing subtitle file: $TEST_SRT"
   else
     # Create a simplified timestamp file for timing validation
@@ -253,8 +260,8 @@ EOF
   
   # Run the subtitle timing test
   if "$PY" tests/test_subtitle_timing.py \
-    "$PROJECT_DIR/tests/test_input.mkv" \
-    "$PROJECT_DIR/tests/outputs/test_output.mkv" \
+    "$PROJECT_DIR/tests/test_speech_rate.mkv" \
+    "$PROJECT_DIR/tests/outputs/speech_rate/test_speech_rate.translated.mkv" \
     "$TEST_SRT" \
     --verbose; then
     echo "Subtitle timing test passed."
