@@ -12,6 +12,10 @@
 #   - Output file creation and structure
 #   - Subtitle timing alignment with voice
 #
+# The speech-rate ramp evaluation (tests/make_speech_rate_video.py generates
+# tests/test_speech_rate.mkv + truth; tests/eval_speech_rate.py scores a pipeline
+# run against it, tier by tier) is part of this suite when the run artifacts exist.
+#
 # Usage:
 #   ./run_tests.sh                                      # run all tests
 #   ./run_tests.sh --audio /path/to/file.wav            # run diarization test with specific audio
@@ -258,6 +262,26 @@ EOF
     echo "Subtitle timing test FAILED." >&2
     overall_status=1
   fi
+  echo
+fi
+
+# --- Speech-rate ramp evaluation ----------------------------------------------
+# Adaptive chunking + TTS placement scored across the 5-minute speech-rate ramp
+# (tests/make_speech_rate_video.py -> tests/test_speech_rate.mkv ->
+#  tests/test_speech_rate.truth.json -> tests/eval_speech_rate.py).
+if [ -f "tests/test_speech_rate.truth.json" ] && [ -f "$PROJECT_DIR/tests/outputs/speech_rate/test_speech_rate.translated.timestamps.json" ]; then
+  echo "Running speech-rate ramp evaluation..."
+  if "$PY" tests/eval_speech_rate.py \
+      --truth tests/test_speech_rate.truth.json \
+      --run-dir "$PROJECT_DIR/tests/outputs/speech_rate"; then
+    echo "Speech-rate evaluation passed."
+  else
+    echo "Speech-rate evaluation FAILED." >&2
+    overall_status=1
+  fi
+  echo
+else
+  echo "Skipping speech-rate ramp evaluation (tests/test_speech_rate.truth.json or its run sidecars are missing)."
   echo
 fi
 
