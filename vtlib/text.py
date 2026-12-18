@@ -76,6 +76,100 @@ def chunk_time_ranges(text: str, word_timings: list[tuple[str, float, float]],
         pos += dur
     return out
 
+def split_text_for_subtitles(text: str, word_timings: list[tuple[str, float, float]],
+                              max_chars: int) -> list[tuple[str, float, float]]:
+    """Split text into subtitle-sized cues, each bound to its source time range.
+
+    Unlike `split_text` (which targets the dubbing chunk size), this groups words
+    into short, readable cues: it breaks at sentence punctuation and at pauses of
+    300ms or more between words, and hard-caps each cue at `max_chars` so it fits
+    the configured line count. Each cue's (start, end) come straight from the
+    ASR word timings, so subtitle timing follows the spoken audio by construction.
+
+    Returns a list of (cue_text, start, end) tuples.
+    """
+    if not word_timings:
+        # No timing information: fall back to a single cue over the whole text.
+        stripped = " ".join(text.split())
+        return [(stripped, 0.0, 0.0)] if stripped else []
+
+    cues: list[tuple[str, float, float]] = []
+    cur_words: list[str] = []
+    cur_start: float | None = None
+    cur_end: float = 0.0
+
+    def _flush() -> None:
+        nonlocal cur_words, cur_start, cur_end
+        if cur_words:
+            cues.append((" ".join(cur_words), cur_start if cur_start is not None else 0.0, cur_end))
+        cur_words = []
+        cur_start = None
+        cur_end = 0.0
+
+    for i, (word, start, end) in enumerate(word_timings):
+        word = word.strip()
+        if not word:
+            continue
+        
+        # Check if adding this word would exceed the character limit or duration.
+        # If so, flush the current cue and start a new one with this word.
+        prospective = " ".join(cur_words + [word]) if cur_words else word
+        prospective_duration = (end - cur_start) if cur_words else 0.0
+        
+        if (len(prospective) > max_chars and cur_words) or (prospective_duration > 7.0 and cur_words):
+            _flush()
+            # Start a new cue with this word
+            cur_words = [word]
+            cur_start = start
+            cur_end = end
+        else:
+            # Add the word to the current cue
+            if not cur_words:
+                cur_start = start
+            cur_words.append(word)
+            cur_end = end
+        
+        candidate = " ".join(cur_words)
+        
+        # Prefer breaking at a sentence boundary or a real pause between words.
+        if i < len(word_timings) - 1:
+            next_start = word_timings[i + 1][1]
+            gap = next_start - end
+            if gap >= 0.3:  # a pause of 300ms+ is a natural cue boundary
+                _flush()
+                continue
+        
+        # Break at sentence-ending punctuation.
+        if re.search(r'[.!?。！？]$', candidate):
+            _flush()
+            continue
+
+    _flush()
+
+    # Merge cues that are too short (< 1s) into the previous cue when possible,
+    # so we don't get a flicker of a single-word cue.
+    merged: list[tuple[str, float, float]] = []
+    for cue_text, start, end in cues:
+        # Only merge if the combined text fits within the character limit
+        if (merged and (end - start) < 1.0 and 
+            len(merged[-1][0]) + 1 + len(cue_text) <= max_chars):
+            prev_text, prev_start, _ = merged[-1]
+            merged[-1] = (f"{prev_text} {cue_text}", prev_start, end)
+        else:
+            merged.append((cue_text, start, end))
+
+    # Enforce a minimum 100ms gap between consecutive cues.
+    result: list[tuple[str, float, float]] = []
+    for cue_text, start, end in merged:
+        if result and start < result[-1][2] + 0.1:
+            start = result[-1][2] + 0.1
+        if end <= start:
+            end = start + 0.5
+        result.append((cue_text, start, end))
+
+    return result if result else [(" ".join(text.split()), 0.0, 0.0)]
+
+
 def split_text(text: str, max_chars: int, word_timings: list[tuple[str, float, float]] | None = None) -> list[str]:
     """Split text into chunks of at most ~max_chars, preferring sentence boundaries and pauses.
 

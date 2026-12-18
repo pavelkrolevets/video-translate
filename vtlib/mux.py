@@ -123,22 +123,28 @@ def step_mux(input_path: Path, translated_wav: Path, output_path: Path, temp_dir
     cmd += [
         "-c:v", "copy",
         "-map", "0:v",
-        "-map", "0:a",
     ]
+    
+    # Map all original audio tracks (copy as-is, non-default, with language tag)
+    for i in range(n_audio):
+        cmd += [
+            "-map", "0:a:%d" % i,
+            "-c:a:%d" % i, "copy",
+            "-metadata:s:a:%d" % i, "language=%s" % orig_iso,
+            "-disposition:a:%d" % i, "-default",
+        ]
+    
     # Map subtitle stream if present
+    subtitle_input_idx = 2 if has_subtitle else None
     if has_subtitle:
         cmd += [
             "-map", "2:0",  # subtitle stream from third input (index 2)
             "-c:s", "srt",
             "-metadata:s:s:0", f"language={tgt_iso}",
         ]
-    # Original audio tracks: keep the codec/frames, but clear the default flag.
-    for i in range(n_audio):
-        cmd += [
-            "-c:a:%d" % i, "copy",
-            "-disposition:a:%d" % i, "-default",
-        ]
-    # Translated track: add the translated WAV as the final audio stream.
+    
+    # Map translated audio track (re-encode to AAC, marked as default)
+    # The translated audio is the second input (index 1)
     cmd += [
         "-map", "1:a",
         "-c:a:%d" % n_audio, "aac",

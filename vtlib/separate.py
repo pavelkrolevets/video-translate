@@ -63,6 +63,7 @@ def separate_vocals(audio_path: Path, output_dir: Path, model: str = DEMUCS_MODE
         cmd = [
             sys.executable,
             "-m", "demucs.separate",
+            "-n", model,
             "--two-stems=vocals",
             "-o", str(demucs_output),
             str(audio_path),

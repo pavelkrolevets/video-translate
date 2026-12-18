@@ -362,6 +362,7 @@ def run_pipeline_video(model_dir: Path, video_out: Path) -> tuple[bool, str, dic
         "--translate-model", str(model_dir),
         "--output", str(video_out),
         "--original-volume", str(TEST_ORIGINAL_VOLUME),
+        "--embed-subtitles",
         "--quiet",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)

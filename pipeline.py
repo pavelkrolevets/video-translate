@@ -48,6 +48,7 @@ from vtlib import (
     LOUDNORM_TARGET_RANGE, TEMPO_TOLERANCE, TEMPO_MAX_SHIFT,
     CONTEXT_WINDOW_CHUNKS, GLOSSARY_MAX_SOURCE_CHARS, FINAL_QA_MAX_ATTEMPTS,
     DEMUCS_MODEL, DIARIZATION_MODEL, DIARIZATION_BACKEND,
+    SUBTITLE_LINE_MAX_CHARS, SUBTITLE_LINES_PER_CUE,
     
     # Utilities
     log, run_cmd,
@@ -95,7 +96,7 @@ from vtlib import (
 
 from qwen_asr import Qwen3ASRModel
 from transformers import AutoTokenizer, AutoModelForCausalLM
-from vtlib.text import split_text, chunk_time_ranges
+from vtlib.text import split_text, split_text_for_subtitles, chunk_time_ranges
 from vtlib.translate import _load_translation_model, _generate, _free_embedding_model
 from vtlib.asr import _load_asr_model, _word_timings_from_asr
 from vtlib.tts import _load_tts_model, _synthesize_text
@@ -156,8 +157,6 @@ def parse_args():
                    help="Replace the input file with the muxed result (it is NOT modified by default)")
     p.add_argument("--keep-temp", action="store_true",
                    help="Keep the temp directory (do not delete on exit)")
-    p.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE,
-                   help=f"Max chars per translation chunk (default: {DEFAULT_CHUNK_SIZE})")
     p.add_argument("--no-qa", action="store_true",
                    help="Skip the QA gates (back-translation verification and the "
                          "ASR round-trip check of the synthesized audio) for faster runs")
@@ -337,23 +336,14 @@ def main() -> int:
         # Extract word-level timings from ASR result for pause-aware chunking
         word_timings = _word_timings_from_asr(asr_result)
         
-        # Calculate optimal chunk size based on language and timing
-        # Use adaptive chunking to maximize chunk size while ensuring timing constraints
-        target_lang = args.language
-        optimal_chunk_size = calculate_optimal_chunk_size(
-            source_text,
-            target_lang,
-            max_time=0.0,  # No time constraint, use base size
-            base_chunk_size=1200,  # Default base chunk size
-            security_factor=0.9
-        )
-        log(f"  Using adaptive chunk size: {optimal_chunk_size} chars", verbose)
+        # Build subtitle cues with timing (for both translation and subtitles)
+        subtitle_cues = split_text_for_subtitles(source_text, word_timings if word_timings else None, 
+                                                 2 * SUBTITLE_LINE_MAX_CHARS)
+        log(f"  Split into {len(subtitle_cues)} subtitle cue(s)", verbose)
         
-        chunks = split_text(source_text, optimal_chunk_size, word_timings if word_timings else None)
-        log(f"  Split into {len(chunks)} chunk(s)", verbose)
-        
-        # Map each chunk to its source time range (word-level timestamps)
-        chunk_ranges = chunk_time_ranges(source_text, word_timings, chunks)
+        # Extract text and timing separately for the existing pipeline structure
+        chunks = [cue[0] for cue in subtitle_cues]
+        chunk_ranges = [(cue[1], cue[2]) for cue in subtitle_cues]
         for i, (start, end) in enumerate(chunk_ranges):
             log(f"  [{i+1}/{len(chunk_ranges)}] source segment {start:.2f}s -> {end:.2f}s", verbose)
         
@@ -486,8 +476,11 @@ def main() -> int:
         # Write translated-text sidecar (for subtitles)
         step_write_translated(translated, chunk_ranges, output_path, args.language, verbose)
         
-        # Write SRT subtitles if requested
+        # Write subtitles if requested
         subtitle_path = None
+        
+        # Default: traditional chunk-level subtitles
+        # Word-by-word subtitles are available as an option
         if args.embed_subtitles:
             subtitle_path = step_write_subtitles(translated, chunk_ranges, output_path, args.language, verbose)
         

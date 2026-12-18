@@ -13,7 +13,8 @@ Pipeline flow:
   5. Translation
   6. TTS synthesis
   7. Quality checks
-  8. Mux into output video
+  8. Subtitle generation
+  9. Mux into output video (with embedded subtitles)
 
 Usage:
     .venv/bin/python tests/test_full_pipeline.py <input.mkv> [output.mkv]
@@ -27,6 +28,7 @@ The test validates:
   - TTS synthesis produces audio for each chunk
   - Audio quality metrics (peak, RMS, clipping, loudness)
   - Output file creation and structure
+  - Subtitle generation and embedding
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -47,19 +50,56 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from vtlib import (
     ASR_MODEL_PATH, TTS_MODEL_PATH, TRANSLATE_MODEL_PATH,
+    FORCED_ALIGNER_MODEL_PATH, BASE_TTS_MODEL_PATH,
     DEMUCS_MODEL, DIARIZATION_BACKEND,
     DEFAULT_CHUNK_SIZE, DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
     DEFAULT_AUDIO_SR, DEFAULT_TTS_SR,
-    ORIGINAL_BLEND_VOLUME,
+    ORIGINAL_BLEND_VOLUME, SUBTITLE_LINE_MAX_CHARS,
 )
-from vtlib.media import step_extract_audio, probe_duration
+from vtlib.media import step_extract_audio, probe_duration, probe_audio_stream_count
 from vtlib.separate import separate_vocals
 from vtlib.diarize import step_diarize
-from vtlib.asr import step_transcribe
+from vtlib.asr import step_transcribe, _word_timings_from_asr
 from vtlib.translate import step_translate
 from vtlib.tts import step_synthesize
 from vtlib.track import _assemble_track
+from vtlib.output import step_write_subtitles
 from vtlib.util import log
+
+
+def _resolve_device() -> tuple[str, Any]:
+    """Pick the compute device and model dtype (mirrors pipeline.py).
+
+    Prefers the Apple GPU (MPS), then CUDA, then CPU. Returns (device, dtype).
+    """
+    import torch
+    if torch.backends.mps.is_available():
+        device = "mps"
+    elif torch.cuda.is_available():
+        device = "cuda"
+    else:
+        device = "cpu"
+    dtype = torch.float32 if device == "cpu" else torch.bfloat16
+    return device, dtype
+
+
+def _free_model(model) -> None:
+    """Drop a model reference and clear the device memory cache.
+
+    `gc.collect()` alone does not release device (MPS/CUDA) memory, so the
+    next model load can OOM. Mirrors pipeline.py's _free_model.
+    """
+    del model
+    import gc
+    import torch
+    gc.collect()
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif hasattr(torch, "mps") and torch.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:
+        pass
 
 
 def _probe_audio_quality(wav_path: Path) -> dict:
@@ -100,6 +140,7 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
     }
     
     t_start = time.time()
+    device, dtype = _resolve_device()
     
     # --- Stage 0: Validate input ---
     if not input_path.exists():
@@ -200,7 +241,10 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             
             asr_model = Qwen3ASRModel.from_pretrained(
                 str(ASR_MODEL_PATH),
-                device_map="auto",
+                forced_aligner=str(FORCED_ALIGNER_MODEL_PATH),
+                forced_aligner_kwargs={"device_map": device, "dtype": dtype},
+                device_map=device,
+                dtype=dtype,
             )
             
             asr_result = step_transcribe(asr_model, audio_path, verbose)
@@ -222,9 +266,7 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             
             # Free ASR model
-            del asr_model
-            import gc
-            gc.collect()
+            _free_model(asr_model)
             
         except Exception as e:
             results["stages"]["asr"] = {
@@ -242,18 +284,21 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             # Load translation model
             trans_tok = AutoTokenizer.from_pretrained(str(TRANSLATE_MODEL_PATH))
             trans_model = AutoModelForCausalLM.from_pretrained(
-                str(TRANSLATE_MODEL_PATH), device_map="auto"
+                str(TRANSLATE_MODEL_PATH), device_map=device, dtype=dtype
             )
             
-            # Split text into chunks
-            from vtlib.text import split_text, chunk_time_ranges
+            # Split text into subtitle cues, timed from the ASR word-level timestamps
+            from vtlib.text import split_text_for_subtitles
             
-            chunks = split_text(asr_result.text, DEFAULT_CHUNK_SIZE, None)
-            chunk_ranges = chunk_time_ranges(asr_result.text, None, chunks)
+            word_timings = _word_timings_from_asr(asr_result)
+            subtitle_cues = split_text_for_subtitles(asr_result.text, word_timings if word_timings else None, 
+                                                     2 * SUBTITLE_LINE_MAX_CHARS)
+            chunks = [cue[0] for cue in subtitle_cues]
+            chunk_ranges = [(cue[1], cue[2]) for cue in subtitle_cues]
             
             # Translate
             translated, brief = step_translate(
-                trans_model, trans_tok, chunks, "auto", verbose,
+                trans_model, trans_tok, chunks, device, verbose,
                 source_lang=asr_result.language, target_lang=DEFAULT_LANGUAGE,
                 chunk_ranges=chunk_ranges
             )
@@ -275,8 +320,8 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             
             # Free translation model
-            del trans_model, trans_tok
-            gc.collect()
+            _free_model(trans_model)
+            del trans_tok
             
         except Exception as e:
             results["stages"]["translate"] = {
@@ -292,7 +337,8 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             from vtlib.tts import _load_tts_model, _synthesize_text
             
             # Load TTS model
-            tts_model = _load_tts_model(TTS_MODEL_PATH, None, DEFAULT_SPEAKER, "auto", verbose)
+            tts_model = _load_tts_model(TTS_MODEL_PATH, BASE_TTS_MODEL_PATH, DEFAULT_SPEAKER,
+                                       device, dtype, verbose)
             if tts_model is None:
                 results["stages"]["tts"] = {
                     "status": "failed",
@@ -301,14 +347,21 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
                 }
                 return False, results
             
-            # Synthesize each chunk
+            # Synthesize each chunk, keeping the text/timing lists aligned with the
+            # audio that is actually produced.
             chunk_audios = []
-            for i, (chunk, (start, end)) in enumerate(zip(translated, chunk_ranges)):
-                log(f"  Synthesizing chunk {i+1}/{len(translated)}...", verbose)
+            synced_translated = []
+            synced_ranges = []
+            for chunk, (start, end) in zip(translated, chunk_ranges):
+                if not chunk.strip():
+                    continue
+                log(f"  Synthesizing chunk ({len(chunk)} chars)...", verbose)
                 
-                audio = _synthesize_text(tts_model, chunk, DEFAULT_SPEAKER, DEFAULT_LANGUAGE, verbose)
-                if audio is not None and len(audio) > 0:
-                    chunk_audios.append((audio, start, end))
+                result = _synthesize_text(tts_model, chunk, DEFAULT_SPEAKER, DEFAULT_LANGUAGE, None, verbose)
+                if result is not None and len(result[0]) > 0:
+                    chunk_audios.append(result)  # (wav, sr)
+                    synced_translated.append(chunk)
+                    synced_ranges.append((start, end))
             
             if not chunk_audios:
                 results["stages"]["tts"] = {
@@ -318,16 +371,20 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
                 }
                 return False, results
             
+            # Rebind to the aligned lists so track assembly and subtitles stay in
+            # sync with the audio that was produced.
+            translated = synced_translated
+            chunk_ranges = synced_ranges
+            
             results["stages"]["tts"] = {
                 "status": "ok",
                 "duration_s": round(time.time() - t0, 3),
                 "num_chunks": len(chunk_audios),
-                "total_audio_s": round(sum(end - start for audio, start, end in chunk_audios), 2)
+                "total_audio_s": round(sum(len(w) / s for w, s in chunk_audios), 2)
             }
             
             # Free TTS model
-            del tts_model
-            gc.collect()
+            _free_model(tts_model)
             
         except Exception as e:
             results["stages"]["tts"] = {
@@ -366,26 +423,99 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             return False, results
         
-        # --- Stage 8: Write output ---
+        # --- Stage 8: Blend and write output ---
         if output_path is None:
             output_path = input_path.with_name(input_path.stem + ".test_output.mkv")
+        
+        # Blend the original audio underneath the translated track
+        from vtlib.track import blend_original_track
+        original_volume = ORIGINAL_BLEND_VOLUME
+        full_wav = blend_original_track(full_wav, sr, audio_path,
+                                       volume=original_volume,
+                                       verbose=verbose)
         
         # Write translated audio
         translated_wav = temp_dir / "translated.wav"
         sf.write(str(translated_wav), full_wav, sr)
         
-        # Mux with input video
+        # Generate subtitles
+        t0 = time.time()
+        try:
+            subtitle_path = step_write_subtitles(
+                translated, chunk_ranges, output_path, DEFAULT_LANGUAGE, verbose
+            )
+            
+            if subtitle_path is None or not subtitle_path.exists():
+                results["stages"]["subtitles"] = {
+                    "status": "failed",
+                    "error": "Subtitle file was not created",
+                    "duration_s": round(time.time() - t0, 3)
+                }
+                return False, results
+            
+            # Verify subtitle file has content
+            subtitle_content = subtitle_path.read_text(encoding="utf-8")
+            if not subtitle_content.strip():
+                results["stages"]["subtitles"] = {
+                    "status": "failed",
+                    "error": "Subtitle file is empty",
+                    "duration_s": round(time.time() - t0, 3)
+                }
+                return False, results
+            
+            # Count cues and check timing
+            cue_count = subtitle_content.count("-->")
+            subtitle_info = {
+                "path": str(subtitle_path),
+                "size_bytes": subtitle_path.stat().st_size,
+                "cue_count": cue_count,
+            }
+            
+            results["stages"]["subtitles"] = {
+                "status": "ok",
+                "duration_s": round(time.time() - t0, 3),
+                "output": subtitle_info
+            }
+            
+        except Exception as e:
+            results["stages"]["subtitles"] = {
+                "status": "failed",
+                "error": str(e),
+                "duration_s": round(time.time() - t0, 3)
+            }
+            return False, results
+        
+        # Mux with input video and subtitles
         t0 = time.time()
         try:
             cmd = [
                 "ffmpeg", "-y",
                 "-i", str(input_path),
                 "-i", str(translated_wav),
-                "-map", "0:v",  # Original video
-                "-map", "1:a",  # Translated audio
-                "-c:v", "copy",  # Copy video stream (no re-encode)
-                "-c:a", "aac",  # AAC audio
-                "-b:a", "192k",  # Bitrate
+            ]
+            
+            # Add subtitle input if available
+            if subtitle_path and subtitle_path.exists():
+                cmd += ["-i", str(subtitle_path)]
+                cmd += [
+                    "-map", "0:v",  # Original video
+                    "-map", "1:a",  # Translated audio
+                    "-map", "2:0",  # Subtitle stream
+                    "-c:v", "copy",  # Copy video stream (no re-encode)
+                    "-c:a", "aac",  # AAC audio
+                    "-b:a", "192k",  # Bitrate
+                    "-c:s", "srt",  # Subtitle codec
+                ]
+            else:
+                cmd += [
+                    "-map", "0:v",  # Original video
+                    "-map", "1:a",  # Translated audio
+                    "-c:v", "copy",  # Copy video stream (no re-encode)
+                    "-c:a", "aac",  # AAC audio
+                    "-b:a", "192k",  # Bitrate
+                ]
+            
+            cmd += [
                 "-strict", "experimental",
                 str(output_path)
             ]
@@ -434,7 +564,8 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             "asr_produced_text": "asr" in results["stages"] and results["stages"]["asr"]["status"] == "ok",
             "translation_produced_text": "translate" in results["stages"] and results["stages"]["translate"]["status"] == "ok",
             "tts_produced_audio": "tts" in results["stages"] and results["stages"]["tts"]["status"] == "ok",
-            "output_has_audio": False,  # TODO: verify audio stream exists
+            "subtitles_generated": "subtitles" in results["stages"] and results["stages"]["subtitles"]["status"] == "ok",
+            "output_has_audio": probe_audio_stream_count(output_path) > 0,
         }
         
         # Count passed checks
@@ -479,7 +610,7 @@ def main() -> int:
     p = argparse.ArgumentParser(
         description="Test the full voice-translation pipeline end-to-end. "
                     "This validates Demucs separation, diarization, ASR, translation, "
-                    "TTS, and muxing."
+                    "TTS, subtitle generation, and muxing with embedded subtitles."
     )
     p.add_argument("input", type=Path, nargs="?",
                    help="Input video file (default: tests/test_input.mkv)")
@@ -520,7 +651,7 @@ def main() -> int:
         print(f"  {status:8} {stage:12} ({duration}s)")
     
     print()
-    print(f"Checks passed: {results.get('checks_passed', '?')}/{len(results.get('checks', {}))}")
+    print(f"Checks passed: {results.get('checks_passed', '?')}")
     print(f"Total time: {elapsed:.2f}s")
     
     if success:

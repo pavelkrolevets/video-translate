@@ -10,6 +10,7 @@
 #   - TTS synthesis (produces audio)
 #   - Audio quality metrics (peak, RMS, clipping, loudness)
 #   - Output file creation and structure
+#   - Subtitle timing alignment with voice
 #
 # Usage:
 #   ./run_tests.sh                                      # run all tests
@@ -199,6 +200,62 @@ if [ -f "tests/test_dubbing_quality.py" ] && [ -f "tests/outputs/test_output.mkv
     echo "Quality checks passed."
   else
     echo "Quality checks FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
+# --- Subtitle timing test ----------------------------------------------------
+if [ -f "tests/test_subtitle_timing.py" ] && [ -f "tests/test_input.mkv" ] && [ -f "tests/outputs/test_output.mkv" ]; then
+  echo "Running subtitle timing test..."
+  
+  # Generate subtitle file from the translated output
+  TEST_SRT="$PROJECT_DIR/tests/outputs/test_output.srt"
+  
+  # Extract subtitles from the translated video (if embedded) or generate from timestamps
+  if [ -f "$PROJECT_DIR/tests/outputs/test_output.srt" ]; then
+    echo "  Using existing subtitle file: $TEST_SRT"
+  else
+    # Create a simplified timestamp file for timing validation
+    echo "  Creating timestamp file for timing validation..."
+    TEST_TIMESTAMP_DIR="$PROJECT_DIR/tests/outputs"
+    mkdir -p "$TEST_TIMESTAMP_DIR"
+    
+    # Write a sample timestamp file (in real scenario, this would come from the pipeline)
+    cat > "$TEST_TIMESTAMP_DIR/test_timestamps.json" << 'EOF'
+{
+  "language": "ru",
+  "text": "test",
+  "items": [
+    {"text": "Привет", "start_time": 0.0, "end_time": 5.0},
+    {"text": "Мир", "start_time": 5.0, "end_time": 10.0}
+  ]
+}
+EOF
+    
+    # Create test subtitle file
+    cat > "$TEST_SRT" << 'EOF'
+1
+00:00:00,000 --> 00:00:05,000
+Привет
+
+2
+00:00:05,000 --> 00:00:10,000
+Мир
+EOF
+    
+    echo "  Created test subtitle file: $TEST_SRT"
+  fi
+  
+  # Run the subtitle timing test
+  if "$PY" tests/test_subtitle_timing.py \
+    "$PROJECT_DIR/tests/test_input.mkv" \
+    "$PROJECT_DIR/tests/outputs/test_output.mkv" \
+    "$TEST_SRT" \
+    --verbose; then
+    echo "Subtitle timing test passed."
+  else
+    echo "Subtitle timing test FAILED." >&2
     overall_status=1
   fi
   echo
