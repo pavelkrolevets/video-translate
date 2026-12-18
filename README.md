@@ -350,7 +350,7 @@ tests/outputs/<name>/translated.mkv  — the test clip translated end to end wit
 ./run_tests.sh --structural-only                      # skip loading the models
 ./run_tests.sh --model qwen3-4b-instruct-2507          # test a single model
 make test-models                                       # test all models (skips the menu)
-make test                                                # pipeline smoke test on tests/test_input.mkv
+make test                                                # pipeline smoke test on tests/test_speech_rate.mkv
 ```
 
 ## Measuring dubbing quality

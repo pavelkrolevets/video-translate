@@ -623,9 +623,9 @@ def main() -> int:
                     "TTS, subtitle generation, and muxing with embedded subtitles."
     )
     p.add_argument("input", type=Path, nargs="?",
-                   help="Input video file (default: tests/test_input.mkv)")
+                   help="Input video file (default: tests/test_speech_rate.mkv)")
     p.add_argument("output", type=Path, nargs="?",
-                   help="Output video file (default: tests/outputs/test_output.mkv)")
+                   help="Output video file (default: tests/test_speech_rate.translated.mkv)")
     p.add_argument("--verbose", "-v", action="store_true",
                    help="Print progress messages")
     
@@ -633,11 +633,11 @@ def main() -> int:
     
     # Default input
     if args.input is None:
-        args.input = Path(__file__).resolve().parent / "test_input.mkv"
+        args.input = Path(__file__).resolve().parent / "test_speech_rate.mkv"
     
     # Default output
     if args.output is None:
-        args.output = Path(__file__).resolve().parent / "outputs" / "test_output.mkv"
+        args.output = Path(__file__).resolve().parent / "test_speech_rate.translated.mkv"
     
     print(f"=== Full Pipeline Test ===")
     print(f"Input:  {args.input}")

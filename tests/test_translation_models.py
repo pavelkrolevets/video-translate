@@ -57,7 +57,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TESTS_DIR = Path(__file__).resolve().parent
 MODELS_DIR = PROJECT_ROOT / "models"
-TEST_INPUT = TESTS_DIR / "test_input.mkv"
+TEST_INPUT = TESTS_DIR / "test_speech_rate.mkv"
 # Each translation model writes its results here, in its own file, so models
 # never overwrite each other's output.
 OUTPUTS_DIR = TESTS_DIR / "outputs"

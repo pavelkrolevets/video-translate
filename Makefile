@@ -37,7 +37,7 @@ stop:
 
 # Run the test media through the pipeline (smoke test).
 test:
-	$(PY) pipeline.py tests/test_input.mkv --output tests/outputs/test_output.mkv
+	$(PY) pipeline.py tests/test_speech_rate.mkv --output tests/test_speech_rate.translated.mkv
 
 # Check every translation model downloaded into models/ (structure + a short
 # generate per model); each model's results go to tests/outputs/<name>.*
@@ -50,12 +50,12 @@ test-models:
 # exits non-zero if any check fails.
 # Requires a prior `make test` run to produce the output file.
 test-quality:
-	@if [ ! -f tests/outputs/test_output.mkv ]; then \
+	@if [ ! -f tests/test_speech_rate.translated.mkv ]; then \
 		echo "ERROR: no test output found. Run 'make test' first (or pass files manually):"; \
 		echo "  $(PY) tests/test_dubbing_quality.py <original> <translated> [--json report.json]"; \
 		exit 2; \
 	fi
-	$(PY) tests/test_dubbing_quality.py tests/test_input.mkv tests/outputs/test_output.mkv --json tests/outputs/quality_report.json
+	$(PY) tests/test_dubbing_quality.py tests/test_speech_rate.mkv tests/test_speech_rate.translated.mkv --json tests/test_speech_rate.translated.quality.json
 
 # Remove build artifacts and caches.
 clean:
