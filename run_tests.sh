@@ -100,6 +100,8 @@ if [ -f "tests/test_full_pipeline.py" ]; then
           "$PROJECT_DIR/tests/test_speech_rate.translated.timestamps.json" \
           "$PROJECT_DIR/tests/test_speech_rate.translated.translated.json" \
           "$PROJECT_DIR/tests/test_speech_rate.translated.srt" \
+          "$PROJECT_DIR/tests/test_speech_rate.translated.quality.json" \
+          "$PROJECT_DIR/tests/speech_rate_report.json" \
           "$PROJECT_DIR/tests/pipeline_test_results.json" \
           "$PROJECT_DIR/tests/pipeline_test_viewer.html" \
           "$PROJECT_DIR/tests/pipeline.log"
