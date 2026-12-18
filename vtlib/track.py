@@ -6,7 +6,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 import scipy.signal
-from .config import ORIGINAL_BLEND_VOLUME, DEFAULT_TTS_SR, TEMPO_TOLERANCE, TEMPO_MAX_SHIFT
+from .config import (ORIGINAL_BLEND_VOLUME, DEFAULT_TTS_SR, TEMPO_TOLERANCE, TEMPO_MAX_SHIFT,
+                     TEMPO_MAX_SLOWDOWN, PLACEMENT_GAP, PLACEMENT_MAX_DRIFT, PLACEMENT_HARD_MAX_SPEEDUP)
 from .util import log
 
 
@@ -125,6 +126,169 @@ def blend_original_track(track: np.ndarray, sr: int, original_wav: Path,
     mixed[:n] += volume * orig[:n]
     log(f"  blended original audio underneath at {volume:.0%} volume", verbose)
     return mixed
+
+def place_dub_units(
+    chunk_audios: list[tuple[np.ndarray, int]],
+    starts: list[float],
+    ends: list[float],
+    next_starts: list[float],
+    total_duration: float,
+    verbose: bool = True,
+    tempo_match: bool = True,
+    max_tempo_shift: float = TEMPO_MAX_SHIFT,
+    gap: float = PLACEMENT_GAP,
+    max_drift: float = PLACEMENT_MAX_DRIFT,
+    hard_max_speedup: float = PLACEMENT_HARD_MAX_SPEEDUP,
+) -> tuple[np.ndarray, int, list[dict]]:
+    """Place dub units on the timeline without ever overwriting one another.
+
+    Each unit starts at its source start - or, if the previous unit is still
+    playing, right after it (a "push"; the delay is the unit's drift). With
+    `tempo_match`, a unit longer than its slot (time until the next unit's source
+    start) is sped up to fit, at most x(1 + max_tempo_shift) - or up to
+    `hard_max_speedup` while drift exceeds `max_drift`, so a pushed sequence catches
+    up. A unit shorter than its source window is slowed down to fill it, but by no
+    more than TEMPO_MAX_SLOWDOWN (stretched speech drawls; silence is better).
+    Nothing is truncated except audio running past the end of the media.
+
+    Returns (track, sr, placements): one dict per unit with start/end on the
+    timeline, applied speed, natural duration, and drift.
+    """
+    if not chunk_audios:
+        raise RuntimeError("No audio chunks to assemble.")
+    sr = chunk_audios[0][1] or DEFAULT_TTS_SR
+    total_samples = int(round(total_duration * sr))
+    track = np.zeros(total_samples, dtype=np.float32)
+    max_speedup = 1.0 + max(0.0, max_tempo_shift)
+    min_speed = 1.0 - min(TEMPO_MAX_SLOWDOWN, max(0.0, max_tempo_shift))
+    placements: list[dict] = []
+    prev_end = None
+    for i, (wav, chunk_sr) in enumerate(chunk_audios):
+        wav = np.asarray(wav, dtype=np.float32)
+        if chunk_sr != sr:
+            wav = scipy.signal.resample(wav, int(round(len(wav) * sr / chunk_sr))).astype(np.float32)
+        natural = len(wav) / sr
+        start = starts[i] if prev_end is None else max(starts[i], prev_end + gap)
+        drift = start - starts[i]
+        speed = 1.0
+        if tempo_match and natural > 0:
+            avail = max(0.25, next_starts[i] - gap - start)
+            if natural > avail:
+                cap = hard_max_speedup if drift > max_drift else max_speedup
+                speed = min(natural / avail, max(cap, max_speedup))
+            elif ends[i] - start > natural:
+                speed = max(natural / (ends[i] - start), min_speed)
+            if abs(speed - 1.0) > TEMPO_TOLERANCE:
+                wav = _stretch_wav(wav, sr, natural / speed, verbose=verbose)
+            else:
+                speed = 1.0
+        placed = len(wav) / sr
+        a = int(round(start * sr))
+        if a >= total_samples:
+            log(f"    WARNING: unit {i + 1} starts after the end of the media; dropped", verbose)
+            placements.append({"start": start, "end": start, "speed": speed, "natural": natural,
+                               "drift": drift, "cut": placed})
+            continue
+        b = min(total_samples, a + len(wav))
+        track[a:b] = wav[: b - a]
+        placements.append({"start": start, "end": start + placed, "speed": speed, "natural": natural,
+                           "drift": drift, "cut": max(0.0, (a + len(wav) - total_samples) / sr)})
+        if abs(speed - 1.0) > TEMPO_TOLERANCE or drift > 0.01:
+            log(f"    unit {i + 1}: {natural:.2f}s -> {placed:.2f}s (x{speed:.2f})"
+                + (f", pushed +{drift:.2f}s" if drift > 0.01 else ""), verbose)
+        prev_end = start + placed
+
+    drifts = [p["drift"] for p in placements]
+    fast = sum(1 for p in placements if p["speed"] > 1.0 + TEMPO_TOLERANCE)
+    log(f"  placed {len(placements)} unit(s): {fast} sped up (max x{max(p['speed'] for p in placements):.2f}), "
+        f"drift mean {np.mean(drifts):.2f}s / max {max(drifts):.2f}s", verbose)
+    return track, sr, placements
+
+
+def _read_mono(path: Path, sr: int) -> np.ndarray:
+    """Read an audio file as mono float32 at `sr` (soxr resampling: fast, low memory)."""
+    import soxr
+    wav, wav_sr = sf.read(str(path), dtype="float32", always_2d=False)
+    wav = np.asarray(wav, dtype=np.float32)
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    if wav_sr != sr:
+        wav = np.asarray(soxr.resample(wav, wav_sr, sr), dtype=np.float32)
+    return wav
+
+
+def _integrated_lufs(wav: np.ndarray, sr: int, work_dir: Path) -> float | None:
+    """Integrated loudness (LUFS) of an in-memory signal (ffmpeg loudnorm measurement)."""
+    from .media import _measure_loudness
+    probe = work_dir / "_loudness_probe.wav"
+    sf.write(str(probe), wav, sr, subtype="FLOAT")
+    try:
+        measured = _measure_loudness(probe)
+    finally:
+        probe.unlink(missing_ok=True)
+    try:
+        value = float(measured["input_i"]) if measured else None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value if value is not None and np.isfinite(value) and value > -70.0 else None
+
+
+def mix_dub_over_original(dub: np.ndarray, sr: int, voice_path: Path,
+                          background_path: Path | None = None,
+                          voice_volume: float = ORIGINAL_BLEND_VOLUME,
+                          work_dir: Path | None = None,
+                          verbose: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Mix the dub over the original soundtrack; returns (mix, level-matched dub, bed).
+
+    1. The dub is gain-matched to the integrated loudness of the original voice, so it
+       replaces the original dialogue at the same level (raw TTS is typically ~10 dB
+       quieter than mastered dialogue).
+    2. The background stem (music/effects from vocal separation) is added at unity gain,
+       keeping the original dialogue-to-background balance.
+    3. The original voice is added at `voice_volume` of its own level - which, after
+       step 1, is relative to the dub: 0.3 sits ~10 dB under it.
+
+    Without a separated background, `voice_path` is the full original mix (voice and
+    background together) and is added at `voice_volume`, as before. bed = what plays
+    under the dub (background + original voice), at the same scale as the mix.
+    """
+    import tempfile
+    tmp_ctx = tempfile.TemporaryDirectory() if work_dir is None else None
+    probe_dir = Path(tmp_ctx.name) if tmp_ctx else work_dir
+    try:
+        voice = _read_mono(voice_path, sr)
+        dub_lufs = _integrated_lufs(dub, sr, probe_dir)
+        voice_lufs = _integrated_lufs(voice, sr, probe_dir)
+    finally:
+        if tmp_ctx:
+            tmp_ctx.cleanup()
+
+    gain_db = 0.0
+    if dub_lufs is not None and voice_lufs is not None:
+        gain_db = float(np.clip(voice_lufs - dub_lufs, -20.0, 20.0))
+        log(f"  dub {dub_lufs:.1f} LUFS -> matched to original dialogue {voice_lufs:.1f} LUFS "
+            f"({gain_db:+.1f} dB)", verbose)
+    else:
+        log("  WARNING: could not measure loudness; dub mixed without level matching", verbose)
+    dub_matched = dub.astype(np.float32) * np.float32(10 ** (gain_db / 20))
+
+    n = len(dub_matched)
+
+    def _fit(x: np.ndarray) -> np.ndarray:
+        out = np.zeros(n, dtype=np.float32)
+        out[:min(n, len(x))] = x[:n]
+        return out
+
+    bed = _fit(voice) * np.float32(voice_volume)
+    if background_path is not None and Path(background_path).exists():
+        bed += _fit(_read_mono(background_path, sr))
+        log(f"  mixed the dub over the original soundtrack: background stem at full level, "
+            f"original voice at {voice_volume:.0%} under the dub", verbose)
+    else:
+        log(f"  mixed the dub over the original soundtrack: original audio at {voice_volume:.0%} "
+            "under the dub (no separated background)", verbose)
+    return dub_matched + bed, dub_matched, bed
+
 
 def _assemble_track(
     chunk_audios: list[tuple[np.ndarray, int]],

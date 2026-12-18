@@ -26,12 +26,17 @@ from .chunking import (
 from .media import step_extract_audio, probe_duration, probe_audio_stream_count, _measure_loudness, normalize_loudness, step_write_audio
 from .metrics import measure_audio_quality
 from .separate import separate_vocals, separate_vocals_fallback, get_demucs_model_info
-from .diarize import step_diarize, segments_to_speaker_map, assign_speaker_to_text
+from .diarize import (step_diarize, segments_to_speaker_map, assign_speaker_to_text,
+                      start_diarization, finish_diarization, cancel_diarization, diarization_timeout)
 from .translate import step_translate, _generate, _backtranslate, _retry_translation, _qa_gate, _load_translation_model
-from .tts import step_synthesize, _tts_generate, _synthesize_text, _load_tts_model
+from .tts import step_synthesize, _tts_generate, _synthesize_text, _load_tts_model, synthesize_units, trim_edges
 from .asr import step_transcribe, _transcribe_audio, _word_timings_from_asr, _load_asr_model
-from .track import build_full_track, _assemble_track, blend_original_track, _stretch_wav
-from .output import step_write_timestamps, step_write_translated, step_write_subtitles
+from .track import (build_full_track, _assemble_track, blend_original_track, _stretch_wav,
+                    mix_dub_over_original, place_dub_units)
+from .output import (step_write_timestamps, step_write_translated, step_write_subtitles,
+                     step_write_unit_subtitles)
+from .units import (Word, DubUnit, restore_punctuation, repair_word_timings, build_dub_units,
+                    subtitle_cues, wrap_cue_lines)
 from .mux import step_mux
 from .qa import step_speech_qa, step_track_qa
 
@@ -45,6 +50,8 @@ __all__ = [
     "LANG_CHARS_PER_SECOND", "BUDGET_SAFETY_FACTOR", "DEFAULT_MAX_BUDGET_RETRIES",
     "EMBEDDING_MODEL_ID", "SPEECH_QA_MAX_ATTEMPTS", "SPEECH_QA_MIN_SIMILARITY",
     "LOUDNORM_TARGET_RANGE", "TEMPO_TOLERANCE", "TEMPO_MAX_SHIFT",
+    "SEMANTIC_QA_THRESHOLD", "GLOSSARY_MAX_TERMS", "ASR_MAX_NEW_TOKENS", "LOUDNORM_PEAK_LIMIT_DBFS",
+    "DIARIZATION_MIN_TIMEOUT", "DIARIZATION_TIMEOUT_PER_AUDIO_SECOND",
     "CONTEXT_WINDOW_CHUNKS", "GLOSSARY_MAX_SOURCE_CHARS", "FINAL_QA_MAX_ATTEMPTS",
     "DEMUCS_MODEL", "DIARIZATION_MODEL", "DIARIZATION_MODEL_DIARIZEN", "DIARIZATION_BACKEND",
     
@@ -63,6 +70,7 @@ __all__ = [
     
     # Speaker diarization
     "step_diarize", "segments_to_speaker_map", "assign_speaker_to_text",
+    "start_diarization", "finish_diarization", "cancel_diarization", "diarization_timeout",
     
     # Audio quality metrics
     "measure_audio_quality",
@@ -72,16 +80,21 @@ __all__ = [
     "_qa_gate", "_load_translation_model",
     
     # TTS synthesis
-    "step_synthesize", "_tts_generate", "_synthesize_text", "_load_tts_model",
+    "step_synthesize", "_tts_generate", "_synthesize_text", "_load_tts_model", "synthesize_units", "trim_edges",
     
     # ASR transcription
     "step_transcribe", "_transcribe_audio", "_word_timings_from_asr", "_load_asr_model",
     
     # Track assembly
     "build_full_track", "blend_original_track", "_assemble_track", "_stretch_wav",
+    "mix_dub_over_original", "place_dub_units",
     
     # Output sidecars
-    "step_write_timestamps", "step_write_translated", "step_write_subtitles",
+    "step_write_timestamps", "step_write_translated", "step_write_subtitles", "step_write_unit_subtitles",
+
+    # Dubbing units
+    "Word", "DubUnit", "restore_punctuation", "repair_word_timings", "build_dub_units",
+    "subtitle_cues", "wrap_cue_lines",
     
     # Muxing
     "step_mux",

@@ -6,17 +6,19 @@ import gc
 from pathlib import Path
 import numpy as np
 from qwen_tts import Qwen3TTSModel
-from .config import DEFAULT_TTS_SR
+from .config import DEFAULT_TTS_SR, TTS_BATCH_SIZE, PHRASE_SPLIT_CHARS
 from .util import log
 from .text import _split_into_phrases, _split_by_comma
 
 
 def _tts_generate(tts_model, text: str, speaker: str, language: str,
-                  ref_audio: str | None, use_clone: bool) -> tuple[np.ndarray | None, int]:
+                  ref_audio: str | None, use_clone: bool,
+                  instruct: str | None = None) -> tuple[np.ndarray | None, int]:
     """Call the Qwen3-TTS model to synthesize one text, returning (wav, sr) or (None, 0).
 
     Uses generate_voice_clone (with the reference audio) when `use_clone`, otherwise
-    generate_custom_voice with the named speaker.
+    generate_custom_voice with the named speaker and an optional style `instruct`
+    (e.g. config.FAST_PACE_INSTRUCT; voice cloning has no instruct parameter).
     """
     if use_clone:
         results, srate = tts_model.generate_voice_clone(
@@ -25,11 +27,88 @@ def _tts_generate(tts_model, text: str, speaker: str, language: str,
         )
     else:
         results, srate = tts_model.generate_custom_voice(
-            text=[text], speaker=[speaker], language=[language], non_streaming_mode=True,
+            text=[text], speaker=[speaker], language=[language],
+            instruct=[instruct or ""], non_streaming_mode=True,
         )
     if results:
         return np.asarray(results[0], dtype=np.float32), srate
     return None, 0
+
+
+def trim_edges(wav: np.ndarray, sr: int, floor_db: float = -50.0, pad_s: float = 0.03) -> np.ndarray:
+    """Trim leading/trailing near-silence (keeping `pad_s` of margin) so timing uses speech only."""
+    idx = np.flatnonzero(np.abs(wav) > 10 ** (floor_db / 20))
+    if idx.size == 0:
+        return wav
+    pad = int(pad_s * sr)
+    return wav[max(0, idx[0] - pad): min(len(wav), idx[-1] + 1 + pad)]
+
+
+def synthesize_units(tts_model, texts: list[str], speaker: str, language: str,
+                     ref_audio: str | None = None, instructs: list[str] | None = None,
+                     batch_size: int = TTS_BATCH_SIZE, phrase_level: bool = True,
+                     verbose: bool = True) -> list[tuple[np.ndarray, int] | None]:
+    """Synthesize dubbing units: batched TTS calls, optional per-unit style instruction.
+
+    Units longer than PHRASE_SPLIT_CHARS are synthesized phrase by phrase (when
+    `phrase_level`) and joined with short gaps. Several texts go into one TTS call
+    (named speakers only; voice cloning stays sequential), which is ~2x faster than
+    one call per unit. Returns (wav, sr) per text with edge silence trimmed, or None
+    where synthesis failed.
+    """
+    clone = str(speaker).strip().lower() == "clone"
+    jobs: list[tuple[int, str, str]] = []          # (unit index, text, instruct)
+    for i, text in enumerate(texts):
+        if not text.strip():
+            continue
+        parts = (_split_into_phrases(text, max_phrase_chars=PHRASE_SPLIT_CHARS)
+                 if phrase_level and len(text) > PHRASE_SPLIT_CHARS else [text])
+        ins = (instructs[i] if instructs else "") or ""
+        jobs.extend((i, p, "" if clone else ins) for p in parts if p.strip())
+
+    results: list[tuple[np.ndarray, int] | None] = [None] * len(jobs)
+
+    def _one(k: int) -> None:
+        i, p, ins = jobs[k]
+        try:
+            wav, sr = _tts_generate(tts_model, p, speaker, language, ref_audio, clone, ins or None)
+            results[k] = (wav, sr) if wav is not None else None
+        except Exception as e:  # noqa: BLE001
+            log(f"    WARNING: TTS synthesis failed for unit {i + 1}: {e}", verbose)
+
+    step = 1 if clone else max(1, batch_size)
+    for b in range(0, len(jobs), step):
+        batch = list(range(b, min(len(jobs), b + step)))
+        if len(batch) == 1:
+            _one(batch[0])
+            continue
+        try:
+            wavs, sr = tts_model.generate_custom_voice(
+                text=[jobs[k][1] for k in batch], speaker=[speaker] * len(batch),
+                language=[language] * len(batch), instruct=[jobs[k][2] for k in batch],
+                non_streaming_mode=True,
+            )
+            for k, w in zip(batch, wavs):
+                results[k] = (np.asarray(w, dtype=np.float32), sr)
+        except Exception as e:  # noqa: BLE001
+            log(f"    WARNING: batched TTS failed ({e}); synthesizing one by one", verbose)
+            for k in batch:
+                _one(k)
+
+    out: list[tuple[np.ndarray, int] | None] = [None] * len(texts)
+    for i in range(len(texts)):
+        parts = [results[k] for k, job in enumerate(jobs) if job[0] == i and results[k] is not None]
+        if not parts:
+            continue
+        sr = parts[0][1]
+        gap = np.zeros(int(0.12 * sr), dtype=np.float32)
+        pieces: list[np.ndarray] = []
+        for n, (w, _) in enumerate(parts):
+            if n:
+                pieces.append(gap)
+            pieces.append(trim_edges(w, sr))
+        out[i] = (np.concatenate(pieces), sr)
+    return out
 
 def step_synthesize(tts_model, translated_chunks, speaker, language, verbose,
                    ref_audio: str | None = None, use_phrase_level: bool = True,
@@ -103,11 +182,12 @@ def step_synthesize(tts_model, translated_chunks, speaker, language, verbose,
     return out
 
 def _synthesize_text(tts_model, text: str, speaker: str, language: str,
-                     ref_audio: str | None, verbose: bool) -> tuple[np.ndarray, int] | None:
+                     ref_audio: str | None, verbose: bool,
+                     instruct: str | None = None) -> tuple[np.ndarray, int] | None:
     """Synthesize one text string to a (wav, sr) tuple, or None if the model failed."""
     try:
         use_clone = speaker.strip().lower() == "clone" and ref_audio
-        wav, sr = _tts_generate(tts_model, text, speaker, language, ref_audio, use_clone)
+        wav, sr = _tts_generate(tts_model, text, speaker, language, ref_audio, use_clone, instruct)
         if wav is not None:
             return (wav, sr)
     except Exception as e:  # noqa: BLE001

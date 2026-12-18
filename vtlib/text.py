@@ -428,10 +428,10 @@ def _split_by_comma(text: str, max_chars: int) -> list[str]:
     return result if result else [text]
 
 def _format_srt_time(seconds: float) -> str:
-    """Format seconds as SRT timestamp (HH:MM:SS,mmm)."""
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    ms = int((seconds - int(seconds)) * 1000)
+    """Format seconds as SRT timestamp (HH:MM:SS,mmm), rounded to the nearest millisecond."""
+    total_ms = int(round(max(0.0, seconds) * 1000))
+    h, rem = divmod(total_ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1000)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 

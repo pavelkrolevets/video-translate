@@ -19,14 +19,16 @@ API calls.
 | 3 | Speaker diarization (optional) | `pyannote-audio` | speaker segments (start, end, speaker) |
 | 4 | Transcription | `Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B` | source text + word-level timestamps |
 | 5 | Translation | `Qwen3-4B-Instruct-2507` (chat template, greedy) | Russian text (per ~800-char chunk, three-pass with QA gate) |
-| 6 | Speech synthesis | `Qwen3-TTS-12Hz-1.7B-CustomVoice` (named speaker) **or** `Qwen3-TTS-12Hz-1.7B-Base` (Clone) | per-chunk WAV |
+| 6 | Speech synthesis | `Qwen3-TTS-12Hz-1.7B-CustomVoice` (named speaker) **or** `Qwen3-TTS-12Hz-1.7B-Base` (Clone) | per-sentence WAV, fitted to its time slot |
 | 7 | Timestamps | sidecar JSON | `<stem>.timestamps.json` (includes speaker segments if diarization enabled) |
 | 8 | Mux | `ffmpeg` (`-c:v copy`, original audio copied as non-default + AAC Russian track = primary) | a new MKV next to the input (`<stem>.translated.mkv`; input file untouched) |
 
-Each translated chunk is placed at the source segment timing (per-segment placement to source
-timing), and the original audio is mixed in underneath at a configurable volume (30% by default,
-`--original-volume`), producing a full Russian
-voice track with the source speech faintly audible. The translated Russian track is written to a new MKV
+Each translated sentence is placed at its source timing (fitted to the time until the next
+sentence by pace, light time-stretch, or condensing, never cutting into the next one) and mixed
+over the original soundtrack: the dub is loudness-matched to the original
+dialogue, the separated background (music/effects) stays at its original level, and the original
+voice stays faintly audible underneath (`--original-volume`, 30% by default = ~10 dB under the
+dub). The translated Russian track is written to a new MKV
 next to the input as an additional AAC audio track and marked as the **primary** (default) audio
 track; the original audio track(s) are kept as secondary (copied, not re-encoded, marked
 non-default). The input file is not modified. Output duration = max(video, audio track).
@@ -104,13 +106,17 @@ Options:
 --chunk-size N       Max chars per translation chunk (default: 800)
 --speaker NAME       TTS speaker (default: Uncle_Fu). `Clone` copies the voice tone from the original track (requires the Base model).
 --language NAME      TTS output language (default: Russian)
---original-volume P  Volume (%) of the original audio mixed under the translation
-                     (0-100, 0 disables the blend; default: 30)
+--original-volume P  Level (%) of the original voice under the dub, relative to the
+                     loudness-matched dub (30 = ~10 dB under it; 0 removes it; default: 30).
+                     The separated background (music/effects) always stays at full level.
+--glossary FILE      JSON object of terms to pin in every translation prompt, e.g.
+                     {"lighthouse": "маяк"}; overrides the auto-built glossary
 --no-qa             Skip the QA gate (back-translation verification) for faster runs
---no-tempo-match    Do not adjust chunk tempo to follow source segment timing
-                    (play each chunk at its natural duration; tempo matching is on by default)
---max-tempo-shift F Max tempo shift (either direction) when matching source timing,
-                    as a fraction (default: 0.30 = at most 30% faster/slower; 0 = no stretch)
+--no-tempo-match    Do not time-stretch the dub (each unit plays at its natural duration;
+                    units that do not fit their slot are condensed instead)
+--max-tempo-shift F Max speed-up of a dub unit to fit its slot, as a fraction (default:
+                    0.30 = at most 30% faster; slow-down to fill a slot is capped at 10%;
+                    0 = no stretch)
 --device NAME        Compute device for the models: auto (default; prefers the Apple GPU
                      via the MPS/Metal backend), mps, cuda, or cpu
 --no-separate-vocals Disable vocal separation (use mixed audio directly for ASR).
@@ -147,7 +153,8 @@ network source separation model, to improve ASR accuracy by removing background 
 1. Audio is extracted from the video as usual
 2. Demucs separates the audio into "vocals" and "accompaniment" stems
 3. The vocals stem is used for transcription (cleaner speech)
-4. The accompaniment stem stays part of the mixed output at low volume
+4. The accompaniment stem stays part of the mixed output at its original level (the dub
+   replaces the vocals; the original voice is kept faintly underneath, see `--original-volume`)
 
 **Demucs models:**
 
@@ -187,6 +194,10 @@ For videos with multiple speakers, the pipeline can automatically detect who spe
 3. Speaker timestamps are included in the sidecar JSON output
 4. The pipeline remains single-voice (all speakers use the same TTS voice)
 
+Diarization runs on the CPU in the background while ASR, translation and TTS proceed, and is
+collected before the sidecars are written; its deadline scales with the audio length (3× the
+duration, at least 5 minutes). If it fails or times out, the run continues in single-speaker mode.
+
 **Note:** Speaker diarization may take a few seconds longer and requires downloading the
 pyannote-audio model (~50 MB) on first use.
 
@@ -224,34 +235,53 @@ same tested CLI logic is used — nothing is reimplemented. Models are downloade
 2. **Transcribe** — `Qwen3ASRModel.from_pretrained(models/Qwen3-ASR-1.7B, forced_aligner=models/Qwen3-ForcedAligner-0.6B)` then
    `transcribe(audio_path, return_time_stamps=True)` (language auto-detected; word-level
    timestamps produced by the forced aligner and written to the sidecar JSON).
-3. **Chunk** — source text split into ~800-char chunks, preferring **pauses >300ms**
-   between words as natural break points (pause-aware chunking). This preserves the
-   source's natural rhythm and prevents awkward mid-sentence splits.
+3. **Dubbing units** — the transcript is split into **whole sentences** (long ones split at a
+   comma or pause, fragments under ~1.2 s merged into a neighbour), so every line is
+   translated with its full meaning. The forced aligner drops punctuation, so it is restored
+   from the ASR text; runs of zero-length word timings (the aligner sometimes stacks several
+   words on one timestamp) are spread back over the speech found in the voice track.
+   Each unit's **slot** is the time until the next unit starts.
 4. **Translate (three-pass with QA gate)** — `Qwen3-4B-Instruct-2507` with the chat
    template; greedy decode; output stripped of quotes/markdown, repeated words removed.
    Each chunk goes through three passes:
    - **Translate** — with sliding-window context (the previous 2 chunks are included in
      the prompt so terminology and tone stay consistent) and a terminology glossary
-     (named entities extracted once from the full transcript and pinned into every
-     prompt for consistent rendering).
+     (up to 20 recurring names and key terms extracted once from the full transcript and
+     pinned into every prompt; each proposed rendering is back-translated and dropped if
+     it does not map back to the source term, and `--glossary FILE` pins your own terms).
    - **Review** — the model re-reads its own translation against the source and fixes
      grammatical errors, wrong word choice, and awkward phrasing.
-   - **QA gate** — the translation is back-translated to the source language and
-     compared word-by-word with the original. If similarity falls below 0.65, the
-     chunk is re-translated with explicit instructions (up to 2 retries).
-     Use `--no-qa` to skip this step for faster runs.
-5. **Synthesize** — `Qwen3TTSModel.from_pretrained(models/Qwen3-TTS-12Hz-1.7B-CustomVoice)`,
-   `generate_custom_voice(text, speaker="Uncle_Fu", language="Russian")` per chunk.
-   With `--speaker Clone`, the Base model is loaded instead and `generate_voice_clone(text,
+   - **QA gate** — a multilingual sentence-embedding model scores the meaning match
+     between the source and the translation (pass ≥ 0.80). A failing translation is
+     back-translated (word overlap is logged and breaks ties) and re-translated with
+     explicit instructions (up to 2 retries); the best-scoring candidate is kept, so a
+     retry never replaces a better translation. Use `--no-qa` to skip this step.
+5. **Synthesize and fit** — `Qwen3TTSModel.from_pretrained(models/Qwen3-TTS-12Hz-1.7B-CustomVoice)`,
+   `generate_custom_voice(texts, speaker="Uncle_Fu", language="Russian")`, several units per
+   call. With `--speaker Clone`, the Base model is loaded instead and `generate_voice_clone(text,
    ref_audio=<original track>, x_vector_only_mode=True)` is used — this copies the voice tone from
-   the original speech.
-6. **Assemble** — each chunk is placed on the timeline at its source segment start time.
-   Its tempo is then nudged (pitch-preserved, clamped to ±30% by default) so the
-   translated audio fills the source segment duration and follows the original pacing.
-   The track is built to the video duration (silence-filled). Disable with `--no-tempo-match`
-   or widen/narrow the clamp with `--max-tempo-shift`.
+   the original speech. Each unit's audio is **measured against its slot**: one that would need
+   more than ×1.15 is re-synthesized at a fast pace (`instruct`, named speakers only; ~×1.16).
+   One that still needs more than the max speed-up gets a second rendition (TTS length varies
+   by up to ~20% between samples), and only then is **condensed** by the translator: gradually
+   (at most a third shorter per round, up to two rounds, re-measured each time), keeping names,
+   numbers, facts and negations, and rejecting condensed lines whose meaning drifts from the
+   source. Unless `--no-qa`, each unit is also transcribed back and re-translated with feedback
+   if misheard; the final track check never lets a re-translation undo a unit's fit.
+6. **Assemble** — each unit is placed at its source start time and **never overwrites
+   another**: if the previous unit is still playing, it starts right after it (drift), and
+   later units catch up. A unit longer than its slot is sped up (pitch-preserved) by at most
+   ×1.3 (`--max-tempo-shift`); a shorter one is slowed by at most 10% and otherwise followed
+   by silence. The track is built to the video duration (silence-filled). Disable stretching
+   with `--no-tempo-match`. Subtitles (`--embed-subtitles`) follow the dub: each unit is split
+   into cues of at most two 42-character lines. The dub is then mixed over the
+   original soundtrack (see above) and normalized to the original's loudness with an exact
+   gain followed by a peak limiter (≤ −2 dBFS), so the gain cannot clip.
 7. **Timestamps** — word/segment-level timing (`{text, start_time, end_time}`) is
-   serialized to `<stem>.timestamps.json` next to the video file.
+   serialized to `<stem>.timestamps.json` next to the video file. `<stem>.translated.json`
+   lists each dubbing unit: the translation and its source sentence (`text`, `source`), the
+   source timing, where the dub plays (`dub_start`, `dub_end`), the applied `speed`, its
+   natural length, `drift`, whether it used the fast pace, and how often it was condensed.
 8. **Mux** — `ffmpeg -i input.mkv -i translated.wav -c:v copy -map 0:v -map 0:a -map 1:a \
    -c:a:0 copy -disposition:a:0 -default -c:a:1 aac -b:a:1 192k \
    -metadata:s:a:1 language=rus -disposition:a:1 default <temp_output>` then atomically moved to

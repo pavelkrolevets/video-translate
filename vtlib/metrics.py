@@ -55,7 +55,9 @@ def measure_audio_quality(wav: np.ndarray, sr: int, verbose: bool = True) -> dic
     # Warn if any metric is suspicious.
     if peak_dbfs > -1.0:
         log(f"  WARNING: peak dBFS ({peak_dbfs:.1f}) is too hot, risking distortion", verbose)
-    if rms_dbfs > -20.0:
+    # The pipeline measures the final, loudness-normalized track: speech at a typical
+    # -14..-18 LUFS has an RMS around -15..-19 dBFS, so only flag over-compressed levels.
+    if rms_dbfs > -12.0:
         log(f"  WARNING: RMS dBFS ({rms_dbfs:.1f}) is too hot, risking distortion", verbose)
     if clipping_rate > 0.1:
         log(f"  WARNING: clipping rate ({clipping_rate:.2%}) exceeds 10%, you will hear distortion", verbose)

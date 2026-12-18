@@ -7,6 +7,7 @@ from pathlib import Path
 from .config import SUBTITLE_LINE_MAX_CHARS, SUBTITLE_LINES_PER_CUE
 from .util import log
 from .text import _format_srt_time
+from .units import subtitle_cues, wrap_cue_lines
 
 
 def step_write_timestamps(asr_result, output_path: Path, verbose: bool,
@@ -47,17 +48,23 @@ def step_write_timestamps(asr_result, output_path: Path, verbose: bool,
     return sidecar
 
 def step_write_translated(translated: list[str], chunk_ranges: list[tuple[float, float]],
-                          output_path: Path, language: str, verbose: bool) -> Path | None:
+                          output_path: Path, language: str, verbose: bool,
+                          extra: list[dict] | None = None) -> Path | None:
     """Write translated text with per-chunk timing next to the output (sidecar JSON).
 
-    Returns the sidecar path, or None if there is nothing to write.
+    `extra`, when given, is merged into each chunk's entry (e.g. the source text and
+    where the dub was placed). Returns the sidecar path, or None if there is nothing
+    to write.
     """
     entries = []
     for i, text in enumerate(translated):
         if not text.strip():
             continue
         start, end = chunk_ranges[i] if i < len(chunk_ranges) else (0.0, 0.0)
-        entries.append({"text": text, "start_time": start, "end_time": end})
+        entry = {"text": text, "start_time": start, "end_time": end}
+        if extra and i < len(extra) and extra[i]:
+            entry.update(extra[i])
+        entries.append(entry)
     if not entries:
         log("No translated text to write.", verbose)
         return None
@@ -73,10 +80,11 @@ def step_write_translated(translated: list[str], chunk_ranges: list[tuple[float,
 
 def step_write_subtitles(translated: list[str], chunk_ranges: list[tuple[float, float]],
                          output_path: Path, language: str, verbose: bool) -> Path | None:
-    """Write a multi-line SRT file with timing ranges next to the output.
+    """Write an SRT file with timing ranges next to the output.
 
-    Each subtitle cue is *at most* SUBTITLE_LINES_PER_CUE lines, single-line if possible.
-    Lines longer than SUBTITLE_LINE_MAX_CHARS are wrapped (with no overlap).
+    Each cue's text is word-wrapped into lines of at most SUBTITLE_LINE_MAX_CHARS
+    (cues of up to 2 x SUBTITLE_LINE_MAX_CHARS characters fit SUBTITLE_LINES_PER_CUE
+    lines; see step_write_unit_subtitles for splitting long units into such cues).
 
     Returns the subtitle path, or None if there are no entries.
     """
@@ -93,27 +101,9 @@ def step_write_subtitles(translated: list[str], chunk_ranges: list[tuple[float, 
             continue
 
         cue_number += 1
-        # Format with -\> to avoid XML escaping issues in some players.
-        start_ts = _format_srt_time(start)
-        end_ts = _format_srt_time(end)
         srt_lines.append(f"{cue_number}")
-        srt_lines.append(f"{start_ts} --> {end_ts}")
-        # Split into multiple lines if needed, each <= SUBTITLE_LINE_MAX_CHARS.
-        text = " ".join(text.split())  # normalize whitespace
-        words = text.split()
-        line_buf: list[str] = []
-        line_len = 0
-        for w in words:
-            additional = len(w) + (1 if line_buf else 0)
-            if line_buf and (line_len + additional > SUBTITLE_LINE_MAX_CHARS or len(line_buf) >= SUBTITLE_LINES_PER_CUE):
-                srt_lines.append(" ".join(line_buf))
-                line_buf = [w]
-                line_len = len(w)
-            else:
-                line_buf.append(w)
-                line_len += additional
-        if line_buf:
-            srt_lines.append(" ".join(line_buf))
+        srt_lines.append(f"{_format_srt_time(start)} --> {_format_srt_time(end)}")
+        srt_lines.extend(wrap_cue_lines(" ".join(text.split()), SUBTITLE_LINE_MAX_CHARS))
         srt_lines.append("")
 
     if not srt_lines:
@@ -124,4 +114,21 @@ def step_write_subtitles(translated: list[str], chunk_ranges: list[tuple[float, 
     subtitle_path.write_text("\n".join(srt_lines), encoding="utf-8")
     log(f"Wrote subtitles: {subtitle_path} ({cue_number} entries)", verbose)
     return subtitle_path
+
+
+def step_write_unit_subtitles(translated: list[str], spans: list[tuple[float, float]],
+                              output_path: Path, language: str, verbose: bool) -> Path | None:
+    """Write subtitles for dubbing units: each unit's translation split into readable cues.
+
+    A unit (a whole sentence) is split into cues of at most two lines, cutting at
+    sentence/clause punctuation where possible, and the cues share the unit's span
+    (where its dub plays) in proportion to their length.
+    """
+    cues: list[tuple[str, float, float]] = []
+    for text, (start, end) in zip(translated, spans):
+        if text.strip():
+            cues.extend(subtitle_cues(text, start, end,
+                                      SUBTITLE_LINE_MAX_CHARS * SUBTITLE_LINES_PER_CUE))
+    return step_write_subtitles([c[0] for c in cues], [(c[1], c[2]) for c in cues],
+                                output_path, language, verbose)
 

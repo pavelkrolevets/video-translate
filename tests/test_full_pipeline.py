@@ -54,7 +54,7 @@ from vtlib import (
     DEMUCS_MODEL, DIARIZATION_BACKEND,
     DEFAULT_CHUNK_SIZE, DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
     DEFAULT_AUDIO_SR, DEFAULT_TTS_SR,
-    ORIGINAL_BLEND_VOLUME, SUBTITLE_LINE_MAX_CHARS,
+    ORIGINAL_BLEND_VOLUME, SUBTITLE_LINE_MAX_CHARS, ASR_MAX_NEW_TOKENS,
 )
 from vtlib.media import step_extract_audio, probe_duration, probe_audio_stream_count
 from vtlib.separate import separate_vocals
@@ -160,6 +160,7 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
     try:
         # Extract audio from video
         audio_path = step_extract_audio(input_path, temp_dir, verbose)
+        background_path = None  # accompaniment stem, kept under the dub (as in pipeline.py)
         results["stages"]["extract"] = {
             "status": "ok",
             "duration_s": round(time.time() - t0, 3)
@@ -188,9 +189,10 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             
             # CRITICAL: Use the separated vocals for the rest of the pipeline
-            # (diarization, ASR, etc.)
+            # (diarization, ASR, etc.); the accompaniment goes under the dub.
             audio_path = vocals_path
-            
+            background_path = accompaniment_path
+
         except Exception as e:
             results["stages"]["separate"] = {
                 "status": "failed",
@@ -245,6 +247,7 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
                 forced_aligner_kwargs={"device_map": device, "dtype": dtype},
                 device_map=device,
                 dtype=dtype,
+                max_new_tokens=ASR_MAX_NEW_TOKENS,
             )
             
             asr_result = step_transcribe(asr_model, audio_path, verbose)
@@ -427,17 +430,24 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
         if output_path is None:
             output_path = input_path.with_name(input_path.stem + ".test_output.mkv")
         
-        # Blend the original audio underneath the translated track
-        from vtlib.track import blend_original_track
-        original_volume = ORIGINAL_BLEND_VOLUME
-        full_wav = blend_original_track(full_wav, sr, audio_path,
-                                       volume=original_volume,
-                                       verbose=verbose)
-        
-        # Write translated audio
+        # Mix the dub over the original soundtrack, as pipeline.py does: dub matched to
+        # the original dialogue loudness, accompaniment at full level, voice underneath.
+        from vtlib.track import mix_dub_over_original
+        full_wav, _, _ = mix_dub_over_original(full_wav, sr, audio_path, background_path,
+                                               voice_volume=ORIGINAL_BLEND_VOLUME,
+                                               work_dir=temp_dir, verbose=verbose)
+
+        # Write translated audio as float (peaks above full scale survive), then normalize
+        # to the original soundtrack's loudness with the peak limiter, as pipeline.py does.
         translated_wav = temp_dir / "translated.wav"
-        sf.write(str(translated_wav), full_wav, sr)
-        
+        sf.write(str(translated_wav), full_wav, sr, subtype="FLOAT")
+        from vtlib.media import _measure_loudness, normalize_loudness
+        from vtlib.config import LOUDNORM_TARGET_RANGE
+        measured = _measure_loudness(temp_dir / "audio.wav") or _measure_loudness(translated_wav)
+        if measured and "input_i" in measured:
+            target = max(LOUDNORM_TARGET_RANGE[0], min(LOUDNORM_TARGET_RANGE[1], float(measured["input_i"])))
+            normalize_loudness(translated_wav, target, sr, verbose)
+
         # Generate subtitles
         t0 = time.time()
         try:

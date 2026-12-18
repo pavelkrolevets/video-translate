@@ -10,13 +10,15 @@ import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 from .config import *
 from .util import log
-from .text import clean_translation, _fix_repeated_words, _words, _text_similarity, _char_budget
+from .text import (clean_translation, _fix_repeated_words, _words, _text_similarity, _char_budget,
+                   _dice_on_ngrams)
 
 
 # Module-level cache for the multilingual sentence-embedding model (model,
 # tokenizer, device). Populated lazily by _load_embedding_model(); reset to
-# None-valued entries by _free_embedding_model().
-_embed_state: dict = {"model": None, "tokenizer": None, "device": None}
+# None-valued entries by _free_embedding_model(). "failed" remembers a failed
+# load so every QA call doesn't retry it (each retry is a Hub round-trip).
+_embed_state: dict = {"model": None, "tokenizer": None, "device": None, "failed": False}
 
 
 def _load_embedding_model(device: str) -> bool:
@@ -26,6 +28,8 @@ def _load_embedding_model(device: str) -> bool:
     """
     if _embed_state["model"] is not None:
         return True
+    if _embed_state["failed"]:
+        return False
     try:
         dtype = torch.float32 if device == "cpu" else torch.bfloat16
         tok = AutoTokenizer.from_pretrained(EMBEDDING_MODEL_ID)
@@ -34,12 +38,14 @@ def _load_embedding_model(device: str) -> bool:
         _embed_state.update(model=model, tokenizer=tok, device=device)
         return True
     except Exception as e:  # noqa: BLE001
-        log(f"  WARNING: could not load embedding model ({e}); semantic QA unavailable", verbose=False)
+        _embed_state["failed"] = True
+        log(f"  WARNING: could not load embedding model {EMBEDDING_MODEL_ID!r} ({e}); "
+            "translation QA falls back to back-translation overlap only")
         return False
 
 def _free_embedding_model():
     """Free the embedding model and clear the device cache (MPS memory budget)."""
-    _embed_state.update(model=None, tokenizer=None, device=None)
+    _embed_state.update(model=None, tokenizer=None, device=None, failed=False)
     gc.collect()
     try:
         if torch.backends.mps.is_available():
@@ -47,18 +53,18 @@ def _free_embedding_model():
     except Exception:
         pass
 
-def _embedding_similarity(a: str, b: str) -> float:
+def _embedding_similarity(a: str, b: str) -> float | None:
     """Cosine similarity between two texts under a multilingual sentence-embedding model.
 
     Both texts are encoded in one batched forward pass (mean-pooled, L2-normalized),
-    so the score is the plain dot product of the two embeddings. Fail-closed:
-    returns 0.0 when the model is unavailable or either text is empty, so a broken
-    embedder can't wave a bad translation through the gate.
+    so the score is the plain dot product of the two embeddings. Returns 0.0 when
+    either text is empty, and None when the model is unavailable, so the caller can
+    fall back to another signal instead of failing every translation.
     """
     if not a.strip() or not b.strip():
         return 0.0
     if not _load_embedding_model(_embed_state["device"] or "cpu"):
-        return 0.0
+        return None
     try:
         inputs = _embed_state["tokenizer"]([a, b], padding=True, truncation=True,
                                           max_length=512, return_tensors="pt")
@@ -119,98 +125,147 @@ def _retry_translation(trans_model, trans_tok, chunk: str, source_lang: str,
 def _qa_gate(trans_model, trans_tok, chunk: str, translation: str, source_lang: str,
              target_lang: str, device, verbose: bool, max_retries: int = 2,
              char_budget: int = 0, brief: str = "") -> tuple[str, bool]:
-    """QA gate: back-translate, then check lexical + embedding similarity.
+    """QA gate: score the translation, retry while it scores low, keep the best candidate.
 
-    Two stages:
-      1. Back-translate the translation and compare it to the source chunk with
-         a lexical metric (word overlap + character n-grams). Cheap, catches
-         obviously wrong translations.
-      2. Encode the source chunk and the translation with a multilingual
-         sentence-embedding model and score their cosine similarity. This is a
-         direct cross-lingual meaning check: it catches word-order swaps,
-         dropped negations, and paraphrase errors that lexical overlap misses,
-         and it scores the translation itself, not a self-judged back-translation.
+    Primary signal: a multilingual sentence-embedding model scores the cosine
+    similarity of the source chunk and the translation itself — a direct
+    cross-lingual meaning check that catches wrong key terms, dropped negations,
+    and fragments (calibration in config.SEMANTIC_QA_THRESHOLD).
 
-    If either stage fails, re-translate with explicit instructions to preserve
-    the meaning. Returns (translation, passed).
+    Secondary signal: back-translate and compare word/character overlap with the
+    source. On short spoken lines this is noisy (median ~0.42 even for acceptable
+    translations), so it no longer vetoes on its own: it is logged for failing
+    candidates, breaks ties between them, and decides only when the embedding
+    model is unavailable (then with BACKTRANSLATE_SIMILARITY_THRESHOLD).
+
+    A failing candidate is re-translated with explicit instructions (up to
+    `max_retries` times); a retry never replaces a better-scoring earlier
+    candidate, so the reviewed translation survives unless a retry beats it.
+    Returns (best translation, passed).
     """
+    best_key: tuple[float, float] | None = None
+    best_text = translation
     for attempt in range(max_retries + 1):
-        # Stage 1: back-translate to verify
-        back = _backtranslate(trans_model, trans_tok, translation, source_lang, target_lang, device, verbose)
-        lexical = _text_similarity(chunk, back)
+        semantic = _embedding_similarity(chunk, translation)
+        lexical = None
+        if semantic is None or semantic < SEMANTIC_QA_THRESHOLD:
+            back = _backtranslate(trans_model, trans_tok, translation, source_lang, target_lang,
+                                  device, verbose)
+            lexical = _text_similarity(chunk, back)
+        if semantic is not None:
+            passed = semantic >= SEMANTIC_QA_THRESHOLD
+            key = (semantic, lexical if lexical is not None else 1.0)
+        else:
+            passed = lexical >= BACKTRANSLATE_SIMILARITY_THRESHOLD
+            key = (lexical, 0.0)
+        if best_key is None or key > best_key:
+            best_key, best_text = key, translation
 
-        if lexical < BACKTRANSLATE_SIMILARITY_THRESHOLD:
-            # Lexical check failed; retry before spending an embedding call.
-            log(f"    QA fail (lexical: {lexical:.2f}/1.00), retrying translation...", verbose)
-            old = translation
-            translation = _retry_translation(trans_model, trans_tok, chunk, source_lang,
+        lex_s = f"{lexical:.2f}" if lexical is not None else "n/a"
+        sem_s = f"{semantic:.2f}" if semantic is not None else "n/a"
+        if passed:
+            log(f"    QA pass (lexical: {lex_s}, embedding: {sem_s})", verbose)
+            return translation, True
+        log(f"    QA fail (lexical: {lex_s}, embedding: {sem_s})"
+            f"{', retrying ...' if attempt < max_retries else ''}", verbose)
+        if attempt == max_retries:
+            break
+        new_translation = _retry_translation(trans_model, trans_tok, chunk, source_lang,
                                              target_lang, device, verbose, char_budget, brief,
                                              attempt + 2)
-            if translation.strip() == (old or "").strip():
-                log("    QA pass (retry generated identical translation, keeping previous)", verbose)
-            continue
-
-        # Stage 2: embedding-based semantic check on the translation itself.
-        semantic = _embedding_similarity(chunk, translation)
-        combined = 0.5 * lexical + 0.5 * semantic
-        if combined >= BACKTRANSLATE_SIMILARITY_THRESHOLD:
-            log(f"    QA pass (lexical: {lexical:.2f}, embedding: {semantic:.2f}, combined: {combined:.2f})", verbose)
-            return translation, True
-
-        log(f"    QA fail (embedding: {semantic:.2f}, combined: {combined:.2f}), retrying...", verbose)
-        new_translation = _retry_translation(trans_model, trans_tok, chunk, source_lang,
-                                            target_lang, device, verbose, char_budget, brief,
-                                            attempt + 2)
-        if new_translation.strip() == (translation or "").strip():
-            log("    QA pass (retry generated identical translation, keeping previous)", verbose)
-            return new_translation, True
+        if not new_translation.strip() or new_translation.strip() == translation.strip():
+            log("    QA: retry produced the same text, stopping", verbose)
+            break
         translation = new_translation
 
-    return translation, False
+    log(f"    QA: kept best candidate (score {best_key[0]:.2f})", verbose)
+    return best_text, False
+
+def _parse_term_pairs(raw: str) -> dict[str, str]:
+    """Parse a {"term": "translation"} reply, salvaging complete pairs from a truncated one."""
+    cleaned = re.sub(r"^```(?:json)?\s*", "", clean_translation(raw))
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    start = cleaned.find("{")
+    if start != -1:
+        try:
+            obj = json.loads(cleaned[start:cleaned.rfind("}") + 1])
+            if isinstance(obj, dict):
+                return {str(k).strip(): v.strip() for k, v in obj.items()
+                        if isinstance(v, str) and str(k).strip() and v.strip()}
+        except json.JSONDecodeError:
+            pass
+    return {k.strip(): v.strip() for k, v in re.findall(r'"([^"\n]+)"\s*:\s*"([^"\n]+)"', cleaned)
+            if k.strip() and v.strip()}
+
+
+def _term_round_trips(term: str, back: str) -> bool:
+    """True if a back-translated rendering reproduces the source term (word- or spelling-level)."""
+    t, b = _words(term), _words(back)
+    return bool(t) and (t <= b or _dice_on_ngrams(term.lower(), back.lower()) >= 0.7)
+
 
 def build_glossary(trans_model, trans_tok, source_text: str, target_lang: str,
-                   device, verbose: bool) -> dict[str, str]:
-    """Ask the translation model to extract terminology and produce a source→target term map."""
+                   device, verbose: bool, source_lang: str = "English",
+                   user_glossary: dict[str, str] | None = None) -> dict[str, str]:
+    """Build the term map pinned into every translation prompt.
+
+    The model proposes at most GLOSSARY_MAX_TERMS recurring names and key terms with
+    their in-context renderings (parsed tolerantly, so a truncated reply still yields
+    its complete pairs). Each rendering is then back-translated on its own and kept
+    only if it maps back to the source term: a small model can confidently propose a
+    wrong rendering (e.g. "lighthouse" -> "фарфор"/"фонарь"), and pinning it into every
+    prompt would spread the error to the whole video. `user_glossary` entries
+    (--glossary FILE) are trusted as-is and take precedence.
+    """
+    user_glossary = {k: v for k, v in (user_glossary or {}).items() if k.strip() and v.strip()}
     if len(source_text) > GLOSSARY_MAX_SOURCE_CHARS:
         source_text = source_text[:GLOSSARY_MAX_SOURCE_CHARS]
 
     system_prompt = (
-        f"You are a terminology extractor. Extract meaningful domain terms, names, "
-        f"and product references from the text below and translate them to {target_lang}. "
-        f"Output ONLY a JSON object mapping source terms to their {target_lang} translations. "
-        "No explanations, no markdown, no preamble."
-    )
-    user = (
-        f"Extract key terms from this text and translate them to {target_lang}:\n\n"
-        f"{source_text}\n\n"
-        f"Output format: JSON object with source terms as keys, {target_lang} translations as values. "
-        f"Example: {{\"<source term>\": \"<{target_lang} translation>\"}}"
+        f"You build a terminology glossary for a dubbing translator working from {source_lang} "
+        f"into {target_lang}. From the transcript, pick at most {GLOSSARY_MAX_TERMS} terms that "
+        "recur or must be rendered consistently: proper names (people, places, organizations) "
+        "and the key domain terms of the topic. Do not include ordinary words or phrases. "
+        f"Translate each term the way it should appear in a {target_lang} translation of THIS "
+        f"text, in context. Output ONLY a JSON object mapping each {source_lang} term to its "
+        f"{target_lang} translation. No explanations, no markdown, no preamble."
     )
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user},
+        {"role": "user", "content": f"---TRANSCRIPT---\n{source_text}"},
     ]
-    
+
     log("Building terminology glossary...", verbose)
     raw = _generate(trans_model, trans_tok, messages, device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY)
-    cleaned = clean_translation(raw)
-    
-    # Try to parse the model's JSON output
-    try:
-        # Remove markdown code fences if present
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-        glossary = json.loads(cleaned)
-        if isinstance(glossary, dict):
-            # Filter to string values only (safety)
-            glossary = {k: v for k, v in glossary.items() if isinstance(v, str)}
-            log(f"  glossary: {len(glossary)} term(s)", verbose)
-            return glossary
-    except (json.JSONDecodeError, KeyError):
-        pass
-    
-    log("  WARNING: glossary parsing failed, using empty glossary", verbose)
-    return {}
+    proposed = _parse_term_pairs(raw)
+    if not proposed:
+        log("  WARNING: the model proposed no parseable glossary terms", verbose)
+
+    verified: dict[str, str] = {}
+    rejected: list[str] = []
+    for term, rendering in list(proposed.items())[:GLOSSARY_MAX_TERMS]:
+        if term in user_glossary:
+            continue
+        messages = [
+            {"role": "system", "content": f"Translate the user's {target_lang} term into {source_lang}. "
+                                          "Output only the translation."},
+            {"role": "user", "content": rendering},
+        ]
+        back = _generate(trans_model, trans_tok, messages, device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
+        if _term_round_trips(term, back):
+            verified[term] = rendering
+        else:
+            rejected.append(f"{term} → {rendering} (back: {back!r})")
+
+    glossary = {**user_glossary, **verified}  # user entries first: prompts pin the first 20
+    if user_glossary:
+        log(f"  glossary: {len(user_glossary)} user term(s) from --glossary", verbose)
+    log(f"  glossary: {len(verified)} verified term(s)"
+        + (": " + ", ".join(f"{k} → {v}" for k, v in verified.items()) if verified else ""), verbose)
+    if rejected:
+        log(f"  glossary: dropped {len(rejected)} rendering(s) that do not round-trip: "
+            + "; ".join(rejected), verbose)
+    return glossary
 
 def build_context_brief(trans_model, trans_tok, source_text: str, source_lang: str,
                         target_lang: str, device, verbose: bool) -> str:
@@ -431,7 +486,9 @@ def _enforce_char_budget(trans_model, trans_tok, chunk: str, translation: str,
 
 def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa: bool = False,
                    source_lang: str = "en", target_lang: str = "Russian",
-                   chunk_ranges: list[tuple[float, float]] | None = None) -> tuple[list[str], str]:
+                   chunk_ranges: list[tuple[float, float]] | None = None,
+                   user_glossary: dict[str, str] | None = None,
+                   budgets: list[int] | None = None) -> tuple[list[str], str]:
     """Multi-pass translation: brief + glossary → translate → review → QA gate.
 
     0. Build a one-time context brief (what the content is, who speaks, tone) and a
@@ -442,7 +499,9 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
     4. QA gate: back-translate to verify meaning was preserved (skippable)
 
     When `chunk_ranges` is provided, each chunk gets a character budget derived
-    from its source duration, so the translation is speakable within the timing.
+    from its source duration, so the translation is speakable within the timing;
+    `budgets` overrides that with explicit per-chunk budgets (the pipeline passes a
+    generous ceiling and fits the measured audio later, see qa.step_speech_qa).
     """
     log(f"Translating {len(text_chunks)} chunk(s) from {source_lang} to {target_lang} "
         f"(Qwen3, three-pass{' with QA' if not skip_qa else ' without QA'}) ...", verbose)
@@ -450,13 +509,17 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
 
     # Build context brief and glossary once from all source text.
     brief = build_context_brief(trans_model, trans_tok, source_text, source_lang, target_lang, device, verbose)
-    glossary = build_glossary(trans_model, trans_tok, source_text, target_lang, device, verbose)
+    glossary = build_glossary(trans_model, trans_tok, source_text, target_lang, device, verbose,
+                              source_lang=source_lang, user_glossary=user_glossary)
 
     translated: list[str] = []
     for i, chunk in enumerate(text_chunks):
-        # Character budget from the chunk's source duration (0 = no constraint).
+        # Character budget: given per chunk (`budgets`), else from the chunk's source
+        # duration (0 = no constraint).
         char_budget = 0
-        if chunk_ranges and i < len(chunk_ranges):
+        if budgets and i < len(budgets):
+            char_budget = max(0, int(budgets[i]))
+        elif chunk_ranges and i < len(chunk_ranges):
             dur = chunk_ranges[i][1] - chunk_ranges[i][0]
             char_budget = _char_budget(dur, target_lang)
         prev = text_chunks[max(0, i - CONTEXT_WINDOW_CHUNKS):i]
@@ -492,9 +555,45 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
 
     return translated, brief
 
+def _condense_messages(source_text: str, current: str, max_chars: int, source_lang: str,
+                       target_lang: str, brief: str = "") -> list[dict]:
+    """Build a prompt that shortens a dub line to `max_chars` while keeping its meaning.
+
+    Used when the synthesized line is measured to be too long for its time slot even
+    at the fast pace: condensing deliberately (drop filler, keep facts) beats both
+    cutting the audio off and crushing the tempo.
+    """
+    system = (
+        f"You are a professional dubbing translator. The {target_lang} line below is too long to "
+        f"be spoken in the time the speaker has. Rewrite it shorter, as natural spoken "
+        f"{target_lang}, keeping the essential meaning of the {source_lang} source: keep names, "
+        "numbers, facts and negations; drop filler, repetition and secondary detail. "
+        f"Output ONLY the rewritten {target_lang} line."
+    )
+    if brief:
+        system += (
+            "\n\n---CONTEXT BRIEF (what the whole video is about; go with it, do not lose it)---\n"
+            f"{brief}\n"
+        )
+    over = max(0, round(100 * (len(current) - max_chars) / max(1, len(current))))
+    user = (
+        f"---SOURCE ({source_lang}):\n{source_text}\n\n"
+        f"---CURRENT {target_lang} LINE ({len(current)} characters, about {over}% too long):\n"
+        f"{current}\n\n"
+        f"Rewrite it in at most {max_chars} characters."
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
 def _retry_translation_messages(source_text: str, source_lang: str, target_lang: str,
-                                 heard_text: str, brief: str = "") -> list[dict]:
-    """Build a re-translation prompt that tells the model what was misheard last time."""
+                                 heard_text: str, brief: str = "",
+                                 max_chars: int | None = None) -> list[dict]:
+    """Build a re-translation prompt that tells the model what was misheard last time.
+
+    `max_chars`, when given, caps the length so a retry cannot outgrow the time slot.
+    """
     system = (
         f"You are a professional dubbing translator. Your previous {target_lang} translation "
         f"was either incorrect or was synthesized into audio that cannot be understood. "
@@ -513,6 +612,7 @@ def _retry_translation_messages(source_text: str, source_lang: str, target_lang:
         f"---YOUR PREVIOUS OUTPUT (it was heard as, which is wrong):\n{heard_text}\n\n"
         f"Translate ONLY the source text above into {target_lang}, preserving the meaning exactly. "
         f"Write only the {target_lang} translation, no explanations."
+        + (f" Keep it within {max_chars} characters." if max_chars else "")
     )
     return [
         {"role": "system", "content": system},

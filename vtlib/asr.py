@@ -6,7 +6,26 @@ import gc
 from pathlib import Path
 import numpy as np
 from qwen_asr import Qwen3ASRModel
+from .config import ASR_MAX_NEW_TOKENS
 from .util import log
+
+
+def _fix_chunk_glue(text: str) -> str:
+    """Re-insert the space qwen_asr drops when it joins per-chunk transcripts.
+
+    Long audio is transcribed in chunks whose texts are concatenated with "", which
+    glues the chunk boundary ("...electricity arrived,The oil lamps..."). Only
+    punctuation between a lowercase letter/digit and an uppercase letter is split,
+    so abbreviations ("U.S.A.") and decimals ("3.5") are left alone.
+    """
+    out: list[str] = []
+    last = len(text) - 1
+    for i, ch in enumerate(text):
+        out.append(ch)
+        if (ch in ".!?,;:" and 0 < i < last
+                and (text[i - 1].islower() or text[i - 1].isdigit()) and text[i + 1].isupper()):
+            out.append(" ")
+    return "".join(out)
 
 
 def step_transcribe(asr_model, audio_path: Path, verbose: bool):
@@ -19,6 +38,7 @@ def step_transcribe(asr_model, audio_path: Path, verbose: bool):
     if not results:
         raise RuntimeError("ASR returned no results.")
     res = results[0]
+    res.text = _fix_chunk_glue(res.text or "")
     items = res.time_stamps.items if res.time_stamps is not None else []
     log(f"  ASR language={res.language!r} text_len={len(res.text)}", verbose)
     log(f"  Aligned {len(items)} token(s)", verbose)
@@ -48,7 +68,8 @@ def _transcribe_audio(asr_model, wav: np.ndarray, sr: int, language: str, verbos
 def _load_asr_model(model_path: Path, device: str, dtype, verbose: bool = True):
     """Load the ASR model (no forced aligner — the QA loop only needs text)."""
     try:
-        return Qwen3ASRModel.from_pretrained(str(model_path), device_map=device, dtype=dtype)
+        return Qwen3ASRModel.from_pretrained(str(model_path), device_map=device, dtype=dtype,
+                                             max_new_tokens=ASR_MAX_NEW_TOKENS)
     except Exception as e:  # noqa: BLE001
         log(f"  WARNING: could not load ASR model: {e}", verbose)
         return None

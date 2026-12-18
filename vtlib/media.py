@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 import scipy.signal
-from .config import DEFAULT_AUDIO_SR
+from .config import DEFAULT_AUDIO_SR, LOUDNORM_PEAK_LIMIT_DBFS
 from .util import log, run_cmd
 
 
@@ -76,16 +76,20 @@ def _measure_loudness(path: Path) -> dict | None:
     except json.JSONDecodeError:
         return None
 
-def normalize_loudness(wav_path: Path, target_i: float, sr: int, verbose: bool = True) -> bool:
-    """Iterative loudness normalization to a target LUFS using exact gain.
+def normalize_loudness(wav_path: Path, target_i: float, sr: int, verbose: bool = True,
+                       peak_limit_dbfs: float = LOUDNORM_PEAK_LIMIT_DBFS) -> bool:
+    """Iterative loudness normalization to a target LUFS: exact gain + peak limiter.
 
     Measures the track's integrated loudness, computes the exact gain needed
-    to reach the target, and applies it with a transparent volume filter.
-    Iterates up to 3 times to converge within 0.3 dB of the target.
-
-    Unlike loudnorm's dynamic mode, this applies a pure gain adjustment,
-    so the result is predictable and the target is always reached.
+    to reach the target, and applies it with a transparent volume filter followed
+    by a lookahead limiter (ceiling `peak_limit_dbfs`, delay-compensated, no
+    auto-level), so a large gain can never clip. Iterates up to 3 times to converge
+    within 0.3 dB of the target; the limiter also runs once when the loudness is
+    already on target but the true peak is above the ceiling.
+    The file is rewritten as 16-bit PCM.
     """
+    limit = 10 ** (peak_limit_dbfs / 20)
+    limited = False
     for iteration in range(3):
         measured = _measure_loudness(wav_path)
         if not measured or "input_i" not in measured:
@@ -93,27 +97,37 @@ def normalize_loudness(wav_path: Path, target_i: float, sr: int, verbose: bool =
             return False
 
         current_i = float(measured["input_i"])
+        try:
+            current_tp = float(measured.get("input_tp", "-inf"))
+        except ValueError:
+            current_tp = float("-inf")
         delta = target_i - current_i
 
-        if abs(delta) < 0.3:
-            log(f"  loudness converged to {current_i:.2f} LUFS (target {target_i:.2f})", verbose)
+        if abs(delta) < 0.3 and (limited or current_tp <= peak_limit_dbfs):
+            log(f"  loudness converged to {current_i:.2f} LUFS (target {target_i:.2f}, "
+                f"true peak {current_tp:.1f} dBTP)", verbose)
             return True
 
-        log(f"  normalization iteration {iteration + 1}: {current_i:.2f} -> {target_i:.2f} LUFS (gain {delta:+.2f} dB)", verbose)
+        log(f"  normalization iteration {iteration + 1}: {current_i:.2f} -> {target_i:.2f} LUFS "
+            f"(gain {delta:+.2f} dB, peak ceiling {peak_limit_dbfs:.1f} dBFS)", verbose)
 
-        # Build ffmpeg command with the exact gain needed.
-        # Use volume=XdB where X is the exact difference (positive = gain, negative = cut).
-        gain_db = delta
+        # Exact gain (volume=XdB; positive = gain, negative = cut), then the limiter.
         # The volume filter accepts values in the range [-64, 64] dB; clamp to be safe.
-        gain_db = max(-64.0, min(64.0, gain_db))
+        gain_db = max(-64.0, min(64.0, delta))
 
+        # The limiter runs at 4x the sample rate: a sample-peak limiter at the native
+        # rate leaves inter-sample overs (true peak ~0.6 dB above the ceiling on dubbed
+        # speech); oversampled, true peak stays within ~0.1 dB of the ceiling.
         tmp = wav_path.with_suffix(".norm.wav")
         cmd = [
             "ffmpeg", "-nostdin", "-y", "-i", str(wav_path),
-            "-af", f"volume={gain_db:.2f}dB",
+            "-af", (f"volume={gain_db:.2f}dB,aresample={4 * sr},"
+                    f"alimiter=limit={limit:.4f}:level=0:latency=1:attack=5:release=50,"
+                    f"aresample={sr}"),
             "-ar", str(sr), "-c:a", "pcm_s16le",
             str(tmp),
         ]
+        limited = True
         try:
             subprocess.run(cmd, capture_output=True, check=True)
             tmp.replace(wav_path)
@@ -133,7 +147,9 @@ def normalize_loudness(wav_path: Path, target_i: float, sr: int, verbose: bool =
 
     return True
 
-def step_write_audio(wav: np.ndarray, sr: int, out_path: Path, verbose: bool) -> None:
-    sf.write(str(out_path), wav, sr)
+def step_write_audio(wav: np.ndarray, sr: int, out_path: Path, verbose: bool,
+                     subtype: str | None = None) -> None:
+    """Write a WAV; pass subtype="FLOAT" to keep peaks above full scale for a later limiter."""
+    sf.write(str(out_path), wav, sr, subtype=subtype)
     log(f"Wrote audio: {out_path}", verbose)
 
