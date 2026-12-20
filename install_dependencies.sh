@@ -45,6 +45,17 @@ echo "=== Installing DiariZen sub-environment (.venv-diarizen) ==="
 echo "DiariZen requires an older dependency stack (numpy<2, torch 2.2-era API)"
 echo "that conflicts with the main environment, so it is isolated here."
 
+# The DiariZen toolkit lives in this repo as a git submodule; make sure it is
+# checked out before installing from it (fresh clones have an empty directory).
+if [ ! -f "DiariZen/pyproject.toml" ]; then
+    echo "DiariZen/ is empty — initializing the git submodule (may take a while) ..."
+    git submodule update --init --recursive DiariZen || {
+        echo "ERROR: could not initialize the DiariZen submodule." >&2
+        echo "       Run manually: git submodule update --init --recursive" >&2
+        exit 1
+    }
+fi
+
 if [ ! -d ".venv-diarizen" ]; then
     python3 -m venv .venv-diarizen
 fi
