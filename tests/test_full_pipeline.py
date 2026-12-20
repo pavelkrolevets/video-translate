@@ -14,11 +14,16 @@ Pipeline flow:
   6. TTS synthesis
   7. Quality checks
   8. Subtitle generation
-  9. Mux into output video (with embedded subtitles)
+  9. Sidecar JSONs (timestamps + translated text, as production writes them)
+  10. Mux into output video (with embedded subtitles)
 
 Usage:
     .venv/bin/python tests/test_full_pipeline.py <input.mkv> [output.mkv]
     .venv/bin/python tests/test_full_pipeline.py  # uses bundled test input
+
+Generated artifacts (output video, SRT, sidecars, results JSON/HTML) go to
+tests/outputs/ by default and are removed before each run, so tests/ never
+accumulates stale outputs.
 
 The test validates:
   - Demucs vocal separation produces valid vocals.wav and accompaniment.wav
@@ -63,7 +68,7 @@ from vtlib.asr import step_transcribe, _word_timings_from_asr
 from vtlib.translate import step_translate
 from vtlib.tts import step_synthesize
 from vtlib.track import _assemble_track
-from vtlib.output import step_write_subtitles
+from vtlib.output import step_write_subtitles, step_write_timestamps, step_write_translated
 from vtlib.util import log
 
 
@@ -126,6 +131,24 @@ def _probe_audio_quality(wav_path: Path) -> dict:
     }
 
 
+def _clean_previous_outputs(output_path: Path, input_path: Path) -> None:
+    """Remove artifacts from any previous run so results reflect only this one.
+
+    Deletes the output video and every file the test writes next to it (subtitles,
+    timestamps/translated sidecars, results JSON, viewer HTML). Never touches the
+    input file itself.
+    """
+    if output_path.resolve() == input_path.resolve():
+        return  # refuse to delete the input
+    for stale in (output_path,
+                  output_path.with_suffix(".srt"),
+                  output_path.parent / (output_path.stem + ".timestamps.json"),
+                  output_path.parent / (output_path.stem + ".translated.json"),
+                  output_path.parent / "pipeline_test_results.json",
+                  output_path.parent / "pipeline_test_viewer.html"):
+        stale.unlink(missing_ok=True)
+
+
 def test_full_pipeline(input_path: Path, output_path: Path | None = None,
                        verbose: bool = True) -> tuple[bool, dict]:
     """Run the full pipeline and verify each stage.
@@ -145,6 +168,16 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
     # --- Stage 0: Validate input ---
     if not input_path.exists():
         return False, {"error": f"Input file not found: {input_path}"}
+    
+    if output_path is None:
+        output_path = input_path.with_name(input_path.stem + ".test_output.mkv")
+
+    # The default output lives in tests/outputs/; make sure the directory exists.
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    
+    # Start clean: remove artifacts from any previous run so this run's results
+    # (and the speech-rate evaluation downstream) only ever see fresh outputs.
+    _clean_previous_outputs(output_path, input_path)
     
     input_duration = probe_duration(input_path)
     results["input"] = {
@@ -427,8 +460,7 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             return False, results
         
         # --- Stage 8: Blend and write output ---
-        if output_path is None:
-            output_path = input_path.with_name(input_path.stem + ".test_output.mkv")
+        # (output_path resolved and previous artifacts cleaned at stage 0)
         
         # Mix the dub over the original soundtrack, as pipeline.py does: dub matched to
         # the original dialogue loudness, accompaniment at full level, voice underneath.
@@ -495,6 +527,32 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             return False, results
         
+        # --- Stage 8b: Sidecar JSONs (timestamps + translated text) -----------------
+        # The same sidecars production writes (step_write_timestamps / step_write_translated);
+        # tests/eval_speech_rate.py scores the run from them, and run_tests.sh gates the
+        # speech-rate ramp evaluation on their presence. Best-effort: a failure here is
+        # recorded but does not fail the pipeline test itself.
+        t0 = time.time()
+        try:
+            timestamps_path = step_write_timestamps(
+                asr_result, output_path, verbose, speaker_segments=speaker_segments
+            )
+            translated_json_path = step_write_translated(
+                translated, chunk_ranges, output_path, DEFAULT_LANGUAGE, verbose
+            )
+            results["stages"]["sidecars"] = {
+                "status": "ok" if (timestamps_path and translated_json_path) else "failed",
+                "duration_s": round(time.time() - t0, 3),
+                "timestamps": str(timestamps_path) if timestamps_path else None,
+                "translated_json": str(translated_json_path) if translated_json_path else None,
+            }
+        except Exception as e:
+            results["stages"]["sidecars"] = {
+                "status": "failed",
+                "error": str(e),
+                "duration_s": round(time.time() - t0, 3)
+            }
+
         # Mux with input video and subtitles
         t0 = time.time()
         try:
@@ -625,7 +683,7 @@ def main() -> int:
     p.add_argument("input", type=Path, nargs="?",
                    help="Input video file (default: tests/test_speech_rate.mkv)")
     p.add_argument("output", type=Path, nargs="?",
-                   help="Output video file (default: tests/test_speech_rate.translated.mkv)")
+                   help="Output video file (default: tests/outputs/test_speech_rate.translated.mkv)")
     p.add_argument("--verbose", "-v", action="store_true",
                    help="Print progress messages")
     
@@ -635,9 +693,9 @@ def main() -> int:
     if args.input is None:
         args.input = Path(__file__).resolve().parent / "test_speech_rate.mkv"
     
-    # Default output
+    # Default output (all generated artifacts live in tests/outputs/)
     if args.output is None:
-        args.output = Path(__file__).resolve().parent / "test_speech_rate.translated.mkv"
+        args.output = Path(__file__).resolve().parent / "outputs" / "test_speech_rate.translated.mkv"
     
     print(f"=== Full Pipeline Test ===")
     print(f"Input:  {args.input}")

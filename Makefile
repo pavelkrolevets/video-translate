@@ -7,7 +7,7 @@ VENV    := .venv
 PY      := $(VENV)/bin/python
 PIP     := $(VENV)/bin/pip
 
-.PHONY: all install install-python run ui stop test test-models test-quality clean cleanup help
+.PHONY: all install install-python run ui stop test test-models test-quality test-clean clean cleanup help
 
 # Default target
 all: install
@@ -35,9 +35,12 @@ run ui:
 stop:
 	./stop_ui.sh
 
-# Run the test media through the pipeline (smoke test).
+# Run the test media through the pipeline (smoke test). All generated artifacts
+# go to tests/outputs/ and stale ones are removed before the run.
 test:
-	$(PY) pipeline.py tests/test_speech_rate.mkv --output tests/test_speech_rate.translated.mkv
+	@mkdir -p tests/outputs
+	@rm -f tests/outputs/test_speech_rate.translated.mkv tests/outputs/test_speech_rate.translated.srt tests/outputs/test_speech_rate.translated.timestamps.json tests/outputs/test_speech_rate.translated.translated.json tests/outputs/test_speech_rate.translated.quality.json
+	$(PY) pipeline.py tests/test_speech_rate.mkv --output tests/outputs/test_speech_rate.translated.mkv
 
 # Check every translation model downloaded into models/ (structure + a short
 # generate per model); each model's results go to tests/outputs/<name>.*
@@ -50,12 +53,16 @@ test-models:
 # exits non-zero if any check fails.
 # Requires a prior `make test` run to produce the output file.
 test-quality:
-	@if [ ! -f tests/test_speech_rate.translated.mkv ]; then \
+	@if [ ! -f tests/outputs/test_speech_rate.translated.mkv ]; then \
 		echo "ERROR: no test output found. Run 'make test' first (or pass files manually):"; \
 		echo "  $(PY) tests/test_dubbing_quality.py <original> <translated> [--json report.json]"; \
 		exit 2; \
 	fi
-	$(PY) tests/test_dubbing_quality.py tests/test_speech_rate.mkv tests/test_speech_rate.translated.mkv --json tests/test_speech_rate.translated.quality.json
+	$(PY) tests/test_dubbing_quality.py tests/test_speech_rate.mkv tests/outputs/test_speech_rate.translated.mkv --json tests/outputs/test_speech_rate.translated.quality.json
+
+# Remove generated test artifacts (output videos, sidecars, reports).
+test-clean:
+	rm -rf tests/outputs
 
 # Remove build artifacts and caches.
 clean:
@@ -75,9 +82,10 @@ help:
 	@echo "  install-python  Install/refresh Python dependencies (venv must exist)"
 	@echo "  run | ui       Start the web UI (http://127.0.0.1:5000/)"
 	@echo "  stop            Stop the web UI if it is running"
-	@echo "  test            Run the pipeline on the bundled test media"
+	@echo "  test            Run the pipeline on the bundled test media (outputs to tests/outputs/)"
 	@echo "  test-models     Test every downloaded translation model (structure + generate)"
 	@echo "  test-quality    Measure dubbing quality of the test output (signal/loudness/timing)"
+	@echo "  test-clean      Remove generated test artifacts (tests/outputs/)"
 	@echo "  clean           Remove the virtualenv and caches"
 	@echo "  cleanup         Clean temp files created by the UI and pipeline"
 	@echo ""
