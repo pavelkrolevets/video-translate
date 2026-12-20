@@ -26,9 +26,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -41,67 +39,49 @@ from vtlib import (
     ASR_MODEL_PATH, TTS_MODEL_PATH, TRANSLATE_MODEL_PATH, MODELS_DIR,
     FORCED_ALIGNER_MODEL_PATH, BASE_TTS_MODEL_PATH,
     DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
-    DEFAULT_AUDIO_SR, DEFAULT_TTS_SR, DEFAULT_AAC_BITRATE,
-    ORIGINAL_BLEND_VOLUME, BACKTRANSLATE_SIMILARITY_THRESHOLD,
-    FALLBACK_CHARS_PER_SECOND, LANG_CHARS_PER_SECOND,
-    BUDGET_SAFETY_FACTOR, DEFAULT_MAX_BUDGET_RETRIES,
-    EMBEDDING_MODEL_ID, SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY,
-    LOUDNORM_TARGET_RANGE, TEMPO_TOLERANCE, TEMPO_MAX_SHIFT, TEMPO_MAX_SLOWDOWN,
-    CONTEXT_WINDOW_CHUNKS, GLOSSARY_MAX_SOURCE_CHARS, FINAL_QA_MAX_ATTEMPTS,
-    DEMUCS_MODEL, DIARIZATION_MODEL, DIARIZATION_BACKEND,
-    SUBTITLE_LINE_MAX_CHARS, SUBTITLE_LINES_PER_CUE, ASR_MAX_NEW_TOKENS,
-    
+    DEFAULT_AUDIO_SR, ORIGINAL_BLEND_VOLUME, BUDGET_SAFETY_FACTOR,
+    LOUDNORM_TARGET_RANGE, TEMPO_MAX_SHIFT, TEMPO_MAX_SLOWDOWN,
+    DEMUCS_MODEL, DIARIZATION_BACKEND, ASR_MAX_NEW_TOKENS,
+
     # Utilities
-    log, run_cmd,
-    
-    # Text processing
-    split_text,
-    
-    # Adaptive chunking
-    calculate_optimal_chunk_size,
-    
+    log,
+
     # Media I/O
-    step_extract_audio, probe_duration, probe_audio_stream_count,
+    step_extract_audio, probe_duration,
     _measure_loudness, normalize_loudness, step_write_audio,
-    
+
     # Vocal separation
     separate_vocals,
-    
+
     # Speaker diarization (runs in the background)
     start_diarization, finish_diarization, cancel_diarization, diarization_timeout,
-    
+
     # Audio quality metrics
     measure_audio_quality,
-    
+
     # Translation
     step_translate,
-    
-    # TTS synthesis
-    step_synthesize,
-    
+
     # ASR transcription
     step_transcribe,
-    
+
     # Track assembly
-    build_full_track, mix_dub_over_original,
-    
+    mix_dub_over_original,
+
     # Output sidecars
-    step_write_timestamps, step_write_translated, step_write_subtitles,
-    
+    step_write_timestamps, step_write_translated,
+
     # Muxing
     step_mux,
-    
+
     # QA loops
     step_speech_qa, step_track_qa,
 )
 
 from qwen_asr import Qwen3ASRModel
 from transformers import AutoTokenizer, AutoModelForCausalLM
-from vtlib.text import split_text, split_text_for_subtitles, chunk_time_ranges
-from vtlib.translate import _load_translation_model, _generate, _free_embedding_model
-from vtlib.asr import _load_asr_model, _word_timings_from_asr
-from vtlib.tts import _load_tts_model, _synthesize_text
-from vtlib.track import _assemble_track, _stretch_wav, place_dub_units, _read_mono
+from vtlib.translate import _free_embedding_model
+from vtlib.track import place_dub_units, _read_mono
 from vtlib.text import _chars_per_second
 from vtlib.units import restore_punctuation, repair_word_timings, build_dub_units
 from vtlib.output import step_write_unit_subtitles
