@@ -9,6 +9,7 @@ Then open http://127.0.0.1:5000/ in a browser.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -32,6 +33,22 @@ MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 #                              timestamps_path, error, argv)
 JOBS: dict[str, dict] = {}
 _JOB_LOCK = threading.Lock()
+
+# Only one translation pipeline may use the GPU at a time; extra jobs wait on
+# this semaphore (their status stays "queued" until they actually start).
+_PIPELINE_SEMAPHORE = threading.Semaphore(1)
+
+# Finished jobs older than this are pruned from the registries and their temp
+# directories (uploaded input + output video) are deleted. Override with the
+# QWEN3_UI_JOB_TTL environment variable (seconds).
+JOB_TTL_SECONDS = float(os.environ.get("QWEN3_UI_JOB_TTL", 24 * 3600))
+
+# Media extensions accepted for upload (the pipeline extracts audio via ffmpeg).
+ALLOWED_UPLOAD_EXTENSIONS = {
+    ".mkv", ".mp4", ".mov", ".avi", ".webm", ".ts", ".mts", ".m2ts", ".wmv", ".flv",
+    ".m4a", ".mka", ".wav", ".mp3", ".flac", ".ogg", ".oga", ".opus", ".wma", ".aac",
+    ".mpg", ".mpeg", ".3gp",
+}
 
 # Model registry: local dir name -> (repo id, required file)
 MODELS = {
@@ -162,9 +179,13 @@ def _model_download_state(name: str) -> dict:
             return state
     state["downloading"] = True
     try:
+        # Prefer the totals pre-computed when the job started (no network on poll);
+        # fall back to the cached lookup for jobs that predate this or are queued.
         repo_map = job.get("repo_map") or {}
         repo = repo_map.get(name)
-        total = _remote_repo_size(repo) if repo else 0
+        total = (job.get("repo_totals") or {}).get(name, 0)
+        if not total and repo:
+            total = _remote_repo_size(repo)
         local_dir = PROJECT_ROOT / "models" / name
         downloaded = _model_dir_bytes(local_dir) if local_dir.is_dir() else 0
         if total > 0:
@@ -664,6 +685,7 @@ def _job_progress(job_id: str) -> dict:
                 return {}
             names = job.get("models") or []
             repo_map = job.get("repo_map") or {}
+            repo_totals = job.get("repo_totals") or {}
         downloaded = 0
         for name in names:
             local_dir = PROJECT_ROOT / "models" / name
@@ -671,9 +693,13 @@ def _job_progress(job_id: str) -> dict:
                 downloaded += _model_dir_bytes(local_dir)
         total = 0
         for name in names:
-            repo = repo_map.get(name)
-            if repo:
-                total += _remote_repo_size(repo)
+            # Prefer the totals pre-computed at job start (no network on poll).
+            if repo_totals.get(name):
+                total += repo_totals[name]
+            else:
+                repo = repo_map.get(name)
+                if repo:
+                    total += _remote_repo_size(repo)
         percent = 0
         if total > 0:
             percent = min(100, round((downloaded / total) * 100))
@@ -710,11 +736,16 @@ def _run_download(job_id: str, only: list[str] | None = None) -> None:
         # Explicit list: accept any model known to either registry.
         registry = {name: all_models[name] for name in only if name in all_models}
 
+    # Pre-compute the per-model totals once (outside the lock — this hits the
+    # network) so status polling never has to; _remote_repo_size caches anyway.
+    repo_totals = {name: _remote_repo_size(repo_id) for name, (repo_id, _r) in registry.items()}
+
     try:
         with _DOWNLOAD_LOCK:
             DOWNLOAD_JOBS[job_id]["status"] = "running"
             DOWNLOAD_JOBS[job_id]["models"] = list(registry.keys())
             DOWNLOAD_JOBS[job_id]["repo_map"] = {name: repo for name, (repo, _r) in registry.items()}
+            DOWNLOAD_JOBS[job_id]["repo_totals"] = repo_totals
             for name in registry:
                 _ACTIVE_DOWNLOADS[name] = job_id
 
@@ -768,11 +799,88 @@ def _job_dir(job_id: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"qwen3_ui_{job_id}_"))
 
 
+def _sweep_old_jobs() -> int:
+    """Prune finished jobs older than JOB_TTL_SECONDS and delete their temp dirs.
+
+    Returns the number of registry entries removed. Queued/running jobs are
+    never touched (their files may still be in use); use /cleanup for those.
+    The download/verify registries hold no temp files, so they are only pruned
+    to keep memory bounded over long uptimes.
+    """
+    cutoff = time.time() - JOB_TTL_SECONDS
+    removed = 0
+    dirs_to_remove: list[Path] = []
+
+    with _JOB_LOCK:
+        stale = [jid for jid, job in JOBS.items()
+                 if job.get("status") in ("done", "error") and job.get("created_at", 0) < cutoff]
+        for jid in stale:
+            job_dir = JOBS[jid].get("job_dir")
+            if job_dir:
+                dirs_to_remove.append(Path(job_dir))
+            del JOBS[jid]
+        removed += len(stale)
+
+    for registry, lock in ((DOWNLOAD_JOBS, _DOWNLOAD_LOCK),
+                           (AUDIO_DOWNLOAD_JOBS, _AUDIO_LOCK),
+                           (VERIFY_JOBS, _VERIFY_LOCK)):
+        with lock:
+            stale = [jid for jid, job in registry.items()
+                     if job.get("status") in ("done", "error") and job.get("created_at", 0) < cutoff]
+            for jid in stale:
+                del registry[jid]
+            removed += len(stale)
+
+    # Filesystem work happens outside the locks (it can be slow).
+    for d in dirs_to_remove:
+        shutil.rmtree(d, ignore_errors=True)
+    return removed
+
+
+def _remove_orphan_temp_dirs() -> int:
+    """Delete leftover UI/pipeline temp dirs older than JOB_TTL_SECONDS.
+
+    Only run at startup: after a server restart the in-memory registries are
+    empty, so directories left behind by crashed runs would otherwise never be
+    reclaimed. Directories modified recently belong to a live run and are kept.
+    """
+    cutoff = time.time() - JOB_TTL_SECONDS
+    removed = 0
+    temp_root = Path(tempfile.gettempdir())
+    for pattern in ("qwen3_ui_*", "qwen3_asr_tss_*"):
+        for d in temp_root.glob(pattern):
+            try:
+                if d.is_dir() and d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+                    removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def _start_job_sweeper() -> None:
+    """Prune stale jobs at startup, then every 10 minutes (daemon thread)."""
+
+    def _loop():
+        while True:
+            time.sleep(600)
+            try:
+                n = _sweep_old_jobs()
+                if n:
+                    app.logger.info("Swept %d stale job(s) older than %.0fh",
+                                    n, JOB_TTL_SECONDS / 3600)
+            except Exception:  # noqa: BLE001 - the sweeper must never die
+                pass
+
+    threading.Thread(target=_loop, daemon=True, name="job-sweeper").start()
+
+
 def _run_translation(job_id: str, input_path: Path, output_path: Path,
                      speaker: str, language: str,
                      translate_model: str | None, embed_subtitles: bool = False,
                      original_volume: float = 30.0, no_qa: bool = False,
-                     no_phrase_level: bool = False) -> None:
+                     no_phrase_level: bool = False,
+                     demucs_model: str | None = None, no_diarize: bool = False) -> None:
     """Run the pipeline as a subprocess and stream its output into the job."""
     argv = [
         str(VENV_PYTHON), str(PIPELINE), str(input_path),
@@ -793,37 +901,48 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
         argv.extend(["--no-qa"])
     if no_phrase_level:
         argv.extend(["--no-phrase-level"])
+    if demucs_model:
+        argv += ["--demucs-model", demucs_model]
+    if no_diarize:
+        argv.extend(["--no-diarize"])
     
     with _JOB_LOCK:
         job = JOBS[job_id]
         job["argv"] = argv
-        job["status"] = "running"
 
     log_lines: list[str] = []
     try:
-        proc = subprocess.Popen(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            universal_newlines=True,
-        )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            line = line.rstrip("\n")
-            if line:
-                log_lines.append(line)
-                with _JOB_LOCK:
-                    JOBS[job_id]["log"] = log_lines[-50:]  # keep last 50 lines
-                    JOBS[job_id]["last_line"] = line
-        proc.wait()
-        with _JOB_LOCK:
-            JOBS[job_id]["log"] = log_lines[-50:]
-            if proc.returncode == 0:
-                JOBS[job_id]["status"] = "done"
-            else:
-                JOBS[job_id]["status"] = "error"
-                JOBS[job_id]["error"] = f"Pipeline exited with code {proc.returncode}"
+        # Serialize GPU work: only one pipeline runs at a time; extra jobs wait
+        # here (status stays "queued") until the slot frees up.
+        _PIPELINE_SEMAPHORE.acquire()
+        try:
+            with _JOB_LOCK:
+                JOBS[job_id]["status"] = "running"
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if proc.stdout is None:
+                raise RuntimeError("could not capture pipeline output")
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                if line:
+                    log_lines.append(line)
+                    with _JOB_LOCK:
+                        JOBS[job_id]["log"] = log_lines[-50:]  # keep last 50 lines
+                        JOBS[job_id]["last_line"] = line
+            proc.wait()
+            with _JOB_LOCK:
+                JOBS[job_id]["log"] = log_lines[-50:]
+                if proc.returncode == 0:
+                    JOBS[job_id]["status"] = "done"
+                else:
+                    JOBS[job_id]["status"] = "error"
+                    JOBS[job_id]["error"] = f"Pipeline exited with code {proc.returncode}"
+        finally:
+            _PIPELINE_SEMAPHORE.release()
     except Exception as exc:  # noqa: BLE001
         with _JOB_LOCK:
             JOBS[job_id]["status"] = "error"
@@ -841,6 +960,13 @@ def translate():
     if f is None or f.filename == "":
         return jsonify({"error": "No video file uploaded."}), 400
 
+    # Reject obviously non-media uploads before buffering them to disk.
+    original_name = Path(f.filename).name or "input.mkv"
+    ext = Path(original_name).suffix.lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        return jsonify({"error": f"Unsupported file type '{ext or '(no extension)'}'. "
+                                 "Upload a video or audio file (mkv, mp4, mov, wav, ...)."}), 400
+
     speaker = (request.form.get("speaker") or "Uncle_Fu").strip() or "Uncle_Fu"
     language = (request.form.get("language") or "Russian").strip() or "Russian"
     embed_subtitles = request.form.get("embed_subtitles") == "true"
@@ -851,6 +977,8 @@ def translate():
         original_volume = 30.0
     no_qa = request.form.get("no_qa") == "true"
     no_phrase_level = request.form.get("no_phrase_level") == "true"
+    no_diarize = request.form.get("no_diarize") == "true"
+    demucs_model = (request.form.get("demucs_model") or "").strip() or None
 
     # If a specific translation model was requested, check that it's downloaded.
     if translate_model:
@@ -861,7 +989,7 @@ def translate():
 
     job_id = uuid.uuid4().hex[:12]
     job_dir = _job_dir(job_id)
-    original_name = Path(f.filename).name or "input.mkv"
+    # original_name was validated (and sanitized) above, before the upload was buffered.
     input_path = job_dir / ("input_" + original_name)
     f.save(str(input_path))
 
@@ -885,12 +1013,15 @@ def translate():
             "original_volume": original_volume,
             "no_qa": no_qa,
             "no_phrase_level": no_phrase_level,
+            "no_diarize": no_diarize,
+            "demucs_model": demucs_model,
         }
 
     t = threading.Thread(
         target=_run_translation,
         args=(job_id, input_path, output_path, speaker, language,
-              translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level),
+              translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level,
+              demucs_model, no_diarize),
         daemon=True,
     )
     t.start()
@@ -970,15 +1101,17 @@ def _format_srt_time(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds_int:02d},{milliseconds:03d}"
 
 
-def generate_srt_subtitles(translated_data: dict, target_language: str) -> str:
+def generate_srt_subtitles(translated_data: dict) -> str:
     """Generate SRT subtitle format from translated-text sidecar data.
 
     The sidecar contains a list of items, each with text/start_time/end_time.
+    Fallback for jobs whose output has no .srt sidecar (subtitles not embedded).
     """
     srt_content = ""
     items = translated_data.get("items", [])
+    cue_number = 0  # SRT cue numbers must stay sequential when items are skipped
 
-    for i, item in enumerate(items):
+    for item in items:
         text = (item.get("text") or "").strip()
         if not text:
             continue
@@ -987,7 +1120,8 @@ def generate_srt_subtitles(translated_data: dict, target_language: str) -> str:
         # Ensure end is after start (avoid zero-duration blocks)
         if end_time <= start_time:
             end_time = start_time + 0.5
-        srt_content += f"{i + 1}\n"
+        cue_number += 1
+        srt_content += f"{cue_number}\n"
         srt_content += f"{_format_srt_time(start_time)} --> {_format_srt_time(end_time)}\n"
         srt_content += f"{text}\n\n"
 
@@ -1000,27 +1134,27 @@ def download_subtitles(job_id: str):
         job = JOBS.get(job_id)
         if job is None:
             abort(404)
-        # Generate subtitles in target language from the translated-text sidecar
         output_path = Path(job["output_path"])
+
+        # Prefer the SRT the pipeline already wrote next to the output (the same
+        # file that gets muxed into the video when subtitles are embedded).
+        srt_path = output_path.with_suffix(".srt")
+        if srt_path.exists():
+            return send_file(str(srt_path), as_attachment=True,
+                             download_name=srt_path.name, mimetype="application/x-subrip")
+
+        # Fallback: generate a plain SRT from the translated-text sidecar.
         sidecar = output_path.with_suffix(".translated.json")
         if not sidecar.exists():
             abort(404)
-        
-        # Read the translated-text sidecar
         with open(sidecar, 'r', encoding='utf-8') as f:
             translated_data = json.load(f)
-        
-        # Generate SRT subtitles from the translated text data
-        subtitles_content = generate_srt_subtitles(translated_data, job.get("language", "Russian"))
-        
-        # Create a temporary file to return as download
-        temp_dir = Path(tempfile.mkdtemp(prefix="qwen3_ui_subtitles_"))
-        subtitle_file = temp_dir / f"subtitles_{job_id}.srt"
-        subtitle_file.write_text(subtitles_content, encoding="utf-8")
-        
-        # Return the subtitles file
-        return send_file(str(subtitle_file), as_attachment=True,
-                          download_name=f"subtitles_{job_id}.srt", mimetype="text/plain")
+        subtitles_content = generate_srt_subtitles(translated_data)
+
+    # Serve from memory (no per-request temp file to leak).
+    buf = io.BytesIO(subtitles_content.encode("utf-8"))
+    return send_file(buf, as_attachment=True,
+                     download_name=f"subtitles_{job_id}.srt", mimetype="application/x-subrip")
 
 
 @app.route("/models-status")
@@ -1284,13 +1418,16 @@ def download_models_status(job_id: str):
         created_at = job["created_at"]
         models = job.get("models") or []
         repo_map = job.get("repo_map") or {}
+        repo_totals = job.get("repo_totals") or {}
     progress = _job_progress(job_id)
     # Per-model download state, so the dropdown can label each model
     # as downloading/available while the job runs.
     model_states = {}
     for name in models:
-        repo = repo_map.get(name)
-        total = _remote_repo_size(repo) if repo else 0
+        total = repo_totals.get(name, 0)
+        if not total:
+            repo = repo_map.get(name)
+            total = _remote_repo_size(repo) if repo else 0
         local_dir = PROJECT_ROOT / "models" / name
         downloaded = _model_dir_bytes(local_dir) if local_dir.is_dir() else 0
         model_states[name] = {
@@ -1504,5 +1641,14 @@ def health():
 
 
 if __name__ == "__main__":
+    # Reclaim disk from previous runs (the in-memory registries are empty after
+    # a restart, so orphaned temp dirs would otherwise never be cleaned up),
+    # then keep pruning stale jobs every 10 minutes.
+    orphans = _remove_orphan_temp_dirs()
+    pruned = _sweep_old_jobs()
+    if orphans or pruned:
+        print(f"Startup cleanup: removed {orphans} orphan temp dir(s), "
+              f"pruned {pruned} stale job(s).")
+    _start_job_sweeper()
     # Only bind locally by default.
     app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)

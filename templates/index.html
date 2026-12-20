@@ -267,6 +267,7 @@
       <label for="diarize_model">🗣️ Speaker diarization model</label>
       <select id="diarize_model">
         <option value="BUT-FIT/diarizen-wavlm-large-s80-md" selected>DiariZen WavLM Large (default)</option>
+        <option value="">Disabled (single-speaker output)</option>
       </select>
       <div id="diarize-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
         <span id="diarize-status-txt">Model: not downloaded</span>
@@ -535,6 +536,13 @@
     log.scrollTop = log.scrollHeight;
   }
 
+  // Escape a string for safe insertion into HTML (use for server-derived text).
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
   function showVerifyResult(modelName, issues) {
     const result = document.getElementById('verify-result');
     if (!result) return;
@@ -548,7 +556,9 @@
       cls = 'bad';
       html += `The following files have problems:<ul>`;
       for (const i of issues) {
-        html += `<li><code>${i.reason === 'missing' ? i.file : i.file + ' (' + i.reason + ')'}</code></li>`;
+        const file = escapeHtml(i.file);
+        const reason = escapeHtml(i.reason);
+        html += `<li><code>${i.reason === 'missing' ? file : file + ' (' + reason + ')'}</code></li>`;
       }
       html += `</ul>`;
     }
@@ -640,7 +650,7 @@
       totalIssues += issues.length;
       if (issues.length) {
         const fn = issues[0];
-        allIssues.push(`${name}: ${fn.file} (${fn.reason})`);
+        allIssues.push(`${escapeHtml(name)}: ${escapeHtml(fn.file)} (${escapeHtml(fn.reason)})`);
         if (fn.reason === 'missing') bad++;
         else bad++; // any other issue is also a problem
       } else {
@@ -777,9 +787,10 @@
       const acRes = await fetch('/audio-models/hf-access?repo=' + encodeURIComponent(name));
       const ac = await acRes.json();
       if (acRes.ok && ac.gated && !ac.accessible) {
+        const safeName = escapeHtml(name);
         _setAudioHfWarning(kind,
-          `You do not have access to '<code>${name}</code>'. Request access at ` +
-          `<a href="https://huggingface.co/${name}" target="_blank" rel="noopener">huggingface.co/${name}</a>, then try again.`);
+          `You do not have access to '<code>${safeName}</code>'. Request access at ` +
+          `<a href="https://huggingface.co/${encodeURIComponent(name)}" target="_blank" rel="noopener">huggingface.co/${safeName}</a>, then try again.`);
         if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
         return;
       }
@@ -1418,6 +1429,9 @@
     form.append('original_volume', document.getElementById('original_volume').value);
     form.append('no_qa', document.getElementById('no_qa').checked);
     form.append('no_phrase_level', document.getElementById('no_phrase_level').checked);
+    form.append('demucs_model', document.getElementById('demucs_model').value);
+    // An empty diarization model selection means diarization is disabled.
+    form.append('no_diarize', document.getElementById('diarize_model').value === '');
 
     try {
       const res = await fetch('/translate', { method: 'POST', body: form });
