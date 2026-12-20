@@ -93,6 +93,9 @@ def step_mux(input_path: Path, translated_wav: Path, output_path: Path, temp_dir
              subtitle_path: Path | None = None) -> None:
     """Mux the original video + all original audio + the translated audio track (and optionally subtitles).
 
+    Inputs without a video stream (audio-only files such as wav/mp3) produce an
+    audio-only output: the video map is optional.
+
     The translated track is added as the final audio stream (AAC, tagged with its
     language) and marked as the sole default (primary) track. Every original audio
     track is kept as-is (stream copy) but marked non-default, so players pick the
@@ -122,7 +125,9 @@ def step_mux(input_path: Path, translated_wav: Path, output_path: Path, temp_dir
         cmd += ["-i", str(subtitle_path)]
     cmd += [
         "-c:v", "copy",
-        "-map", "0:v",
+        # Optional map ('?'): audio-only inputs (wav/mp3/... uploaded via the UI)
+        # have no video stream; without the '?' ffmpeg refuses to start.
+        "-map", "0:v?",
     ]
     
     # Map all original audio tracks (copy as-is, non-default, with language tag)

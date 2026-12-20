@@ -20,6 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from vtlib import get_lang_chars_per_second, estimate_text_speech_rate, calculate_optimal_chunk_size
 from vtlib.text import split_text
 
+# Language codes used in the samples below -> display names.
+LANG_NAMES = {
+    "en": "English", "ru": "Russian", "de": "German", "fr": "French",
+    "es": "Spanish", "zh": "Chinese", "ja": "Japanese",
+}
+
 
 def demo_language_comparison():
     """Compare chunk sizes for different languages."""
@@ -41,10 +47,9 @@ def demo_language_comparison():
     print()
     
     for lang, text in samples.items():
-        lang_name = get_lang_chars_per_second(lang)
         chars_per_sec = get_lang_chars_per_second(lang)
         
-        print(f"{lang.upper()} ({lang_name}):")
+        print(f"{lang.upper()} ({LANG_NAMES.get(lang, lang)}):")
         print(f"  Characters per second: {chars_per_sec:.1f}")
         print(f"  Sample text: {text[:50]}...")
         
@@ -98,7 +103,7 @@ def demo_time_constraint():
         optimal_size = calculate_optimal_chunk_size(
             action_text,
             "de",  # German
-            max_time=2.0,
+            max_seconds=2.0,
             base_chunk_size=800,
             security_factor=0.9
         )
@@ -186,12 +191,12 @@ def demo_adaptive_chunking():
         optimal_size = calculate_optimal_chunk_size(
             text,
             lang,
-            max_time=0.0,  # No time constraint
+            max_seconds=0.0,  # No time constraint
             base_chunk_size=target_chunk_size,
             security_factor=0.9
         )
         
-        print(f"{lang.upper()} ({lang_name}):")
+        print(f"{lang.upper()} ({LANG_NAMES.get(lang, lang)}):")
         print(f"  Original text: {text[:30]}...")
         print(f"  Optimal chunk: {optimal_size} chars")
         print(f"  Chunks needed: {len(text) / optimal_size:.1f}")
