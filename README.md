@@ -18,7 +18,7 @@ API calls.
 | 2 | Vocal separation (optional) | `Demucs` | vocals + accompaniment stems |
 | 3 | Speaker diarization (optional) | `pyannote-audio` | speaker segments (start, end, speaker) |
 | 4 | Transcription | `Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B` | source text + word-level timestamps |
-| 5 | Translation | `Qwen3-4B-Instruct-2507` (chat template, greedy) | Russian text (per ~800-char chunk, three-pass with QA gate) |
+| 5 | Translation | `Qwen3-8B` (chat template, greedy) | Russian text (whole transcript in context windows, per-unit QA gate) |
 | 6 | Speech synthesis | `Qwen3-TTS-12Hz-1.7B-CustomVoice` (named speaker) **or** `Qwen3-TTS-12Hz-1.7B-Base` (Clone) | per-sentence WAV, fitted to its time slot |
 | 7 | Timestamps | sidecar JSON | `<stem>.timestamps.json` (includes speaker segments if diarization enabled) |
 | 8 | Mux | `ffmpeg` (`-c:v copy`, original audio copied as non-default + AAC Russian track = primary) | a new MKV next to the input (`<stem>.translated.mkv`; input file untouched) |
@@ -45,8 +45,8 @@ huggingface-cli download Qwen/Qwen3-ASR-1.7B \
   --local-dir models/Qwen3-ASR-1.7B
 huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \
   --local-dir models/Qwen3-TTS-12Hz-1.7B-CustomVoice
-huggingface-cli download Qwen/Qwen3-4B-Instruct-2507 \
-  --local-dir models/Qwen3-4B-Instruct-2507
+huggingface-cli download Qwen/Qwen3-8B \
+  --local-dir models/Qwen3-8B
 huggingface-cli download Qwen/Qwen3-ForcedAligner-0.6B \
   --local-dir models/Qwen3-ForcedAligner-0.6B
 huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-Base \
@@ -59,7 +59,7 @@ huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-Base \
 | Model | Purpose | Size |
 |-------|---------|------|
 | `models/Qwen3-ASR-1.7B` | ASR transcription | ~4.4 GB |
-| `models/Qwen3-4B-Instruct-2507` | Translation (Russian) | ~7.5 GB |
+| `models/Qwen3-8B` | Translation (Russian) | ~15 GB |
 | `models/Qwen3-TTS-12Hz-1.7B-CustomVoice` | TTS synthesis (named speakers) | ~4.2 GB |
 | `models/Qwen3-TTS-12Hz-1.7B-Base` | TTS synthesis (Clone) | ~4.2 GB |
 | `models/Qwen3-ForcedAligner-0.6B` | Word-level timestamps | ~1.7 GB |
@@ -103,7 +103,9 @@ Options:
 --output PATH        Output MKV path (default: <input stem>.translated.mkv next to the input)
 --in-place           Replace the input file with the result (off by default; the input is not modified)
 --keep-temp          Keep the temp directory (do not delete on exit)
---chunk-size N       Max chars per translation chunk (default: 800)
+--no-full-context  Translate chunk by chunk (legacy path) instead of translating the whole
+                   transcript in context windows and splitting it back per chunk
+--no-phrase-level  Disable phrase-level synthesis (synthesize each chunk as one block)
 --speaker NAME       TTS speaker (default: Uncle_Fu). `Clone` copies the voice tone from the original track (requires the Base model).
 --language NAME      TTS output language (default: Russian)
 --original-volume P  Level (%) of the original voice under the dub, relative to the
@@ -111,12 +113,17 @@ Options:
                      The separated background (music/effects) always stays at full level.
 --glossary FILE      JSON object of terms to pin in every translation prompt, e.g.
                      {"lighthouse": "маяк"}; overrides the auto-built glossary
---no-qa             Skip the QA gate (back-translation verification) for faster runs
---no-tempo-match    Do not time-stretch the dub (each unit plays at its natural duration;
-                    units that do not fit their slot are condensed instead)
---max-tempo-shift F Max speed-up of a dub unit to fit its slot, as a fraction (default:
-                    0.30 = at most 30% faster; slow-down to fill a slot is capped at 10%;
-                    0 = no stretch)
+--no-qa             Skip the QA gates (translation back-translation verification, the
+                    speech/track round-trip checks, and the final translated-track
+                    verification) for faster runs
+--no-tempo-match    Do not time-stretch the dub. Default is tempo matching: a unit that
+                    does not fit its slot is stretched (pitch-preserved) to follow the
+                    source pacing instead of pushing later units off their timing.
+--max-tempo-shift F Max speed-up of a dub unit to fit its slot, as a fraction
+                    (default: 0.30 = at most 30% faster; a unit shorter than its
+                    slot is never slowed down - the silence in the slot is the pause)
+--no-subtitles     Do not embed translated subtitles (SRT) into the output video.
+                   Subtitles are embedded by default.
 --device NAME        Compute device for the models: auto (default; prefers the Apple GPU
                      via the MPS/Metal backend), mps, cuda, or cpu
 --no-separate-vocals Disable vocal separation (use mixed audio directly for ASR).
@@ -241,47 +248,67 @@ same tested CLI logic is used — nothing is reimplemented. Models are downloade
    from the ASR text; runs of zero-length word timings (the aligner sometimes stacks several
    words on one timestamp) are spread back over the speech found in the voice track.
    Each unit's **slot** is the time until the next unit starts.
-4. **Translate (three-pass with QA gate)** — `Qwen3-4B-Instruct-2507` with the chat
-   template; greedy decode; output stripped of quotes/markdown, repeated words removed.
-   Each chunk goes through three passes:
-   - **Translate** — with sliding-window context (the previous 2 chunks are included in
-     the prompt so terminology and tone stay consistent) and a terminology glossary
-     (up to 20 recurring names and key terms extracted once from the full transcript and
-     pinned into every prompt; each proposed rendering is back-translated and dropped if
-     it does not map back to the source term, and `--glossary FILE` pins your own terms).
-   - **Review** — the model re-reads its own translation against the source and fixes
-     grammatical errors, wrong word choice, and awkward phrasing.
-   - **QA gate** — a multilingual sentence-embedding model scores the meaning match
-     between the source and the translation (pass ≥ 0.80). A failing translation is
-     back-translated (word overlap is logged and breaks ties) and re-translated with
-     explicit instructions (up to 2 retries); the best-scoring candidate is kept, so a
-     retry never replaces a better translation. Use `--no-qa` to skip this step.
+  4. **Translate (full context, QA gate)** — `Qwen3-8B` with the chat
+    template; greedy decode; output stripped of quotes/markdown, repeated words removed.
+    The whole transcript is translated **in context windows**: up to 2500 source chars
+    per window (one pass for short transcripts), sequential windows see the previous
+    window's last translations for continuity. The model translates numbered segments
+    and answers one line per segment (`N: translation`), which is parsed back into
+    per-unit chunks; a window that does not parse is retried once with sampling and
+    then falls back to per-chunk translation for its units. `--no-full-context` uses
+    the legacy per-chunk path (sliding-window context) instead. Each unit then goes
+    through:
+    - **Glossary** — up to 20 recurring names and key terms extracted once from the
+      full transcript and pinned into every prompt; each proposed rendering is
+      back-translated and dropped if it does not map back to the source term, and
+      `--glossary FILE` pins your own terms.
+    - **Slot alignment** — each chunk's length is checked against its slot capacity
+      (what the voice can say in the slot at natural pace): "fits", "stretch"
+      (placement tempo-match covers it), or "suspect" (beyond the tempo ceiling
+      × 1.15 — likely window bleed), and suspect chunks are re-translated on their
+      own. Length is never a translation constraint: nothing is rephrased or
+      condensed to fit.
+    - **Review** — the model re-reads its own translation against the source and fixes
+      grammatical errors, wrong word choice, and awkward phrasing (skipped when the
+      chunk already passes the semantic QA gate).
+    - **QA gate** — a multilingual sentence-embedding model scores the meaning match
+      between the source and the translation (pass ≥ 0.80). A failing translation is
+      back-translated (word overlap is logged and breaks ties) and re-translated with
+      explicit instructions (up to 2 retries); the best-scoring candidate is kept, so a
+      retry never replaces a better translation. Use `--no-qa` to skip this step.
 5. **Synthesize and fit** — `Qwen3TTSModel.from_pretrained(models/Qwen3-TTS-12Hz-1.7B-CustomVoice)`,
    `generate_custom_voice(texts, speaker="Uncle_Fu", language="Russian")`, several units per
    call. With `--speaker Clone`, the Base model is loaded instead and `generate_voice_clone(text,
    ref_audio=<original track>, x_vector_only_mode=True)` is used — this copies the voice tone from
-   the original speech. Each unit's audio is **measured against its slot**: one that would need
-   more than ×1.15 is re-synthesized at a fast pace (`instruct`, named speakers only; ~×1.16).
-   One that still needs more than the max speed-up gets a second rendition (TTS length varies
-   by up to ~20% between samples), and only then is **condensed** by the translator: gradually
-   (at most a third shorter per round, up to two rounds, re-measured each time), keeping names,
-   numbers, facts and negations, and rejecting condensed lines whose meaning drifts from the
-   source. Unless `--no-qa`, each unit is also transcribed back and re-translated with feedback
-   if misheard; the final track check never lets a re-translation undo a unit's fit.
-6. **Assemble** — each unit is placed at its source start time and **never overwrites
-   another**: if the previous unit is still playing, it starts right after it (drift), and
-   later units catch up. A unit longer than its slot is sped up (pitch-preserved) by at most
-   ×1.3 (`--max-tempo-shift`); a shorter one is slowed by at most 10% and otherwise followed
-   by silence. The track is built to the video duration (silence-filled). Disable stretching
-   with `--no-tempo-match`. Subtitles (`--embed-subtitles`) follow the dub: each unit is split
-   into cues of at most two 42-character lines. The dub is then mixed over the
-   original soundtrack (see above) and normalized to the original's loudness with an exact
-   gain followed by a peak limiter (≤ −2 dBFS), so the gain cannot clip.
+    the original speech. Each unit's audio is **measured against its slot**: one that would need
+    more than ×1.15 is re-synthesized at a fast pace (`instruct`, named speakers only; ~×1.16).
+    One that still needs more than the max speed-up gets a second rendition (TTS length varies
+    by up to ~20% between samples); the text is **never rewritten to fit** — whatever still
+    overflows is sped up at placement and pushed if needed, and units shorter than their slot
+    simply pause. Unless `--no-qa`, each unit is also transcribed back and re-translated with
+    feedback if misheard (meaning-focused, never a length demand); the final track check never
+    lets a re-translation undo a unit's fit.
+  6. **Assemble** — each unit is placed at its source start time and **never overwrites
+     another**: if the previous unit is still playing, it starts right after it (drift).
+     Tempo matching (default) then follows the source pacing: a unit longer than its slot
+     is sped up (pitch-preserved) by at most ×1.3 (`--max-tempo-shift`), and pushed units
+     catch up while their drift is large; a shorter one is never slowed down — it plays
+     at natural speed and the silence in the slot is the pause. `--no-tempo-match` plays
+     every unit at its natural speed. The track is built to the video duration (silence-filled).
+     Subtitles (embedded by default; `--no-subtitles` skips them) follow the dub: each unit is split
+     into cues of at most two 42-character lines. The dub is then mixed over the
+     original soundtrack (see above) and normalized to the original's loudness with an exact
+     gain followed by a peak limiter (≤ −2 dBFS), so the gain cannot clip.
+     A final ASR gate (unless `--no-qa`) then transcribes the finished dub stem and scores
+     it against the intended translation — word coverage ≥ 0.75 and similarity ≥ 0.55 —
+     so cut-off or garbled dubbing is flagged in the quality sidecar
+     (`final_track_verification`), with per-unit windows localizing the failure.
 7. **Timestamps** — word/segment-level timing (`{text, start_time, end_time}`) is
    serialized to `<stem>.timestamps.json` next to the video file. `<stem>.translated.json`
    lists each dubbing unit: the translation and its source sentence (`text`, `source`), the
    source timing, where the dub plays (`dub_start`, `dub_end`), the applied `speed`, its
-   natural length, `drift`, whether it used the fast pace, and how often it was condensed.
+   natural length, `drift`, whether it used the fast pace, and the `translation_mode`
+   (`full_context` or `per_chunk`) it was produced with.
 8. **Mux** — `ffmpeg -i input.mkv -i translated.wav -c:v copy -map 0:v -map 0:a -map 1:a \
    -c:a:0 copy -disposition:a:0 -default -c:a:1 aac -b:a:1 192k \
    -metadata:s:a:1 language=rus -disposition:a:1 default <temp_output>` then atomically moved to
@@ -298,7 +325,7 @@ The pipeline loads models **sequentially**, one stage at a time, rather than all
 
 ```
 Stage 1: extract audio → load ASR → transcribe → free ASR
-Stage 2: chunk → load translator → translate (three-pass with QA) → free translator
+Stage 2: load translator → translate (full-context windows + QA gate) → free translator
 Stage 3: load TTS → synthesize → free TTS
 Stage 4: assemble, blend, mux (no models needed)
 ```
@@ -348,7 +375,7 @@ tests/outputs/<name>/translated.mkv  — the test clip translated end to end wit
 ```bash
 ./run_tests.sh                                        # ask which model(s) to test, then run
 ./run_tests.sh --structural-only                      # skip loading the models
-./run_tests.sh --model qwen3-4b-instruct-2507          # test a single model
+./run_tests.sh --model Qwen3-8B                        # test a single model
 make test-models                                       # test all models (skips the menu)
 make test                                                # pipeline smoke test on tests/test_speech_rate.mkv
 ```

@@ -175,7 +175,7 @@ def repair_word_timings(words: list[Word], audio: np.ndarray | None = None, sr: 
     leaving a fake silent gap before them (speech in the audio, no words in the
     timing). Each run of such words is spread, proportionally to word length, over
     the voiced part of [previous word end, next word start] - using `audio` (the
-    voice track) when given - so units and budgets see the real speaking time.
+    voice track) when given - so units and slot capacities see the real speaking time.
     A single short word squeezed between close neighbours is left alone.
     Returns (repaired words, number of runs repaired).
     """

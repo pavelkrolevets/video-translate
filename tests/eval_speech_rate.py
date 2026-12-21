@@ -347,7 +347,10 @@ def main() -> int:
     ap.add_argument("--run-dir", type=Path, default=ROOT / "tests" / "outputs" / "speech_rate")
     ap.add_argument("--stem", default="test_speech_rate.translated")
     ap.add_argument("--log", type=Path, default=None, help="default: <run-dir>/pipeline.log")
-    ap.add_argument("--max-tempo-shift", type=float, default=0.30)
+    ap.add_argument("--max-tempo-shift", type=float, default=0.30,
+                    help="Allowed tempo shift of the run being scored (default 0.30: the "
+                         "pipeline's tempo matching is on by default; pass 0 for "
+                         "--no-tempo-match runs)")
     ap.add_argument("--no-asr", action="store_true", help="skip transcribing the dubbed track")
     ap.add_argument("--temp-dir", type=Path, default=None,
                     help="pipeline temp dir (run with --keep-temp): rebuild the Russian dub stem "

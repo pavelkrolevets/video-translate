@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Model-free unit tests for the full-context translation and fit machinery.
+
+No models load and no GPU is touched; everything here is pure logic or signal
+math, so the suite can run even when the device memory is tight.
+
+Covers:
+  - _parse_numbered_translation: clean output, bold markers, wrapped
+    continuations, missing / duplicated / out-of-range indices, empty
+    segments, preamble
+  - _split_full_context_windows: window packing and oversize single chunks
+  - classify_unit_fit: fits / stretch / suspect boundaries
+  - place_dub_units: a short unit is never slowed down (the silence in the
+    slot is the pause), a long unit is stretched up to the cap, overflow
+    pushes the next unit instead of overwriting it
+
+Run: .venv/bin/python tests/test_translation_fit.py
+Exit code is 0 only if every check passed.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from vtlib.translate import (_parse_numbered_translation, _split_full_context_windows,
+                             classify_unit_fit)
+from vtlib.track import place_dub_units
+from vtlib.config import (FULL_CONTEXT_WINDOW_CHARS, ALIGN_OVER_MARGIN, TEMPO_MAX_SHIFT,
+                          PLACEMENT_GAP)
+
+FAILURES: list[str] = []
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    print(f"  [{'ok  ' if cond else 'FAIL'}] {name}" + (f" - {detail}" if detail and not cond else ""))
+    if not cond:
+        FAILURES.append(name)
+
+
+def test_parser() -> None:
+    print("_parse_numbered_translation:")
+    check("clean two-segment output",
+          _parse_numbered_translation("1: Privet\n2: Mir", 2) == {1: "Privet", 2: "Mir"},
+          repr(_parse_numbered_translation("1: Privet\n2: Mir", 2)))
+    check("bold markers + wrapped continuation",
+          _parse_numbered_translation("**1:** Privet\ncontinued here", 1) == {1: "Privet continued here"},
+          repr(_parse_numbered_translation("**1:** Privet\ncontinued here", 1)))
+    check("dot and paren separators",
+          _parse_numbered_translation("1. A\n2) B", 2) == {1: "A", 2: "B"})
+    check("bracketed index",
+          _parse_numbered_translation("[1]: A\n[2]: B", 2) == {1: "A", 2: "B"})
+    check("missing index -> None", _parse_numbered_translation("1: a\n3: b", 2) is None)
+    check("duplicated index -> None", _parse_numbered_translation("1: a\n1: b\n2: c", 2) is None)
+    check("out-of-range index -> None", _parse_numbered_translation("1: a\n2: b\n7: c", 2) is None)
+    check("empty segment -> None", _parse_numbered_translation("1: a\n2:", 2) is None)
+    check("preamble before the first number is ignored",
+          _parse_numbered_translation("Here you go:\n1: a", 1) == {1: "a"})
+    check("empty output -> None", _parse_numbered_translation("", 1) is None)
+
+
+def test_windows() -> None:
+    print("_split_full_context_windows:")
+    chunks = ["a" * 100, "b" * 100, "c" * (FULL_CONTEXT_WINDOW_CHARS - 10),
+              "d" * 50, "e" * (FULL_CONTEXT_WINDOW_CHARS + 500)]
+    wins = _split_full_context_windows(chunks)
+    check("contiguous coverage",
+          [i for a, b in wins for i in range(a, b)] == list(range(len(chunks))), repr(wins))
+    ok = all(sum(len(chunks[i]) for i in range(a, b)) + (b - a - 1) <= FULL_CONTEXT_WINDOW_CHARS
+             for a, b in wins if b - a > 1)
+    check("multi-chunk windows respect the char limit", ok, repr(wins))
+    check("oversize chunk gets its own window", (4, 5) in wins, repr(wins))
+    check("single small chunk -> one window",
+          _split_full_context_windows(["abc"]) == [(0, 1)])
+
+
+def test_classify() -> None:
+    print("classify_unit_fit:")
+    cap = 100.0
+    ceiling = cap * (1.0 + TEMPO_MAX_SHIFT) * ALIGN_OVER_MARGIN
+    check("under capacity -> fits", classify_unit_fit(int(cap), cap, TEMPO_MAX_SHIFT) == "fits")
+    check("over capacity, within ceiling -> stretch",
+          classify_unit_fit(int(cap) + 1, cap, TEMPO_MAX_SHIFT) == "stretch")
+    check("beyond ceiling -> suspect",
+          classify_unit_fit(int(ceiling) + 1, cap, TEMPO_MAX_SHIFT) == "suspect",
+          f"ceiling={ceiling:.1f}")
+    check("no tempo match: slight overflow -> stretch (push covers it)",
+          classify_unit_fit(int(cap) + 1, cap, 0.0) == "stretch")
+    check("no tempo match: past the margin -> suspect",
+          classify_unit_fit(int(cap * ALIGN_OVER_MARGIN) + 1, cap, 0.0) == "suspect")
+
+
+def _sine(seconds: float, sr: int = 24000) -> tuple[np.ndarray, int]:
+    t = np.arange(int(seconds * sr)) / sr
+    return (0.2 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), sr
+
+
+def test_placement() -> None:
+    print("place_dub_units:")
+    short = _sine(2.0)
+    long5 = _sine(5.0)
+    long8 = _sine(8.0)
+
+    # 1) Short unit with a 6 s window: never slowed down - the silence is the pause.
+    _, _, pl = place_dub_units([short], starts=[0.0], ends=[6.0], next_starts=[6.0],
+                               total_duration=10.0, verbose=False, tempo_match=True)
+    check("short unit keeps natural speed", abs(pl[0]["speed"] - 1.0) < 1e-6, f"speed={pl[0]['speed']}")
+    check("short unit is not stretched to fill", abs((pl[0]["end"] - pl[0]["start"]) - 2.0) < 0.05,
+          f"placed={pl[0]['end'] - pl[0]['start']:.3f}s")
+
+    # 2) Long unit within the cap: stretched to fit its slot exactly.
+    avail = 4.0 - PLACEMENT_GAP
+    _, _, pl = place_dub_units([long5], starts=[0.0], ends=[5.0], next_starts=[4.0],
+                               total_duration=10.0, verbose=False, tempo_match=True)
+    want = 5.0 / avail
+    check("long unit speed-up target", abs(pl[0]["speed"] - min(want, 1.0 + TEMPO_MAX_SHIFT)) < 1e-6,
+          f"speed={pl[0]['speed']}, want={min(want, 1.0 + TEMPO_MAX_SHIFT):.4f}")
+    check("long unit placed inside its slot",
+          abs((pl[0]["end"] - pl[0]["start"]) - 5.0 / pl[0]["speed"]) < 0.06,
+          f"placed={pl[0]['end'] - pl[0]['start']:.3f}s")
+
+    # 3) Overflow beyond the cap: the speed-up is capped, the unit keeps the rest.
+    _, _, pl = place_dub_units([long8], starts=[0.0], ends=[8.0], next_starts=[4.0],
+                               total_duration=12.0, verbose=False, tempo_match=True)
+    check("speed-up capped at 1 + max_tempo_shift",
+          abs(pl[0]["speed"] - (1.0 + TEMPO_MAX_SHIFT)) < 1e-6, f"speed={pl[0]['speed']}")
+
+    # 4) Without tempo matching an overlapping unit pushes instead of overwriting.
+    u0 = _sine(3.0)
+    u1 = _sine(1.0)
+    track, out_sr, pl = place_dub_units([u0, u1], starts=[0.0, 2.0], ends=[3.0, 3.0],
+                                        next_starts=[9.0, 9.0], total_duration=10.0,
+                                        verbose=False, tempo_match=False)
+    check("overlapping unit is pushed", abs(pl[1]["start"] - (3.0 + PLACEMENT_GAP)) < 0.01,
+          f"start={pl[1]['start']:.3f}")
+    check("push recorded as drift", abs(pl[1]["drift"] - (1.0 + PLACEMENT_GAP)) < 0.01,
+          f"drift={pl[1]['drift']:.3f}")
+    check("track spans the media", len(track) == int(round(10.0 * out_sr)), f"len={len(track)}")
+
+
+def main() -> int:
+    test_parser()
+    test_windows()
+    test_classify()
+    test_placement()
+    print()
+    if FAILURES:
+        print(f"FAILED: {len(FAILURES)} check(s): {', '.join(FAILURES)}")
+        return 1
+    print("All unit tests passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -19,6 +19,11 @@
 # Usage:
 #   ./run_tests.sh                                      # run all tests
 #   ./run_tests.sh --audio /path/to/file.wav            # run diarization test with specific audio
+#   ./run_tests.sh --model Qwen3-8B                     # test only this translation model
+#   ./run_tests.sh --model Qwen3-8B --structural-only   # structural checks only (no model loading)
+#
+# Without --model, a terminal run interactively asks which translation model
+# to test; non-interactive runs (CI, piped stdin) test every model found.
 #
 # The full pipeline test runs on the bundled speech-rate ramp (tests/test_speech_rate.mkv
 # end to end); every generated artifact (output video, SRT, sidecars, logs, reports)
@@ -58,6 +63,13 @@ mkdir -p "$OUTPUTS_DIR"
 
 # Parse arguments
 diarization_audio=""
+# Arguments forwarded to tests/test_translation_models.py: --model NAME
+# (repeatable) and/or --structural-only. Empty = test every model found
+# under models/ with the full check chain.
+model_test_args=()
+# Set to 1 when --model was passed on the command line; suppresses the
+# interactive model-selection prompt below.
+model_selected=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -68,6 +80,12 @@ while [ "$#" -gt 0 ]; do
       echo
       echo "Options:"
       echo "  --audio PATH        Audio file for diarization test (default: bundled sample or generated sine tone)"
+      echo "  --model NAME        Test only this translation model under models/ (repeatable;"
+      echo "                      default: ask which model to use on a terminal, or test"
+      echo "                      every model found when stdin is not a terminal)"
+      echo "  --structural-only   Translation models: run the structural checks only (do not load"
+      echo "                      the models; useful when GPU memory is too tight for the"
+      echo "                      functional check)"
       echo "  --help, -h          Show this help message"
       exit 0
       ;;
@@ -79,6 +97,24 @@ while [ "$#" -gt 0 ]; do
       diarization_audio="${1#*=}"
       shift
       ;;
+    --model)
+      if [ "$#" -lt 2 ]; then
+        echo "ERROR: --model requires a model directory name." >&2
+        exit 1
+      fi
+      model_test_args+=(--model "$2")
+      model_selected=1
+      shift 2
+      ;;
+    --model=*)
+      model_test_args+=(--model "${1#*=}")
+      model_selected=1
+      shift
+      ;;
+    --structural-only)
+      model_test_args+=(--structural-only)
+      shift
+      ;;
     *)
       echo "ERROR: Unknown argument: $1" >&2
       echo "Run with --help for usage." >&2
@@ -87,7 +123,71 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# --- Interactive translation-model selection -------------------------------
+# When no --model was passed and stdin is a terminal, ask which translation
+# model to test instead of silently testing every model found. The menu is
+# built with the test script's own discovery logic (--list), so it can never
+# drift from what the tests would actually pick up. Non-interactive runs
+# (CI, piped stdin) keep the default: test every model found.
+if [ "$model_selected" -eq 0 ] && [ -f "tests/test_translation_models.py" ]; then
+  if [ -t 0 ]; then
+    translation_models=()
+    while IFS= read -r model_name; do
+      if [ -n "$model_name" ]; then
+        translation_models+=("$model_name")
+      fi
+    done <<EOF
+$("$PY" tests/test_translation_models.py --list 2>/dev/null || true)
+EOF
+    if [ "${#translation_models[@]}" -gt 0 ]; then
+      echo "Translation models found under models/:"
+      model_index=1
+      for model_name in "${translation_models[@]}"; do
+        echo "  $model_index) $model_name"
+        model_index=$((model_index + 1))
+      done
+      echo "  a) all models"
+      while true; do
+        printf "Select model to test (1-%d, a=all) [a]: " "${#translation_models[@]}"
+        selection=""
+        read -r selection || { echo; selection="a"; }
+        case "$selection" in
+          ""|a|A|all)
+            echo "Selected: all translation models"
+            break
+            ;;
+          *[!0-9]*)
+            echo "  Invalid selection: '$selection' (enter a number or 'a')." >&2
+            continue
+            ;;
+        esac
+        if [ "$selection" -ge 1 ] && [ "$selection" -le "${#translation_models[@]}" ]; then
+          model_test_args+=(--model "${translation_models[$((selection - 1))]}")
+          echo "Selected: ${translation_models[$((selection - 1))]}"
+          break
+        fi
+        echo "  Invalid selection: '$selection' (enter 1-${#translation_models[@]} or 'a')." >&2
+      done
+    fi
+  else
+    echo "NOTE: stdin is not a terminal - testing ALL translation models (pass --model to choose)."
+  fi
+fi
+
 overall_status=0
+
+# --- Unit tests (model-free: numbered-output parser, windowing, fit
+# classification, placement pause/stretch/push). Fast, no GPU - runs first.
+if [ -f "tests/test_translation_fit.py" ]; then
+  echo "Running model-free unit tests..."
+  if "$PY" tests/test_translation_fit.py; then
+    echo "Unit tests passed."
+  else
+    echo "Unit tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
 
 # --- Full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux) ---
 if [ -f "tests/test_full_pipeline.py" ]; then
@@ -130,8 +230,9 @@ if [ -f "tests/test_full_pipeline.py" ]; then
         echo "Pipeline output file: $TEST_OUTPUT"
         ls -lh "$TEST_OUTPUT"
         
-        # Create quality report
-        if [ -f "$PROJECT_DIR/tests/pipeline_test_results.json" ]; then
+        # Create quality report. The pipeline test writes its results JSON next to
+        # the output video (tests/outputs/), not directly in tests/ (legacy path).
+        if [ -f "$OUTPUTS_DIR/pipeline_test_results.json" ]; then
           QUALITY_JSON="$OUTPUTS_DIR/pipeline_test_results.json"
           
           # Count passed checks
@@ -215,9 +316,13 @@ fi
 echo
 
 # --- Translation model tests ------------------------------------------------
+# The models tested are chosen by --model or the interactive prompt above
+# (default: every model under models/); --structural-only skips loading them.
 if [ -f "tests/test_translation_models.py" ]; then
   echo "Running translation-model tests..."
-  if "$PY" tests/test_translation_models.py; then
+  # ${model_test_args[@]+...} guard: macOS ships bash 3.2, where expanding an
+  # empty array under `set -u` would abort the script.
+  if "$PY" tests/test_translation_models.py ${model_test_args[@]+"${model_test_args[@]}"}; then
     echo "Translation-model tests passed."
   else
     echo "Translation-model tests FAILED." >&2

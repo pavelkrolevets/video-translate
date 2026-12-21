@@ -11,12 +11,12 @@ import torch
 
 from .config import (SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY, DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
                      FINAL_QA_MAX_ATTEMPTS, TEMPO_MAX_SHIFT, FIT_COMFORT_SPEED, FIT_MAX_ROUNDS,
-                     FAST_PACE_INSTRUCT, FIT_CONDENSE_SPEED, CONDENSE_MIN_KEEP, CONDENSE_MIN_SIMILARITY)
+                     FAST_PACE_INSTRUCT, QUESTION_INSTRUCT, FINAL_TRACK_MIN_COVERAGE,
+                     FINAL_TRACK_MIN_SIMILARITY)
 from .util import log
-from .translate import (_load_translation_model, _generate, _retry_translation_messages,
-                        _condense_messages, _embedding_similarity)
+from .translate import (_load_translation_model, _generate, _retry_translation_messages)
 from .tts import _load_tts_model, synthesize_units
-from .asr import _load_asr_model, _transcribe_audio
+from .asr import _load_asr_model, _transcribe_audio, _fix_chunk_glue
 from .text import _text_similarity
 
 
@@ -40,6 +40,7 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                    slots: list[float] | None = None, verify: bool = True,
                    fast_instruct: str | None = FAST_PACE_INSTRUCT, phrase_level: bool = True,
                    max_tempo_shift: float = TEMPO_MAX_SHIFT,
+                   unit_speakers: list[str] | None = None,
                    ) -> tuple[list[str], list[tuple[np.ndarray, int]], list[int], list[dict]]:
     """Synthesize each unit, verify it, and fit it into its time slot; retry what fails.
 
@@ -50,33 +51,48 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
     scored against its text.
 
     Then the translator fixes what failed: misheard units are re-translated with
-    feedback (capped at their current length, or at their fit target), and units
-    still too long at the max speed-up (1 + max_tempo_shift) are condensed to fit at
-    FIT_COMFORT_SPEED - measured on the synthesized audio, not estimated from
-    character counts. Later rounds redo only those units, up to FIT_MAX_ROUNDS
-    condensations. Every unit ends with its best version: heard correctly first, then
-    fitting its slot, then the least overflow.
+    feedback (meaning-focused - never a length demand). Units too long at the max
+    speed-up are NOT rewritten: placement speeds them up (up to 1 + max_tempo_shift)
+    and pushes them if needed, while units shorter than their slot simply pause -
+    length is a timing problem, not a translation problem. Later rounds redo only
+    the misheard units, up to FIT_MAX_ROUNDS times. Every unit ends with its best
+    version: heard correctly first, then fitting its slot, then the least overflow.
+
+    `unit_speakers`, when given (named-speaker mode), assigns a TTS voice per unit
+    (one voice per diarized speaker). Source lines that are questions get a
+    neutral-but-rising delivery (config.QUESTION_INSTRUCT) unless they are being
+    sped up to fit. Each unit's measured phrase spans (the boundaries phrase-level
+    synthesis actually used) are carried in the returned meta as "phrases" for
+    subtitle cue alignment.
 
     Models are loaded one at a time and freed before the next is needed (MPS memory).
 
     Returns (texts, audios, kept_indices, meta): units that produced no audio are
     dropped, so kept_indices maps the returned lists back to the input positions;
-    meta[k] describes returned unit k: {"fast", "natural", "condensed", "similarity"}.
+    meta[k] describes returned unit k: {"fast", "natural", "condensed", "similarity",
+    "phrases"}.
     """
     source_lang, target_lang = langs
     n = len(translated)
     max_speedup = 1.0 + max(0.0, max_tempo_shift)
     comfort = min(FIT_COMFORT_SPEED, max_speedup)   # above this, try the fast pace
-    condense_speed = min(FIT_CONDENSE_SPEED, max_speedup)   # condense to fit at this speed
     clone = str(speaker).strip().lower() == "clone"
     can_fast = bool(slots) and bool(fast_instruct) and not clone
+
+    def _instruct_for(i: int, fast: bool) -> str:
+        """Fast-pace instruction wins for fit; questions get rising intonation."""
+        if fast:
+            return fast_instruct or ""
+        src = source_chunks[i].rstrip() if i < len(source_chunks) else ""
+        return QUESTION_INSTRUCT if src.endswith(("?", "？")) else ""
 
     cur_text: list[str] = list(translated)
     cur_audio: list[tuple[np.ndarray, int] | None] = [None] * n
     cur_fast = [False] * n
+    cur_phrases: list[list | None] = [None] * n
     heard = [""] * n
     condensed = [0] * n
-    # Best version per unit: (key, text, audio, fast, similarity, condensed)
+    # Best version per unit: (key, text, audio, fast, similarity, condensed, phrases)
     best: list[tuple | None] = [None] * n
     rounds = (1 + FIT_MAX_ROUNDS) if slots else (SPEECH_QA_MAX_ATTEMPTS if verify else 1)
     todo = [i for i in range(n) if cur_text[i].strip()]
@@ -98,39 +114,51 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
             log("  WARNING: TTS model failed to load — skipping speech QA", verbose)
             break
         try:
+            ph: list = [None] * len(todo)
             results = synthesize_units(tts_model, [cur_text[i] for i in todo], speaker, target_lang,
-                                       ref_audio, instructs=[fast_instruct if cur_fast[i] else ""
-                                                             for i in todo],
-                                       phrase_level=phrase_level, verbose=verbose)
-            for i, res in zip(todo, results):
+                                       ref_audio, instructs=[_instruct_for(i, cur_fast[i]) for i in todo],
+                                       phrase_level=phrase_level, verbose=verbose,
+                                       speakers=[unit_speakers[i] for i in todo] if unit_speakers else None,
+                                       phrase_timings=ph)
+            for i, res, p in zip(todo, results, ph):
                 cur_audio[i] = res
+                if res is not None:
+                    cur_phrases[i] = p
             if can_fast:
                 refast = [i for i in todo
                           if cur_audio[i] is not None and not cur_fast[i] and need(i) > comfort]
                 if refast:
                     log(f"  {len(refast)} unit(s) need more than x{comfort:.2f} to fit: "
                         "re-synthesizing at a fast pace ...", verbose)
+                    ph2: list = [None] * len(refast)
                     results = synthesize_units(tts_model, [cur_text[i] for i in refast], speaker,
                                                target_lang, ref_audio, instructs=[fast_instruct] * len(refast),
-                                               phrase_level=phrase_level, verbose=verbose)
-                    for i, res in zip(refast, results):
+                                               phrase_level=phrase_level, verbose=verbose,
+                                               speakers=[unit_speakers[i] for i in refast] if unit_speakers else None,
+                                               phrase_timings=ph2)
+                    for i, res, p in zip(refast, results, ph2):
                         if res is not None and len(res[0]) / res[1] < dur(i):
                             cur_audio[i] = res
                             cur_fast[i] = True
+                            cur_phrases[i] = p
             if slots:
                 # TTS durations vary by up to ~20% between samples of the same text, so a
-                # unit that is still too long gets one more rendition before anything is
-                # condensed; the shorter one is kept.
+                # unit that is still too long gets one more rendition; the shorter one is
+                # kept and any residual overflow is left to placement tempo/push.
                 again = [i for i in todo if cur_audio[i] is not None and need(i) > max_speedup]
                 if again:
                     log(f"  {len(again)} unit(s) still too long: trying another rendition ...", verbose)
-                    results = synthesize_units(tts_model, [cur_text[i] for i in again], speaker,
-                                               target_lang, ref_audio,
-                                               instructs=[fast_instruct if cur_fast[i] else "" for i in again],
-                                               phrase_level=phrase_level, verbose=verbose)
-                    for i, res in zip(again, results):
+                    ph3: list = [None] * len(again)
+                    results = synthesize_units(tts_model, [cur_text[i] for i in again], speaker, target_lang,
+                                               ref_audio,
+                                               instructs=[_instruct_for(i, cur_fast[i]) for i in again],
+                                               phrase_level=phrase_level, verbose=verbose,
+                                               speakers=[unit_speakers[i] for i in again] if unit_speakers else None,
+                                               phrase_timings=ph3)
+                    for i, res, p in zip(again, results, ph3):
                         if res is not None and len(res[0]) / res[1] < dur(i):
                             cur_audio[i] = res
+                            cur_phrases[i] = p
         finally:
             del tts_model
             _release()
@@ -170,64 +198,47 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
             fits = need(i) <= max_speedup
             key = (asr_ok, fits, -max(0.0, need(i) - max_speedup), sim if sim is not None else 1.0)
             if best[i] is None or key > best[i][0]:
-                best[i] = (key, cur_text[i], cur_audio[i], cur_fast[i], sim, condensed[i])
+                best[i] = (key, cur_text[i], cur_audio[i], cur_fast[i], sim, condensed[i],
+                           cur_phrases[i])
             if not asr_ok:
                 misheard.append(i)
             elif not fits:
                 too_long.append(i)
         if slots:
-            log(f"  {len(too_long)} unit(s) still too long for their slot at x{max_speedup:.2f}"
-                f" ({sum(cur_fast[i] for i in todo)} at fast pace)", verbose)
+            log(f"  {len(too_long)} unit(s) over their slot even at x{max_speedup:.2f}"
+                f" ({sum(cur_fast[i] for i in todo)} at fast pace) - placement will speed up"
+                " / push, the text is kept as translated", verbose)
 
-        if not misheard and not too_long:
-            log("Speech QA: all pending units verified", verbose)
+        if not misheard:
+            log("Speech QA: all pending units verified" if not too_long else
+                "Speech QA: nothing left to fix in the text", verbose)
             break
         if attempt >= rounds:
             log(f"Speech QA: {len(misheard)} misheard and {len(too_long)} too-long unit(s) left after "
                 f"{rounds} rounds — keeping their best version", verbose)
             break
 
-        # 4) Re-translate misheard units, condense too-long ones (translator, then free it).
-        log(f"Speech QA round {attempt}: {len(misheard)} misheard, {len(too_long)} too long — "
-            "re-translating / condensing ...", verbose)
+        # 4) Re-translate misheard units (meaning-focused; the translator is never
+        #    asked to shorten - placement tempo/push and pauses handle length).
+        log(f"Speech QA round {attempt}: {len(misheard)} misheard — re-translating ...", verbose)
         trans_model, trans_tok = _load_translation_model(translate_model_path, device, dtype, verbose)
         if trans_model is None:
             log("  WARNING: translation model failed to load — keeping previous text", verbose)
             break
-        misheard_set = set(misheard)
         todo = []
         try:
-            for i in misheard + too_long:
+            for i in misheard:
                 current = cur_text[i]
-                target = len(current)
-                if slots and need(i) > condense_speed:
-                    # Gradual: never ask for more than (1 - CONDENSE_MIN_KEEP) less per round.
-                    target = max(int(len(current) * CONDENSE_MIN_KEEP),
-                                 int(len(current) * condense_speed / need(i) * 0.95))
-                if i in misheard_set:
-                    messages = _retry_translation_messages(source_chunks[i], source_lang, target_lang,
-                                                           heard[i], brief, max_chars=target)
-                else:
-                    messages = _condense_messages(source_chunks[i], current, target, source_lang,
-                                                  target_lang, brief)
+                messages = _retry_translation_messages(source_chunks[i], source_lang, target_lang,
+                                                       heard[i], brief)
                 new = (_generate(trans_model, trans_tok, messages, device,
                                  DEFAULT_MAX_NEW_TOKENS_TRANSLATE) or "").strip()
-                usable = bool(new) and new != current.strip() and (
-                    i in misheard_set or 0.5 * target <= len(new) < len(current))
-                if usable and i not in misheard_set:
-                    # Reject garbled condensations (meaning drifted away from the source).
-                    sem = _embedding_similarity(source_chunks[i], new)
-                    if sem is not None and sem < CONDENSE_MIN_SIMILARITY:
-                        log(f"  [chunk {i+1}/{n}] condensed line rejected (similarity {sem:.2f}): "
-                            f"{new[:80]!r}", verbose)
-                        usable = False
+                usable = bool(new) and new != current.strip()
                 if usable:
-                    log(f"  [chunk {i+1}/{n}] {'re-translated' if i in misheard_set else 'condensed'}: "
-                        f"{len(current)} -> {len(new)} chars (target {target})", verbose)
+                    log(f"  [chunk {i+1}/{n}] re-translated (misheard): "
+                        f"{current[:60]!r} -> {new[:60]!r}", verbose)
                     cur_text[i] = new
                     cur_audio[i] = None  # force re-synthesis in the next round
-                    if i not in misheard_set:
-                        condensed[i] += 1
                     todo.append(i)
                 else:
                     log(f"  WARNING: no usable new text for chunk {i+1}, keeping previous", verbose)
@@ -242,14 +253,14 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
     meta: list[dict | None] = [None] * n
     for i in range(n):
         if best[i] is not None:
-            key, text, audio, fast, sim, cnd = best[i]
+            key, text, audio, fast, sim, cnd, phr = best[i]
             cur_text[i], cur_audio[i] = text, audio
             passed += bool(key[0] and key[1])
             meta[i] = {"fast": fast, "natural": len(audio[0]) / audio[1], "condensed": cnd,
-                       "similarity": sim}
+                       "similarity": sim, "phrases": phr}
         elif cur_audio[i] is not None:
             meta[i] = {"fast": cur_fast[i], "natural": dur(i), "condensed": condensed[i],
-                       "similarity": None}
+                       "similarity": None, "phrases": cur_phrases[i]}
     kept_idx = [i for i in range(n) if cur_audio[i] is not None]
     log(f"Speech QA: {passed}/{n} unit(s) {'verified' if verify else 'synthesized'}"
         f"{' and fitting' if slots else ''}, {len(kept_idx) - passed} kept as best effort", verbose)
@@ -280,6 +291,7 @@ def step_track_qa(
     phrase_level: bool = True,
     slots: list[float] | None = None,
     max_tempo_shift: float = TEMPO_MAX_SHIFT,
+    unit_speakers: list[str] | None = None,
 ) -> tuple[np.ndarray, int, list[str], list[dict], bool]:
     """Verify the assembled track with an ASR round-trip; retry units that don't match.
 
@@ -383,10 +395,17 @@ def step_track_qa(
             break
         try:
             idx = list(retry_text)
+
+            def _tqa_instruct(i: int) -> str:
+                if fast_flags[i]:
+                    return fast_instruct or ""
+                src = source_chunks[i].rstrip() if i < len(source_chunks) else ""
+                return QUESTION_INSTRUCT if src.endswith(("?", "？")) else ""
+
             results = synthesize_units(tts_model, [retry_text[i] for i in idx], speaker, target_lang,
-                                       ref_audio, instructs=[fast_instruct if fast_flags[i] else ""
-                                                             for i in idx],
-                                       phrase_level=phrase_level, verbose=verbose)
+                                       ref_audio, instructs=[_tqa_instruct(i) for i in idx],
+                                       phrase_level=phrase_level, verbose=verbose,
+                                       speakers=[unit_speakers[i] for i in idx] if unit_speakers else None)
             max_speedup = 1.0 + max(0.0, max_tempo_shift)
             for i, res in zip(idx, results):
                 # Text and audio are committed together, so the sidecars never drift
@@ -412,3 +431,104 @@ def step_track_qa(
         full_wav, sr, placements = assemble(chunk_audios)
 
     return full_wav, sr, translated, placements, all_passed
+
+
+def _word_coverage(expected: str, heard: str) -> float:
+    """Fraction of the expected words that appear (in order) in the heard text.
+
+    Longest-matching-blocks of difflib over word sequences: a dub that was cut
+    off, dropped, or garbled loses words here, so coverage is the cut-off
+    detector for the finished track.
+    """
+    import difflib
+    exp = expected.lower().split()
+    hr = heard.lower().split()
+    if not exp:
+        return 1.0
+    sm = difflib.SequenceMatcher(a=exp, b=hr, autojunk=False)
+    matched = sum(blk.size for blk in sm.get_matching_blocks())
+    return matched / len(exp)
+
+
+def step_verify_final_track(
+    dub_wav: np.ndarray,
+    sr: int,
+    translated: list[str],
+    placements: list[dict],
+    langs: tuple[str, str],
+    asr_model_path: Path,
+    device: str, dtype,
+    verbose: bool,
+    min_coverage: float = FINAL_TRACK_MIN_COVERAGE,
+    min_similarity: float = FINAL_TRACK_MIN_SIMILARITY,
+) -> dict:
+    """ASR gate over the finished translated track: is the dub actually intact?
+
+    Transcribes the whole level-matched dub stem (the translated track that goes
+    into the mix - no original-voice bed underneath to confuse the ASR) and scores
+    it against the intended translation:
+
+      - coverage: fraction of the expected words actually heard - a cut-off,
+        dropped, or garbled dub loses words here;
+      - similarity: overall text match between the expected and the heard text.
+
+    When either gate fails, every unit's placement window is transcribed too, to
+    localize the failure to specific units ("unit 23 cut off"). Read-only: repairs
+    happen in step_speech_qa / step_track_qa; this gate reports what survived to
+    the final track. The pipeline merges the report into the quality sidecar.
+    """
+    source_lang, target_lang = langs
+    expected_full = " ".join(t for t in translated if t.strip())
+    report: dict = {"expected_chars": len(expected_full), "units": []}
+    if not expected_full.strip():
+        report["error"] = "no translated text to verify"
+        return report
+
+    asr_model = _load_asr_model(asr_model_path, device, dtype, verbose)
+    if asr_model is None:
+        report["error"] = "ASR model failed to load"
+        return report
+    try:
+        # 1) Whole track in one pass (the ASR library chunks long audio internally).
+        heard_full = _transcribe_audio(asr_model, np.asarray(dub_wav, dtype=np.float32),
+                                       sr, target_lang, verbose)
+        heard_full = _fix_chunk_glue(heard_full)
+        report["heard_chars"] = len(heard_full)
+        report["coverage"] = round(_word_coverage(expected_full, heard_full), 4)
+        report["similarity"] = round(_text_similarity(expected_full, heard_full), 4)
+        report["heard_preview"] = heard_full[:200]
+        log(f"  heard: {heard_full[:160]!r}", verbose)
+
+        ok = report["coverage"] >= min_coverage and report["similarity"] >= min_similarity
+        if not ok:
+            # 2) Localize the failure: transcribe each unit where it plays.
+            for i, (text, p) in enumerate(zip(translated, placements)):
+                if not text.strip():
+                    continue
+                s = max(0, int(round((p["start"] - 0.05) * sr)))
+                e = min(int(round((p["end"] + 0.1) * sr)), len(dub_wav))
+                if e <= s:
+                    continue
+                heard = _transcribe_audio(asr_model, np.asarray(dub_wav[s:e], dtype=np.float32),
+                                          sr, target_lang, verbose)
+                sim = _text_similarity(text, heard) if heard else 0.0
+                report["units"].append({"unit": i + 1, "start": round(p["start"], 2),
+                                        "end": round(p["end"], 2), "similarity": round(sim, 4),
+                                        "passed": sim >= SPEECH_QA_MIN_SIMILARITY,
+                                        "heard": heard[:120]})
+    finally:
+        del asr_model
+        _release()
+
+    failed = [u["unit"] for u in report["units"] if not u["passed"]]
+    report["failed_units"] = failed
+    report["passed"] = bool(ok and not failed)
+    log(f"Final-track verification: coverage={report['coverage']:.0%} of expected text heard, "
+        f"similarity={report['similarity']:.2f}"
+        + (f"; failed unit window(s): {failed}" if failed else ""), verbose)
+    if not report["passed"]:
+        log(f"  WARNING: the translated track does not fully carry the translation "
+            f"(coverage < {min_coverage:.0%} or similarity < {min_similarity:.2f}"
+            + (f"; suspect unit(s): {failed}" if failed else "")
+            + " - some dubbing was likely cut off or garbled)", verbose)
+    return report

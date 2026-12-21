@@ -40,8 +40,9 @@ from vtlib import (
     FORCED_ALIGNER_MODEL_PATH, BASE_TTS_MODEL_PATH,
     DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
     DEFAULT_AUDIO_SR, ORIGINAL_BLEND_VOLUME, BUDGET_SAFETY_FACTOR,
-    LOUDNORM_TARGET_RANGE, TEMPO_MAX_SHIFT, TEMPO_MAX_SLOWDOWN,
+    LOUDNORM_TARGET_RANGE, TEMPO_MAX_SHIFT,
     DEMUCS_MODEL, DIARIZATION_BACKEND, ASR_MAX_NEW_TOKENS,
+    PER_SPEAKER_VOICES, ORIGINAL_DUCK_DEPTH,
 
     # Utilities
     log,
@@ -75,7 +76,10 @@ from vtlib import (
     step_mux,
 
     # QA loops
-    step_speech_qa, step_track_qa,
+    step_speech_qa, step_track_qa, step_verify_final_track,
+
+    # TTS helpers (rate calibration for slot capacities)
+    _load_tts_model, calibrate_chars_per_second,
 )
 
 from qwen_asr import Qwen3ASRModel
@@ -85,7 +89,7 @@ from vtlib.track import place_dub_units, _read_mono
 from vtlib.text import _chars_per_second
 from vtlib.units import restore_punctuation, repair_word_timings, build_dub_units
 from vtlib.output import step_write_unit_subtitles
-from vtlib.config import FAST_PACE_SPEEDUP, PLACEMENT_GAP
+from vtlib.config import PLACEMENT_GAP
 
 
 def device_and_dtype(prefer: str = "auto"):
@@ -145,17 +149,23 @@ def parse_args():
     p.add_argument("--keep-temp", action="store_true",
                    help="Keep the temp directory (do not delete on exit)")
     p.add_argument("--no-qa", action="store_true",
-                   help="Skip the QA gates (back-translation verification and the "
-                         "ASR round-trip check of the synthesized audio) for faster runs")
+                   help="Skip the QA gates (back-translation verification, the ASR "
+                        "round-trip checks of the synthesized audio, and the final "
+                        "translated-track verification) for faster runs")
     p.add_argument("--no-phrase-level", action="store_true",
                    help="Disable phrase-level synthesis (synthesize each chunk as one block)")
+    p.add_argument("--no-full-context", action="store_true",
+                   help="Translate chunk by chunk (legacy path) instead of translating the "
+                        "whole transcript in context windows and splitting it back per chunk")
     p.add_argument("--no-tempo-match", action="store_true",
-                   help="Do not time-stretch the dub to follow the source timing (each unit "
-                        "plays at its natural duration; units that do not fit are condensed)")
+                   help="Do not time-stretch the dub to follow the source timing. Default: "
+                        "tempo matching - a unit that does not fit its slot is stretched "
+                        "(pitch-preserved, up to --max-tempo-shift) instead of pushing later "
+                        "units off their source timing.")
     p.add_argument("--max-tempo-shift", type=float, default=TEMPO_MAX_SHIFT, metavar="FRACTION",
                    help=f"Max speed-up of a dub unit to fit its time slot, as a fraction of "
-                        f"natural speed (0.30 = at most 30%% faster; slow-down to fill a slot is "
-                        f"capped at {TEMPO_MAX_SLOWDOWN * 100:.0f}%%; 0 disables any stretch; "
+                        f"natural speed (0.30 = at most 30%% faster; a unit shorter than its "
+                        f"slot is never slowed down - the silence in the slot is the pause; "
                         f"default: {TEMPO_MAX_SHIFT})")
     p.add_argument("--speaker", type=str, default=DEFAULT_SPEAKER,
                    help=f"TTS speaker (default: {DEFAULT_SPEAKER}). Use 'Clone' to clone the voice "
@@ -176,10 +186,11 @@ def parse_args():
                         f"Default: auto-match the measured loudness of the original track "
                         f"(clamped to {LOUDNORM_TARGET_RANGE[0]:.0f}..{LOUDNORM_TARGET_RANGE[1]:.0f} LUFS)")
     p.add_argument("--translate-model", type=str, default=None,
-                   help="Translation model: a subdirectory name under models/ or an absolute path. "
-                        "Default: Qwen3-4B-Instruct-2507")
-    p.add_argument("--embed-subtitles", action="store_true",
-                   help="Embed translated subtitles (SRT) into the output video file")
+                    help="Translation model: a subdirectory name under models/ or an absolute path. "
+                         "Default: Qwen3-8B")
+    p.add_argument("--no-subtitles", action="store_true",
+                   help="Do not embed translated subtitles (SRT) into the output video "
+                        "file. Subtitles are embedded by default.")
     p.add_argument("--device", choices=["auto", "mps", "cuda", "cpu"], default="auto",
                    help="Compute device for the models: auto (default) prefers the Apple GPU "
                         "via the MPS/Metal backend; also accepts mps, cuda, or cpu")
@@ -196,11 +207,24 @@ def parse_args():
                    help="Number of speakers for diarization (default: auto-detect). "
                         "Only used when diarization is enabled.")
     p.add_argument("--diarization-backend", type=str, default=None,
-                   choices=["diarizen"],
-                   help="Diarization backend to use (default: diarizen). "
-                        "diarizen: BUT Speech@FIT DiariZen toolkit (WavLM Large).")
+                    choices=["diarizen"],
+                    help="Diarization backend to use (default: diarizen). "
+                         "diarizen: BUT Speech@FIT DiariZen toolkit (WavLM Large).")
+    p.add_argument("--per-speaker-voices", action="store_true",
+                    help="Assign a different TTS voice to each diarized speaker (named-speaker "
+                         "mode only). Waits for the background diarization before synthesis, "
+                         "which adds its remaining wall-clock time to the run.")
+    p.add_argument("--calibrate-tts-rate", action="store_true",
+                   help="Measure the TTS speaker's actual chars/sec on a probe line before "
+                        "translating, and use it for the per-unit slot capacities instead "
+                        "of the static per-language estimate. Adds one model load/synthesis "
+                        "cycle.")
+    p.add_argument("--no-duck", action="store_true",
+                    help="Do not duck the original voice under the dub (by default the "
+                         "separated original voice is scaled down while the dub plays, so the "
+                         "two voices do not stack at the same moments).")
     p.add_argument("--quiet", action="store_true",
-                   help="Suppress progress output")
+                    help="Suppress progress output")
     args = p.parse_args()
     args.verbose = not args.quiet
     if args.max_tempo_shift < 0:
@@ -210,9 +234,48 @@ def parse_args():
     return args
 
 
+def _silence_noisy_loggers():
+    """Keep transformers' per-call warnings (pad_token_id, generation flags, model
+    config notices) out of the pipeline log; they are noise, not signal."""
+    import logging
+    import os
+    os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+    for name in ("transformers", "transformers.modeling_utils", "transformers.generation.utils"):
+        logging.getLogger(name).setLevel(logging.ERROR)
+
+
+def _assign_voices_to_units(units, speaker_segments: list[tuple[float, float, str]],
+                            default_speaker: str, verbose: bool) -> list[str]:
+    """Map each dubbing unit to a TTS voice based on which diarized speaker covers it.
+
+    Each unit gets the speaker of the diarization segment it overlaps most; speaker
+    clusters are assigned distinct voices from config.PER_SPEAKER_VOICES (the run's
+    --speaker first). Units with no overlapping segment keep the default voice.
+    """
+    voices = [default_speaker] + [v for v in PER_SPEAKER_VOICES if v != default_speaker]
+    cluster_voice: dict[str, str] = {}
+    out: list[str] = []
+    for u in units:
+        best_spk, best_overlap = None, 0.0
+        for s, e, spk in speaker_segments:
+            ov = min(u.end, e) - max(u.start, s)
+            if ov > best_overlap:
+                best_overlap, best_spk = ov, spk
+        if best_spk is None or best_overlap <= 0:
+            out.append(default_speaker)
+            continue
+        if best_spk not in cluster_voice:
+            cluster_voice[best_spk] = voices[len(cluster_voice) % len(voices)]
+        out.append(cluster_voice[best_spk])
+    log(f"  Per-speaker voices: " + ", ".join(
+        f"{spk} -> {v}" for spk, v in sorted(cluster_voice.items())), verbose)
+    return out
+
+
 def main() -> int:
     args = parse_args()
     verbose = args.verbose
+    _silence_noisy_loggers()
 
     input_path: Path = args.input.resolve()
     if not input_path.exists():
@@ -246,7 +309,7 @@ def main() -> int:
     log(f"Output: {output_path}", verbose)
 
     # Resolve the translation model: --translate-model can be a subdirectory name
-    # under models/ or an absolute/relative path. Default: Qwen3-4B-Instruct-2507.
+    # under models/ or an absolute/relative path. Default: Qwen3-8B.
     if args.translate_model:
         tm = Path(args.translate_model).expanduser()
         if not tm.is_absolute():
@@ -376,12 +439,30 @@ def main() -> int:
         chunk_ranges = [(u.start, u.end) for u in units]
         # Each unit's dub may play until the next unit starts.
         slots = [max(0.3, u.next_start - u.start - PLACEMENT_GAP) for u in units]
-        # Translation budgets are a ceiling, not a target: what the voice could say in the
-        # slot at its fastest (fast pace + max speed-up). Stage 3 measures the synthesized
-        # audio and condenses precisely, so lines that fit are never shortened blindly.
-        max_shift = 0.0 if args.no_tempo_match else args.max_tempo_shift
-        rate = _chars_per_second(args.language) * FAST_PACE_SPEEDUP * (1.0 + max_shift)
-        budgets = [max(20, int(s * rate * BUDGET_SAFETY_FACTOR)) for s in slots]
+        max_shift = args.max_tempo_shift if not args.no_tempo_match else 0.0
+        is_clone = str(args.speaker).strip().lower() == "clone"
+
+        # Optional: measure the TTS speaker's real chars/sec on a probe line so the slot
+        # capacities reflect the voice that will speak the lines (adds one TTS load/
+        # synthesis cycle).
+        measured_rate: float | None = None
+        if args.calibrate_tts_rate and not is_clone:
+            log("  Calibrating TTS speaking rate ...", verbose)
+            cal_model = _load_tts_model(TTS_MODEL_PATH, BASE_TTS_MODEL_PATH, args.speaker,
+                                        device, dtype, verbose)
+            if cal_model is not None:
+                measured_rate = calibrate_chars_per_second(cal_model, args.speaker,
+                                                           args.language, verbose)
+                del cal_model
+                _free_model()
+
+        # Per-unit slot capacity: the chars the voice can say in the slot at its natural
+        # pace. Translations longer than the capacity are never rewritten - placement
+        # speeds them up (up to 1 + max_shift) and pushes if needed; units beyond the
+        # ceiling (classify_unit_fit: "suspect") are re-translated on their own as a
+        # window-bleed check.
+        rate_base = measured_rate if measured_rate else _chars_per_second(args.language)
+        capacities = [max(20.0, s * rate_base * BUDGET_SAFETY_FACTOR) for s in slots]
 
         # Load translation model
         trans_tok = AutoTokenizer.from_pretrained(str(translate_model_path))
@@ -390,11 +471,14 @@ def main() -> int:
         )
         log(f"  Translation model on: {trans_model.device}", verbose)
         
-        # Translate chunks
-        translated, brief = step_translate(trans_model, trans_tok, chunks, device, verbose, skip_qa=args.no_qa,
-                                    source_lang=source_language, target_lang=args.language,
-                                    chunk_ranges=chunk_ranges, user_glossary=user_glossary,
-                                    budgets=budgets)
+        # Translate chunks (full-context by default; --no-full-context for the legacy
+        # per-chunk path)
+        translated, brief, translate_info = step_translate(
+            trans_model, trans_tok, chunks, device, verbose, skip_qa=args.no_qa,
+            source_lang=source_language, target_lang=args.language,
+            user_glossary=user_glossary, capacities=capacities,
+            max_tempo_shift=max_shift,
+            mode="per_chunk" if args.no_full_context else "full_context")
         
         # Free the translation model and embedding model before Stage 3 (speech QA loads models
         # itself, one at a time, to stay within the MPS memory budget).
@@ -405,14 +489,37 @@ def main() -> int:
         
         # --- Stage 3: TTS synthesis + speech QA ----------------------------------
         log("Stage 3: Synthesizing translated speech ...", verbose)
-        is_clone = str(args.speaker).strip().lower() == "clone"
         ref_audio = str(audio_path) if is_clone else None
         
         if is_clone:
             log("  Voice-clone mode: using Qwen3-TTS Base model.", verbose)
+
+        # Per-speaker voices: wait for the background diarization and map each detected
+        # speaker onto a distinct TTS voice. Only named-speaker mode; the diarization
+        # result is reused for the timestamps sidecar later.
+        speaker_segments: list[tuple[float, float, str]] = []
+        unit_speakers: list[str] | None = None
+        if args.per_speaker_voices and not is_clone:
+            if diar_job is not None:
+                log("  Waiting for diarization to assign per-speaker voices ...", verbose)
+                try:
+                    speaker_segments = finish_diarization(diar_job, verbose)
+                except Exception as e:
+                    log(f"  WARNING: diarization failed ({e}); using a single voice", verbose)
+                    speaker_segments = []
+                diar_job = None
+            else:
+                log("  --per-speaker-voices: diarization unavailable; using a single voice", verbose)
+            cluster_count = len({s for _, _, s in speaker_segments})
+            if cluster_count > 1:
+                unit_speakers = _assign_voices_to_units(units, speaker_segments, args.speaker, verbose)
+            else:
+                log("  Fewer than 2 speaker clusters detected; using a single voice", verbose)
+
         # Synthesize every unit and measure it against its slot: a unit that does not fit
-        # is re-synthesized at a fast pace and, if still too long, condensed by the
-        # translator. Unless --no-qa, each unit is also verified with an ASR round-trip
+        # is re-synthesized at a fast pace and, if still too long, gets one more rendition;
+        # residual overflow is left to placement tempo/push (the text is never rewritten).
+        # Unless --no-qa, each unit is also verified with an ASR round-trip
         # (misheard units are re-translated with feedback). Models are loaded and freed
         # one at a time inside the loop.
         translated, chunk_audios, kept_idx, unit_meta = step_speech_qa(
@@ -426,12 +533,15 @@ def main() -> int:
             verify=not args.no_qa,
             phrase_level=not args.no_phrase_level,
             max_tempo_shift=max_shift,
+            unit_speakers=unit_speakers,
         )
         # Units that produced no audio are dropped; keep everything else aligned.
         units = [units[i] for i in kept_idx]
         chunks = [chunks[i] for i in kept_idx]
         chunk_ranges = [chunk_ranges[i] for i in kept_idx]
         slots = [slots[i] for i in kept_idx]
+        if unit_speakers:
+            unit_speakers = [unit_speakers[i] for i in kept_idx]
 
         # --- Stage 4: Assemble and mux -----------------------------------------
         log("Stage 4: Assembling final track ...", verbose)
@@ -439,9 +549,10 @@ def main() -> int:
         total_duration = max(video_duration, (chunk_ranges[-1][1] if chunk_ranges else 0.0))
         log(f"  video duration: {video_duration:.2f}s | total track: {total_duration:.2f}s", verbose)
 
-        # Place the units on the timeline at their source start; a unit never overwrites
-        # another (a late one pushes the next), and tempo only changes as much as the
-        # slot requires (disable stretching with --no-tempo-match).
+        # Place the units on the timeline at their source start; a unit never
+        # overwrites another (a late one pushes the next). Tempo matching is on by
+        # default: a unit that does not fit its slot is stretched (pitch-preserved)
+        # to follow the source pacing; --no-tempo-match plays natural speed.
         tempo_match = not args.no_tempo_match
         unit_starts = [u.start for u in units]
         unit_ends = [u.end for u in units]
@@ -468,6 +579,7 @@ def main() -> int:
                 fast_flags=[bool(m and m.get("fast")) for m in unit_meta],
                 phrase_level=not args.no_phrase_level,
                 slots=slots, max_tempo_shift=max_shift,
+                unit_speakers=unit_speakers,
             )
             if not all_passed:
                 log("  WARNING: track QA could not verify all chunks; using best effort",
@@ -475,11 +587,25 @@ def main() -> int:
 
         # Mix the dub over the original soundtrack: the dub is loudness-matched to the
         # original dialogue, the separated background (music/effects) stays at full
-        # level, and the original voice sits --original-volume under the dub.
+        # level, and the original voice sits --original-volume under the dub (ducked
+        # while the dub plays unless --no-duck).
         full_wav, dub_wav, bed_wav = mix_dub_over_original(
             full_wav, sr, audio_path, background_path,
             voice_volume=max(0.0, args.original_volume) / 100.0,
-            work_dir=temp_dir, verbose=verbose)
+            work_dir=temp_dir, verbose=verbose,
+            duck_depth=0.0 if args.no_duck else ORIGINAL_DUCK_DEPTH)
+
+        # Final ASR gate over the finished translated track (the dry, level-matched
+        # dub stem - no original-voice bed underneath to confuse the ASR): whole-
+        # track coverage catches cut-off/dropped dubbing (fast source speech), and
+        # per-unit windows localize a failure. Read-only - repairs already happened
+        # in the QA loops above; the report goes into the quality sidecar.
+        final_verification = None
+        if not args.no_qa:
+            final_verification = step_verify_final_track(
+                dub_wav, sr, translated, placements,
+                (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose)
+
         if args.keep_temp:
             # Stems for inspection / tests/eval_speech_rate.py --temp-dir (same scale as the mix).
             step_write_audio(dub_wav, sr, temp_dir / "dub.wav", False, subtype="FLOAT")
@@ -515,6 +641,8 @@ def main() -> int:
         final_wav, final_sr = sf.read(str(translated_wav), dtype="float32", always_2d=False)
         quality_metrics = measure_audio_quality(np.asarray(final_wav, dtype=np.float32), final_sr, verbose)
         del final_wav
+        if final_verification is not None:
+            quality_metrics["final_track_verification"] = final_verification
         log(f"  Audio quality: peak={quality_metrics['peak_dbfs']:.1f} dBFS, "
             f"RMS={quality_metrics['rms_dbfs']:.1f} dBFS, "
             f"crest={quality_metrics['crest_factor_db']:.1f} dB, "
@@ -526,7 +654,7 @@ def main() -> int:
         log(f"Wrote quality metrics: {quality_path}", verbose)
 
         # Collect the background speaker diarization (single-speaker fallback on failure).
-        speaker_segments: list[tuple[float, float, str]] = []
+        # Already collected in Stage 3 when --per-speaker-voices waited for it.
         if diar_job is not None:
             speaker_segments = finish_diarization(diar_job, verbose)
             diar_job = None
@@ -536,28 +664,47 @@ def main() -> int:
         # Write timestamps sidecar
         step_write_timestamps(asr_result, output_path, verbose, speaker_segments=speaker_segments)
         
-        # Write translated-text sidecar (for subtitles)
+        # Write translated-text sidecar (for subtitles). kept_idx maps the kept units
+        # back to their pre-filter positions, so translation-QA failures and terminology
+        # flags (indexed before filtering) can be attached per unit for human review.
+        qa_failed_set = set(translate_info.get("qa_failed_indices", []))
+        term_flags = translate_info.get("terminology_flags", [])
+        term_by_chunk: dict[int, list[str]] = {}
+        for flag in term_flags:
+            head = flag.split(":", 1)[0]          # "chunk 12"
+            if head.startswith("chunk "):
+                try:
+                    term_by_chunk.setdefault(int(head.split()[1]), []).append(flag.split(":", 1)[1].strip())
+                except (ValueError, IndexError):
+                    pass
         unit_info = [{
             "source": u.text, "words": [u.first, u.last],
             "dub_start": round(p["start"], 3), "dub_end": round(p["end"], 3),
             "speed": round(p["speed"], 3), "natural_s": round(p["natural"], 3),
             "drift_s": round(p["drift"], 3), "fast_pace": bool(m and m.get("fast")),
             "condensed": int(m.get("condensed", 0)) if m else 0,
-        } for u, p, m in zip(units, placements, unit_meta)]
+            "translation_qa_failed": orig_i in qa_failed_set,
+            "terminology": term_by_chunk.get(orig_i, []),
+            "speaker": unit_speakers[k] if unit_speakers and k < len(unit_speakers) else args.speaker,
+            "translation_mode": translate_info.get("mode", ""),
+        } for k, (orig_i, u, p, m) in enumerate(zip(kept_idx, units, placements, unit_meta))]
         step_write_translated(translated, chunk_ranges, output_path, args.language, verbose,
                               extra=unit_info)
         
-        # Write subtitles if requested
+        # Write subtitles (on by default; --no-subtitles skips them)
         subtitle_path = None
         
         # Default: traditional chunk-level subtitles
         # Word-by-word subtitles are available as an option
-        if args.embed_subtitles:
+        if not args.no_subtitles:
             # Subtitles follow the dub: each unit's translation split into readable cues
-            # over the span where that unit plays.
+            # over the span where that unit plays. Phrase-level synthesis records the
+            # measured phrase boundaries per unit; those real spans are used as cue
+            # boundaries when available.
             subtitle_path = step_write_unit_subtitles(
                 translated, [(p["start"], p["end"]) for p in placements],
-                output_path, args.language, verbose)
+                output_path, args.language, verbose,
+                phrase_timings=[m.get("phrases") if m else None for m in unit_meta])
         
         # Mux
         step_mux(input_path, translated_wav, output_path, temp_dir, source_language, args.language, verbose, subtitle_path)

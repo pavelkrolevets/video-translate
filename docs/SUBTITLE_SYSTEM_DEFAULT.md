@@ -33,13 +33,13 @@ The system generates **traditional chunk-level subtitles** that are:
 ### Command Line
 
 ```bash
-# Embed traditional subtitles in output video
-python pipeline.py input.mkv --output translated.mkv --embed-subtitles
+# Traditional subtitles are embedded by default (--no-subtitles skips them)
+python pipeline.py input.mkv --output translated.mkv
 ```
 
 ### Web Interface
 
-1. Check the "📝 Embed subtitles" checkbox
+1. The "📝 Embed subtitles" checkbox is checked by default
 2. Upload your video
 3. Click "Translate"
 

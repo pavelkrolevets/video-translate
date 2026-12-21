@@ -6,7 +6,7 @@ as a translation model if its config.json declares a *ForCausalLM
 architecture and its model_type is not one of the ASR/TTS types used by
 other pipeline stages.
 
-Any size of model is tested (4B, 8B, etc.) with this same script.
+Any size of model is tested (8B, etc.) with this same script.
 
 Each discovered model is checked at two levels:
 
@@ -31,7 +31,7 @@ Usage:
     .venv/bin/python tests/test_translation_models.py               # all checks
     .venv/bin/python tests/test_translation_models.py --structural-only
     .venv/bin/python tests/test_translation_models.py --model Qwen3-8B
-    .venv/bin/python tests/test_translation_models.py --model qwen3-4b-instruct-2507
+    .venv/bin/python tests/test_translation_models.py --list        # list discovered models and exit
 
 Exit code is 0 only if every check passed.
 """
@@ -66,7 +66,7 @@ OUTPUTS_DIR = TESTS_DIR / "outputs"
 # architecture and its model_type is not one of the ASR/TTS types used by
 # other pipeline stages.
 #
-# Any size of model is tested (4B, 8B, etc.) with this same script.
+# Any size of model is tested (8B, etc.) with this same script.
 
 # Volume (%) of the original audio mixed under the translation in the test run.
 TEST_ORIGINAL_VOLUME = 60
@@ -362,7 +362,6 @@ def run_pipeline_video(model_dir: Path, video_out: Path) -> tuple[bool, str, dic
         "--translate-model", str(model_dir),
         "--output", str(video_out),
         "--original-volume", str(TEST_ORIGINAL_VOLUME),
-        "--embed-subtitles",
         "--quiet",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -498,19 +497,25 @@ def check_alignment(original_path: Path, translated_path: Path) -> tuple[bool, s
 
 # --- runner -------------------------------------------------------------------------
 def clean_outputs() -> int:
-    """Remove previous test outputs so every run starts from a clean directory.
+    """Remove previous model-test outputs so every run starts clean.
 
-    Returns the number of files/folders removed.
+    Only removes subdirectories that look like this test's own model output
+    directories (they contain a translated.json marker). Files directly in
+    tests/outputs/ belong to other suites (e.g. the full pipeline test's
+    translated.mkv, SRT, sidecars and logs) and must never be touched: this
+    test runs in the middle of run_tests.sh, and deleting pipeline artifacts
+    here would break the dubbing-quality / subtitle / speech-rate stages that
+    follow it.
+
+    Returns the number of directories removed.
     """
     removed = 0
     if OUTPUTS_DIR.exists():
         for child in OUTPUTS_DIR.iterdir():
             try:
-                if child.is_dir():
+                if child.is_dir() and (child / "translated.json").exists():
                     shutil.rmtree(child)
-                else:
-                    child.unlink()
-                removed += 1
+                    removed += 1
             except OSError:
                 pass
     return removed
@@ -641,9 +646,16 @@ def parse_args() -> argparse.Namespace:
                    help="run only the structural checks (do not load the models)")
     p.add_argument("--model", action="append", default=None, metavar="NAME",
                    help="test only the given model directory name (repeatable)")
+    p.add_argument("--list", action="store_true",
+                   help="list the discovered translation models (one name per line) and exit; "
+                        "used by run_tests.sh to build its interactive model menu")
     return p.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.list:
+        for model_dir in discover_translation_models():
+            print(model_dir.name)
+        sys.exit(0)
     sys.exit(run(structural_only=args.structural_only, only=args.model))

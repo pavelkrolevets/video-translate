@@ -28,8 +28,10 @@ from .metrics import measure_audio_quality
 from .separate import separate_vocals, separate_vocals_fallback, get_demucs_model_info
 from .diarize import (step_diarize, segments_to_speaker_map, assign_speaker_to_text,
                       start_diarization, finish_diarization, cancel_diarization, diarization_timeout)
-from .translate import step_translate, _generate, _backtranslate, _retry_translation, _qa_gate, _load_translation_model
-from .tts import step_synthesize, _tts_generate, _synthesize_text, _load_tts_model, synthesize_units, trim_edges
+from .translate import (step_translate, translate_full_context, classify_unit_fit,
+                        _parse_numbered_translation, _generate, _backtranslate,
+                        _retry_translation, _qa_gate, _load_translation_model, check_terminology)
+from .tts import step_synthesize, _tts_generate, _synthesize_text, _load_tts_model, synthesize_units, trim_edges, calibrate_chars_per_second
 from .asr import step_transcribe, _transcribe_audio, _word_timings_from_asr, _load_asr_model
 from .track import (build_full_track, _assemble_track, blend_original_track, _stretch_wav,
                     mix_dub_over_original, place_dub_units)
@@ -38,7 +40,7 @@ from .output import (step_write_timestamps, step_write_translated, step_write_su
 from .units import (Word, DubUnit, restore_punctuation, repair_word_timings, build_dub_units,
                     subtitle_cues, wrap_cue_lines)
 from .mux import step_mux
-from .qa import step_speech_qa, step_track_qa
+from .qa import step_speech_qa, step_track_qa, step_verify_final_track
 
 __all__ = [
     # Config and constants
@@ -47,7 +49,9 @@ __all__ = [
     "DEFAULT_CHUNK_SIZE", "DEFAULT_SPEAKER", "DEFAULT_LANGUAGE", "DEFAULT_AUDIO_SR", "DEFAULT_TTS_SR",
     "DEFAULT_AAC_BITRATE", "ORIGINAL_BLEND_VOLUME", "SUBTITLE_LINE_MAX_CHARS", "SUBTITLE_LINES_PER_CUE",
     "BACKTRANSLATE_SIMILARITY_THRESHOLD", "FALLBACK_CHARS_PER_SECOND",
-    "LANG_CHARS_PER_SECOND", "BUDGET_SAFETY_FACTOR", "DEFAULT_MAX_BUDGET_RETRIES",
+    "LANG_CHARS_PER_SECOND", "BUDGET_SAFETY_FACTOR",
+    "FULL_CONTEXT_WINDOW_CHARS", "FULL_CONTEXT_MAX_NEW_TOKENS", "FULL_CONTEXT_TAIL_UNITS",
+    "ALIGN_OVER_MARGIN",
     "EMBEDDING_MODEL_ID", "SPEECH_QA_MAX_ATTEMPTS", "SPEECH_QA_MIN_SIMILARITY",
     "LOUDNORM_TARGET_RANGE", "TEMPO_TOLERANCE", "TEMPO_MAX_SHIFT",
     "SEMANTIC_QA_THRESHOLD", "GLOSSARY_MAX_TERMS", "ASR_MAX_NEW_TOKENS", "LOUDNORM_PEAK_LIMIT_DBFS",
@@ -76,11 +80,13 @@ __all__ = [
     "measure_audio_quality",
     
     # Translation
-    "step_translate", "_generate", "_backtranslate", "_retry_translation",
-    "_qa_gate", "_load_translation_model",
+    "step_translate", "translate_full_context", "classify_unit_fit",
+    "_parse_numbered_translation", "_generate", "_backtranslate", "_retry_translation",
+    "_qa_gate", "_load_translation_model", "check_terminology",
     
     # TTS synthesis
     "step_synthesize", "_tts_generate", "_synthesize_text", "_load_tts_model", "synthesize_units", "trim_edges",
+    "calibrate_chars_per_second",
     
     # ASR transcription
     "step_transcribe", "_transcribe_audio", "_word_timings_from_asr", "_load_asr_model",
@@ -100,5 +106,5 @@ __all__ = [
     "step_mux",
     
     # QA loops
-    "step_speech_qa", "step_track_qa",
+    "step_speech_qa", "step_track_qa", "step_verify_final_track",
 ]

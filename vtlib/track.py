@@ -30,12 +30,17 @@ def _stretch_wav(wav: np.ndarray, sr: int, target_dur: float, verbose: bool = Tr
         import librosa
         stretched = librosa.effects.time_stretch(np.asarray(wav, dtype=np.float32), rate=rate)
         # time_stretch changes the length by 1/rate at the same sample rate; nudge
-        # to the exact target length with a same-rate soxr resample (a tiny tempo
-        # correction, negligible pitch effect).
+        # to the exact target length with linear interpolation (a sub-1% change, so
+        # the pitch effect is negligible). This used to be a same-rate soxr resample
+        # with the target length as the 4th argument - but soxr.resample's 4th
+        # parameter is `quality`, not a length: the call raised ValueError, the
+        # except below swallowed it, and the whole stretch silently fell back to the
+        # original tempo whenever librosa's frame quantization missed the target by
+        # more than 5 ms (i.e. almost always).
         target_samples = int(round(target_dur * sr))
         if len(stretched) > 0 and abs(len(stretched) - target_samples) > max(1, int(0.005 * sr)):
-            import soxr
-            stretched = soxr.resample(stretched, sr, sr, target_samples)
+            xi = np.linspace(0, len(stretched) - 1, target_samples)
+            stretched = np.interp(xi, np.arange(len(stretched)), stretched).astype(np.float32)
         return np.asarray(stretched, dtype=np.float32)
     except Exception as e:
         log(f"    WARNING: time-stretch failed ({e}), keeping original tempo", verbose)
@@ -134,7 +139,7 @@ def place_dub_units(
     next_starts: list[float],
     total_duration: float,
     verbose: bool = True,
-    tempo_match: bool = True,
+    tempo_match: bool = False,
     max_tempo_shift: float = TEMPO_MAX_SHIFT,
     gap: float = PLACEMENT_GAP,
     max_drift: float = PLACEMENT_MAX_DRIFT,
@@ -142,13 +147,14 @@ def place_dub_units(
 ) -> tuple[np.ndarray, int, list[dict]]:
     """Place dub units on the timeline without ever overwriting one another.
 
-    Each unit starts at its source start - or, if the previous unit is still
-    playing, right after it (a "push"; the delay is the unit's drift). With
-    `tempo_match`, a unit longer than its slot (time until the next unit's source
-    start) is sped up to fit, at most x(1 + max_tempo_shift) - or up to
+    By default every unit plays at its natural speed (no time-stretch, no pitch
+    correction): each unit starts at its source start - or, if the previous unit is
+    still playing, right after it (a "push"; the delay is the unit's drift). With
+    `tempo_match` (opt-in), a unit longer than its slot (time until the next unit's
+    source start) is sped up to fit, at most x(1 + max_tempo_shift) - or up to
     `hard_max_speedup` while drift exceeds `max_drift`, so a pushed sequence catches
-    up. A unit shorter than its source window is slowed down to fill it, but by no
-    more than TEMPO_MAX_SLOWDOWN (stretched speech drawls; silence is better).
+    up. A unit shorter than its window is never slowed down (TEMPO_MAX_SLOWDOWN = 0):
+    it plays at natural speed and the rest of the slot is silence - a pause.
     Nothing is truncated except audio running past the end of the media.
 
     Returns (track, sr, placements): one dict per unit with start/end on the
@@ -233,11 +239,44 @@ def _integrated_lufs(wav: np.ndarray, sr: int, work_dir: Path) -> float | None:
     return value if value is not None and np.isfinite(value) and value > -70.0 else None
 
 
+def _duck_voice_under_dub(voice: np.ndarray, dub: np.ndarray, sr: int, depth: float) -> np.ndarray:
+    """Scale the original voice down while the dub is active (sidechain-style duck).
+
+    The dub's activity envelope (50 ms RMS windows, smoothed with a ~0.3 s box so
+    brief gaps do not pump) drives the gain: where the dub plays, the original
+    voice drops by up to `depth` of its level, so dubbed and original speech do
+    not fight at the same moments. Returns a copy; the input is not modified.
+    """
+    if depth <= 0 or len(voice) == 0 or len(dub) == 0:
+        return voice
+    n = min(len(voice), len(dub))
+    hop = max(1, int(0.05 * sr))
+    m = n // hop * hop
+    if m < hop:
+        return voice
+    dub_rms = np.sqrt((dub[:m].reshape(-1, hop).astype(np.float64) ** 2).mean(axis=1))
+    level = float(np.percentile(dub_rms, 90)) if dub_rms.size else 0.0
+    if level <= 0:
+        return voice
+    active = np.clip(dub_rms / level, 0.0, 1.0)
+    try:
+        import scipy.ndimage
+        env = scipy.ndimage.uniform_filter1d(active, size=max(1, int(0.3 / 0.05)))
+    except Exception:  # noqa: BLE001
+        env = active
+    gain = (1.0 - depth * env).astype(np.float32)
+    out = voice.copy()
+    k = min(len(gain) * hop, len(out))
+    out[:k] *= np.repeat(gain, hop)[:k]
+    return out
+
+
 def mix_dub_over_original(dub: np.ndarray, sr: int, voice_path: Path,
                           background_path: Path | None = None,
                           voice_volume: float = ORIGINAL_BLEND_VOLUME,
                           work_dir: Path | None = None,
-                          verbose: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                          verbose: bool = True,
+                          duck_depth: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Mix the dub over the original soundtrack; returns (mix, level-matched dub, bed).
 
     1. The dub is gain-matched to the integrated loudness of the original voice, so it
@@ -246,7 +285,10 @@ def mix_dub_over_original(dub: np.ndarray, sr: int, voice_path: Path,
     2. The background stem (music/effects from vocal separation) is added at unity gain,
        keeping the original dialogue-to-background balance.
     3. The original voice is added at `voice_volume` of its own level - which, after
-       step 1, is relative to the dub: 0.3 sits ~10 dB under it.
+       step 1, is relative to the dub: 0.3 sits ~10 dB under it. With `duck_depth` > 0
+       the original voice is additionally scaled down by up to that fraction of its
+       level while the dub is active (sidechain duck), so the two voices do not stack
+       at the same moments.
 
     Without a separated background, `voice_path` is the full original mix (voice and
     background together) and is added at `voice_volume`, as before. bed = what plays
@@ -279,14 +321,18 @@ def mix_dub_over_original(dub: np.ndarray, sr: int, voice_path: Path,
         out[:min(n, len(x))] = x[:n]
         return out
 
-    bed = _fit(voice) * np.float32(voice_volume)
+    voice_bed = _fit(voice) * np.float32(voice_volume)
+    if duck_depth > 0:
+        voice_bed = _duck_voice_under_dub(voice_bed, dub_matched, sr, duck_depth)
+        log(f"  original voice ducked by up to {duck_depth:.0%} while the dub plays", verbose)
+    bed = voice_bed
     if background_path is not None and Path(background_path).exists():
-        bed += _fit(_read_mono(background_path, sr))
+        bed = bed + _fit(_read_mono(background_path, sr))
         log(f"  mixed the dub over the original soundtrack: background stem at full level, "
             f"original voice at {voice_volume:.0%} under the dub", verbose)
     else:
         log(f"  mixed the dub over the original soundtrack: original audio at {voice_volume:.0%} "
-            "under the dub (no separated background)", verbose)
+            f"under the dub (no separated background)", verbose)
     return dub_matched + bed, dub_matched, bed
 
 
@@ -296,15 +342,16 @@ def _assemble_track(
     chunk_ranges: list[tuple[float, float]],
     total_duration: float,
     verbose: bool,
-    tempo_match: bool = True,
+    tempo_match: bool = False,
     max_tempo_shift: float = TEMPO_MAX_SHIFT,
 ) -> tuple[np.ndarray, int]:
     """Place synthesized chunks on the timeline and return the assembled track.
 
     Returns the assembled audio track with each chunk placed at its source segment
-    start time; when `tempo_match` is set, each chunk's tempo is nudged (clamped
-    to `max_tempo_shift`) to follow the source segment duration, so the
-    translated track tracks the original pacing without crushed prosody.
+    start time at its natural speed (no time-stretch). With `tempo_match` (opt-in),
+    each chunk's tempo is nudged (clamped to `max_tempo_shift`, pitch preserved) to
+    follow the source segment duration, so the translated track tracks the original
+    pacing without crushed prosody.
     """
     # Build the track by placing each chunk at its source start time, optionally
     # stretching it (clamped) to fill its source segment for pacing sync.

@@ -8,7 +8,7 @@ The system supports embedding translated subtitles directly into the output vide
 
 ### 1. Subtitle Generation
 
-When the `--embed-subtitles` flag is used, the system:
+Subtitles are embedded by default (opt out with `--no-subtitles`). When enabled, the system:
 
 1. **Generates subtitle file**: Creates an SRT file with timing ranges from the source audio
 2. **Embeds in video**: Adds the subtitle file as a soft subtitle track in the output video
@@ -27,13 +27,16 @@ Subtitle timing follows the voice by:
 ### Command Line
 
 ```bash
-# Embed subtitles in the output video
-python pipeline.py input.mkv --output translated.mkv --embed-subtitles
+# Subtitles are embedded by default
+python pipeline.py input.mkv --output translated.mkv
+
+# Skip embedding
+python pipeline.py input.mkv --output translated.mkv --no-subtitles
 ```
 
 ### Web UI
 
-1. Check the "📝 Embed subtitles into video file" checkbox
+1. The "📝 Embed subtitles into video file" checkbox is checked by default (uncheck to skip)
 2. Upload your video
 3. Click "Translate"
 
@@ -156,7 +159,7 @@ To verify that subtitles are properly embedded:
 
 ### Subtitles Not Embedded
 
-- Check that the `--embed-subtitles` flag is used
+- Check that `--no-subtitles` was not passed
 - Verify that the subtitle file exists
 - Check ffmpeg logs for errors
 

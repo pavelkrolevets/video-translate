@@ -52,7 +52,7 @@ ALLOWED_UPLOAD_EXTENSIONS = {
 
 # Model registry: local dir name -> (repo id, required file)
 MODELS = {
-    "Qwen3-4B-Instruct-2507": ("Qwen/Qwen3-4B-Instruct-2507", "model.safetensors.index.json"),
+    "Qwen3-8B": ("Qwen/Qwen3-8B", "model.safetensors.index.json"),
     "Qwen3-ASR-1.7B": ("Qwen/Qwen3-ASR-1.7B", "model.safetensors.index.json"),
     "Qwen3-TTS-12Hz-1.7B-CustomVoice": ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "model.safetensors"),
     "Qwen3-TTS-12Hz-1.7B-Base": ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "model.safetensors"),
@@ -60,7 +60,7 @@ MODELS = {
 }
 
 # Default translation model (must exist in the MODELS registry or models/ dir).
-DEFAULT_TRANSLATE_MODEL = "Qwen3-4B-Instruct-2507"
+DEFAULT_TRANSLATE_MODEL = "Qwen3-8B"
 
 
 def _model_dir_complete(d: Path) -> bool:
@@ -134,8 +134,7 @@ def list_translation_models() -> list[str]:
 # Known translation models that can be downloaded from HuggingFace.
 # Each entry: local dir name -> (repo id, required file, human-readable label)
 AVAILABLE_TRANSLATION_MODELS = {
-    "Qwen3-4B-Instruct-2507": ("Qwen/Qwen3-4B-Instruct-2507", "model.safetensors.index.json", "Qwen3-4B (default)"),
-    "Qwen3-8B": ("Qwen/Qwen3-8B", "model.safetensors.index.json", "Qwen3-8B"),
+    "Qwen3-8B": ("Qwen/Qwen3-8B", "model.safetensors.index.json", "Qwen3-8B (default)"),
     "Qwen3-14B": ("Qwen/Qwen3-14B", "model.safetensors.index.json", "Qwen3-14B"),
     "Qwen3-32B": ("Qwen/Qwen3-32B", "model.safetensors.index.json", "Qwen3-32B"),
     "TowerInstruct-7B": ("Unbabel/TowerInstruct-7B-v0.2", "model.safetensors.index.json", "TowerInstruct-7B"),
@@ -877,7 +876,7 @@ def _start_job_sweeper() -> None:
 
 def _run_translation(job_id: str, input_path: Path, output_path: Path,
                      speaker: str, language: str,
-                     translate_model: str | None, embed_subtitles: bool = False,
+                      translate_model: str | None, embed_subtitles: bool = True,
                      original_volume: float = 30.0, no_qa: bool = False,
                      no_phrase_level: bool = False,
                      demucs_model: str | None = None, no_diarize: bool = False) -> None:
@@ -892,9 +891,9 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
     if translate_model:
         argv += ["--translate-model", translate_model]
 
-    # Add embed_subtitles flag if needed
-    if embed_subtitles:
-        argv.extend(["--embed-subtitles"])
+    # Subtitles are embedded by default; the UI checkbox opts out
+    if not embed_subtitles:
+        argv.extend(["--no-subtitles"])
     
     # Add new flags
     if no_qa:
@@ -969,7 +968,8 @@ def translate():
 
     speaker = (request.form.get("speaker") or "Uncle_Fu").strip() or "Uncle_Fu"
     language = (request.form.get("language") or "Russian").strip() or "Russian"
-    embed_subtitles = request.form.get("embed_subtitles") == "true"
+    # Subtitles are on by default; a missing field keeps the default.
+    embed_subtitles = request.form.get("embed_subtitles", "true") == "true"
     translate_model = (request.form.get("translate_model") or "").strip() or None
     try:
         original_volume = max(0.0, min(100.0, float(request.form.get("original_volume") or 30)))

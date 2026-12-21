@@ -5,17 +5,25 @@ This test runs the complete pipeline and verifies each stage produces expected
 output, with special attention to the vocal separation step that feeds into
 diarization.
 
-Pipeline flow:
+Pipeline flow (mirrors pipeline.py, the production path):
   1. Extract audio from video
   2. Demucs vocal separation → produces vocals.wav and accompaniment.wav
-  3. Speaker diarization (runs on the vocals.wav track from step 2)
+  3. Speaker diarization (runs on the vocals.wav track from step 2; DiariZen runs
+     on CPU in the background, like pipeline.py, and is collected before the sidecars)
   4. ASR transcription (runs on vocals.wav)
-  5. Translation
-  6. TTS synthesis
-  7. Quality checks
-  8. Subtitle generation
-  9. Sidecar JSONs (timestamps + translated text, as production writes them)
-  10. Mux into output video (with embedded subtitles)
+  5. Dubbing units (sentence-level, from the aligned words) + full-context translation
+     (numbered segments in context windows, split back per unit; length is never a
+     translation constraint)
+  6. Speech QA: synthesize, fit each unit into its time slot (fast pace, extra
+     rendition; overflow is sped up / pushed at placement), verify with an ASR round-trip
+  7. Track assembly with place_dub_units (a unit never overwrites another; tempo
+     matching stretches overflow instead of pushing later units off their timing)
+  8. Mix over the original soundtrack + final ASR verification of the translated
+     track (whole-track coverage gate)
+  9. Subtitle generation (unit-level cues following the dub)
+  10. Sidecar JSONs (timestamps + translated text with placement info, as
+      production writes them - tests/eval_speech_rate.py scores these)
+  11. Mux into output video (with embedded subtitles)
 
 Usage:
     .venv/bin/python tests/test_full_pipeline.py <input.mkv> [output.mkv]
@@ -30,7 +38,9 @@ The test validates:
   - The separated vocals track is used for diarization (not the original mixed audio)
   - Speaker diarization finds speaker segments in the vocals track
   - Translation produces non-empty translated text
-  - TTS synthesis produces audio for each chunk
+  - Speech QA synthesizes audio for every unit and verifies it
+  - The finished translated track carries the translation (final ASR gate:
+    whole-track coverage + similarity; cut-off or garbled dubbing fails the test)
   - Audio quality metrics (peak, RMS, clipping, loudness)
   - Output file creation and structure
   - Subtitle generation and embedding
@@ -57,18 +67,24 @@ from vtlib import (
     ASR_MODEL_PATH, TTS_MODEL_PATH, TRANSLATE_MODEL_PATH,
     FORCED_ALIGNER_MODEL_PATH, BASE_TTS_MODEL_PATH,
     DEMUCS_MODEL, DIARIZATION_BACKEND,
-    DEFAULT_CHUNK_SIZE, DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
-    DEFAULT_AUDIO_SR, DEFAULT_TTS_SR,
-    ORIGINAL_BLEND_VOLUME, SUBTITLE_LINE_MAX_CHARS, ASR_MAX_NEW_TOKENS,
+    DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
+    DEFAULT_AUDIO_SR,
+    ORIGINAL_BLEND_VOLUME, ASR_MAX_NEW_TOKENS,
+    ORIGINAL_DUCK_DEPTH, BUDGET_SAFETY_FACTOR,
+    TEMPO_MAX_SHIFT, PLACEMENT_GAP, SPEECH_QA_MIN_SIMILARITY,
 )
 from vtlib.media import step_extract_audio, probe_duration, probe_audio_stream_count
 from vtlib.separate import separate_vocals
-from vtlib.diarize import step_diarize
-from vtlib.asr import step_transcribe, _word_timings_from_asr
-from vtlib.translate import step_translate
-from vtlib.tts import step_synthesize
-from vtlib.track import _assemble_track
-from vtlib.output import step_write_subtitles, step_write_timestamps, step_write_translated
+from vtlib.diarize import (
+    start_diarization, finish_diarization, cancel_diarization, diarization_timeout,
+)
+from vtlib.asr import step_transcribe
+from vtlib.translate import step_translate, _free_embedding_model
+from vtlib.units import restore_punctuation, repair_word_timings, build_dub_units
+from vtlib.qa import step_speech_qa, step_verify_final_track
+from vtlib.track import place_dub_units, mix_dub_over_original, _read_mono
+from vtlib.output import step_write_unit_subtitles, step_write_timestamps, step_write_translated
+from vtlib.text import _chars_per_second
 from vtlib.util import log
 
 
@@ -88,13 +104,14 @@ def _resolve_device() -> tuple[str, Any]:
     return device, dtype
 
 
-def _free_model(model) -> None:
-    """Drop a model reference and clear the device memory cache.
+def _free_model() -> None:
+    """Release device memory after the caller dropped its model references.
 
-    `gc.collect()` alone does not release device (MPS/CUDA) memory, so the
-    next model load can OOM. Mirrors pipeline.py's _free_model.
+    `gc.collect()` alone does not release device (MPS/CUDA) memory, so the next
+    model load can OOM. Mirrors pipeline.py's _free_model: callers `del` their
+    variables first (a `del` inside this function would only drop its own
+    reference); this then collects them and empties the device cache.
     """
-    del model
     import gc
     import torch
     gc.collect()
@@ -164,6 +181,8 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
     
     t_start = time.time()
     device, dtype = _resolve_device()
+    diar_job = None
+    speaker_segments: list[tuple[float, float, str]] = []
     
     # --- Stage 0: Validate input ---
     if not input_path.exists():
@@ -237,36 +256,25 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
         
         # --- Stage 3: Speaker diarization (using the separated vocals) ---
         # Diarization runs on the vocals track from Demucs, not the original mixed audio.
+        # Like pipeline.py, DiariZen runs on CPU in the background while ASR/translation/
+        # TTS use the GPU; it is collected before the sidecars are written (stage 8b).
         t0 = time.time()
         try:
             # Verify we're using the vocals track
             if audio_path.name != "vocals.wav":
                 raise RuntimeError(f"Expected to use vocals.wav, got {audio_path.name}")
-            
-            speaker_segments = step_diarize(audio_path, verbose=verbose, backend=DIARIZATION_BACKEND)
-            
-            unique_speakers = sorted(set(s for _, _, s in speaker_segments))
-            speaker_times = {}
-            for start, end, speaker in speaker_segments:
-                speaker_times[speaker] = speaker_times.get(speaker, 0.0) + (end - start)
-            
-            results["stages"]["diarize"] = {
-                "status": "ok",
-                "duration_s": round(time.time() - t0, 3),
-                "used_vocals_track": True,
-                "vocals_path": str(audio_path),
-                "num_speakers": len(unique_speakers),
-                "num_segments": len(speaker_segments),
-                "speaker_distribution": {k: round(v, 2) for k, v in speaker_times.items()}
-            }
-            
+
+            diar_job = start_diarization(
+                audio_path, verbose=verbose, backend=DIARIZATION_BACKEND,
+                work_dir=temp_dir / "diarize",
+                timeout=diarization_timeout(input_duration),
+            )
         except Exception as e:
             results["stages"]["diarize"] = {
                 "status": "failed",
                 "error": str(e),
                 "duration_s": round(time.time() - t0, 3)
             }
-            speaker_segments = []
         
         # --- Stage 4: ASR transcription ---
         t0 = time.time()
@@ -302,7 +310,8 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             
             # Free ASR model
-            _free_model(asr_model)
+            del asr_model
+            _free_model()
             
         except Exception as e:
             results["stages"]["asr"] = {
@@ -312,33 +321,55 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             return False, results
         
-        # --- Stage 5: Translation ---
+        # --- Stage 5: Dubbing units + translation (production path) ---
+        # Units are sentence-level segments built from the aligned words (the same
+        # build_dub_units pipeline.py uses), so the test exercises the real timing,
+        # budget and placement path instead of the simplified cue splitter.
         t0 = time.time()
         try:
             from transformers import AutoTokenizer, AutoModelForCausalLM
-            
+
+            items = asr_result.time_stamps.items if asr_result.time_stamps is not None else []
+            words = restore_punctuation(asr_result.text, items)
+            try:
+                voice_16k = _read_mono(audio_path, DEFAULT_AUDIO_SR)
+            except Exception:
+                voice_16k = None
+            words, n_repaired = repair_word_timings(words, voice_16k, DEFAULT_AUDIO_SR)
+            del voice_16k
+            units = build_dub_units(words, asr_result.text, input_duration)
+            if not units:
+                raise RuntimeError("ASR produced no aligned words - no dubbing units")
+            log(f"  Split into {len(units)} dubbing unit(s), "
+                f"{n_repaired} collapsed timing run(s) repaired", verbose)
+            for i, u in enumerate(units):
+                log(f"  [{i+1}/{len(units)}] source segment {u.start:.2f}s -> {u.end:.2f}s "
+                    f"(slot {u.next_start - u.start:.2f}s)", verbose)
+
+            chunks = [u.text for u in units]
+            chunk_ranges = [(u.start, u.end) for u in units]
+            # Each unit's dub may play until the next unit starts (mirrors pipeline.py).
+            slots = [max(0.3, u.next_start - u.start - PLACEMENT_GAP) for u in units]
+
             # Load translation model
             trans_tok = AutoTokenizer.from_pretrained(str(TRANSLATE_MODEL_PATH))
             trans_model = AutoModelForCausalLM.from_pretrained(
                 str(TRANSLATE_MODEL_PATH), device_map=device, dtype=dtype
             )
-            
-            # Split text into subtitle cues, timed from the ASR word-level timestamps
-            from vtlib.text import split_text_for_subtitles
-            
-            word_timings = _word_timings_from_asr(asr_result)
-            subtitle_cues = split_text_for_subtitles(asr_result.text, word_timings if word_timings else None, 
-                                                     2 * SUBTITLE_LINE_MAX_CHARS)
-            chunks = [cue[0] for cue in subtitle_cues]
-            chunk_ranges = [(cue[1], cue[2]) for cue in subtitle_cues]
-            
-            # Translate
-            translated, brief = step_translate(
+
+            # Per-unit slot capacities (mirrors pipeline.py): what the voice can say
+            # in the slot at natural pace. Length is never a translation constraint:
+            # overflow is sped up at placement, short units simply pause.
+            rate = _chars_per_second(DEFAULT_LANGUAGE)
+            capacities = [max(20.0, s * rate * BUDGET_SAFETY_FACTOR) for s in slots]
+
+            translated, brief, translate_info = step_translate(
                 trans_model, trans_tok, chunks, device, verbose,
-                source_lang=asr_result.language, target_lang=DEFAULT_LANGUAGE,
-                chunk_ranges=chunk_ranges
+                source_lang=asr_result.language or "en", target_lang=DEFAULT_LANGUAGE,
+                capacities=capacities, max_tempo_shift=TEMPO_MAX_SHIFT,
+                mode="full_context"
             )
-            
+
             if not translated:
                 results["stages"]["translate"] = {
                     "status": "failed",
@@ -346,19 +377,21 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
                     "duration_s": round(time.time() - t0, 3)
                 }
                 return False, results
-            
+
             results["stages"]["translate"] = {
                 "status": "ok",
                 "duration_s": round(time.time() - t0, 3),
-                "num_chunks": len(chunks),
+                "num_units": len(chunks),
                 "translated_length": len(translated),
                 "translated_preview": translated[:200]
             }
-            
-            # Free translation model
-            _free_model(trans_model)
-            del trans_tok
-            
+
+            # Free the translation + embedding models before speech QA (it loads
+            # models one at a time to stay within the device memory budget).
+            del trans_model, trans_tok
+            _free_embedding_model()
+            _free_model()
+
         except Exception as e:
             results["stages"]["translate"] = {
                 "status": "failed",
@@ -367,90 +400,89 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             return False, results
         
-        # --- Stage 6: TTS synthesis ---
+        # --- Stage 6: Speech QA (synthesize + fit + verify; production path) ---
+        # step_speech_qa loads the TTS/ASR/translation models one at a time: a unit
+        # that does not fit its slot is re-synthesized at a fast pace and gets one
+        # more rendition; residual overflow is left to placement tempo/push. Every
+        # unit is transcribed back with ASR and scored against its text.
         t0 = time.time()
         try:
-            from vtlib.tts import _load_tts_model, _synthesize_text
-            
-            # Load TTS model
-            tts_model = _load_tts_model(TTS_MODEL_PATH, BASE_TTS_MODEL_PATH, DEFAULT_SPEAKER,
-                                       device, dtype, verbose)
-            if tts_model is None:
-                results["stages"]["tts"] = {
-                    "status": "failed",
-                    "error": "Could not load TTS model",
-                    "duration_s": round(time.time() - t0, 3)
-                }
-                return False, results
-            
-            # Synthesize each chunk, keeping the text/timing lists aligned with the
-            # audio that is actually produced.
-            chunk_audios = []
-            synced_translated = []
-            synced_ranges = []
-            for chunk, (start, end) in zip(translated, chunk_ranges):
-                if not chunk.strip():
-                    continue
-                log(f"  Synthesizing chunk ({len(chunk)} chars)...", verbose)
-                
-                result = _synthesize_text(tts_model, chunk, DEFAULT_SPEAKER, DEFAULT_LANGUAGE, None, verbose)
-                if result is not None and len(result[0]) > 0:
-                    chunk_audios.append(result)  # (wav, sr)
-                    synced_translated.append(chunk)
-                    synced_ranges.append((start, end))
-            
+            translated, chunk_audios, kept_idx, unit_meta = step_speech_qa(
+                translated, chunks, (asr_result.language or "en", DEFAULT_LANGUAGE),
+                DEFAULT_SPEAKER, None,
+                TRANSLATE_MODEL_PATH, ASR_MODEL_PATH,
+                (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH),
+                device, dtype, verbose,
+                brief=brief,
+                slots=slots,
+                verify=True,
+                phrase_level=True,
+                max_tempo_shift=TEMPO_MAX_SHIFT,
+            )
+            # Units that produced no audio are dropped; keep everything aligned.
+            units = [units[i] for i in kept_idx]
+            chunks = [chunks[i] for i in kept_idx]
+            chunk_ranges = [chunk_ranges[i] for i in kept_idx]
+            slots = [slots[i] for i in kept_idx]
+
             if not chunk_audios:
-                results["stages"]["tts"] = {
+                results["stages"]["speech_qa"] = {
                     "status": "failed",
                     "error": "TTS produced no audio chunks",
                     "duration_s": round(time.time() - t0, 3)
                 }
                 return False, results
-            
-            # Rebind to the aligned lists so track assembly and subtitles stay in
-            # sync with the audio that was produced.
-            translated = synced_translated
-            chunk_ranges = synced_ranges
-            
-            results["stages"]["tts"] = {
+
+            verified = sum(1 for m in unit_meta
+                           if m and m.get("similarity") is not None
+                           and m["similarity"] >= SPEECH_QA_MIN_SIMILARITY)
+            results["stages"]["speech_qa"] = {
                 "status": "ok",
                 "duration_s": round(time.time() - t0, 3),
-                "num_chunks": len(chunk_audios),
+                "num_units": len(chunk_audios),
+                "verified": verified,
+                "fast_pace": sum(1 for m in unit_meta if m and m.get("fast")),
+                "condensed": sum(int(m.get("condensed", 0)) for m in unit_meta if m),
                 "total_audio_s": round(sum(len(w) / s for w, s in chunk_audios), 2)
             }
-            
-            # Free TTS model
-            _free_model(tts_model)
-            
+
         except Exception as e:
-            results["stages"]["tts"] = {
+            results["stages"]["speech_qa"] = {
                 "status": "failed",
                 "error": str(e),
                 "duration_s": round(time.time() - t0, 3)
             }
             return False, results
         
-        # --- Stage 7: Track assembly ---
+        # --- Stage 7: Track assembly (place_dub_units, as pipeline.py) ---
+        # A unit never overwrites another: a late one pushes the next, and tempo
+        # matching stretches overflow instead. The old _assemble_track/build_full_track
+        # path wrote overlapping chunks over each other - the cut-off mechanism with
+        # fast source speech - so the test must use the production placement.
         t0 = time.time()
         try:
             total_duration = max(input_duration, chunk_ranges[-1][1] if chunk_ranges else 0.0)
-            
-            full_wav, sr = _assemble_track(
-                chunk_audios, translated, chunk_ranges,
-                total_duration, verbose,
-                tempo_match=True,
-                max_tempo_shift=0.30
+            unit_starts = [u.start for u in units]
+            unit_ends = [u.end for u in units]
+            unit_next = [units[k + 1].start if k + 1 < len(units) else total_duration
+                         for k in range(len(units))]
+
+            full_wav, sr, placements = place_dub_units(
+                chunk_audios, unit_starts, unit_ends, unit_next, total_duration, verbose,
+                tempo_match=True, max_tempo_shift=TEMPO_MAX_SHIFT,
             )
-            
+
             # Measure quality
             quality = _probe_audio_quality_from_array(full_wav, sr)
-            
+
             results["stages"]["assemble"] = {
                 "status": "ok",
                 "duration_s": round(time.time() - t0, 3),
-                "quality": quality
+                "quality": quality,
+                "num_units": len(placements),
+                "max_drift_s": round(max((p["drift"] for p in placements), default=0.0), 3),
             }
-            
+
         except Exception as e:
             results["stages"]["assemble"] = {
                 "status": "failed",
@@ -459,15 +491,43 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             return False, results
         
-        # --- Stage 8: Blend and write output ---
+        # --- Stage 8: Blend, verify and write output ---
         # (output_path resolved and previous artifacts cleaned at stage 0)
-        
+
         # Mix the dub over the original soundtrack, as pipeline.py does: dub matched to
-        # the original dialogue loudness, accompaniment at full level, voice underneath.
-        from vtlib.track import mix_dub_over_original
-        full_wav, _, _ = mix_dub_over_original(full_wav, sr, audio_path, background_path,
-                                               voice_volume=ORIGINAL_BLEND_VOLUME,
-                                               work_dir=temp_dir, verbose=verbose)
+        # the original dialogue loudness, accompaniment at full level, voice underneath
+        # (ducked while the dub plays).
+        full_wav, dub_wav, bed_wav = mix_dub_over_original(
+            full_wav, sr, audio_path, background_path,
+            voice_volume=ORIGINAL_BLEND_VOLUME,
+            work_dir=temp_dir, verbose=verbose,
+            duck_depth=ORIGINAL_DUCK_DEPTH)
+
+        # Final ASR gate over the finished translated track (production step):
+        # whole-track coverage catches cut-off or garbled dubbing (e.g. fast source
+        # speech), per-unit windows localize a failure. The report is a stage and a
+        # check - a dub that does not carry the translation fails the test.
+        t0 = time.time()
+        try:
+            verification = step_verify_final_track(
+                dub_wav, sr, translated, placements,
+                (asr_result.language or "en", DEFAULT_LANGUAGE),
+                ASR_MODEL_PATH, device, dtype, verbose)
+            results["stages"]["verify"] = {
+                "status": "ok" if verification.get("passed") else "failed",
+                "duration_s": round(time.time() - t0, 3),
+                "coverage": verification.get("coverage"),
+                "similarity": verification.get("similarity"),
+                "failed_units": verification.get("failed_units", []),
+                "heard_preview": verification.get("heard_preview"),
+            }
+        except Exception as e:
+            results["stages"]["verify"] = {
+                "status": "failed",
+                "error": str(e),
+                "duration_s": round(time.time() - t0, 3)
+            }
+        del dub_wav, bed_wav
 
         # Write translated audio as float (peaks above full scale survive), then normalize
         # to the original soundtrack's loudness with the peak limiter, as pipeline.py does.
@@ -480,12 +540,13 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             target = max(LOUDNORM_TARGET_RANGE[0], min(LOUDNORM_TARGET_RANGE[1], float(measured["input_i"])))
             normalize_loudness(translated_wav, target, sr, verbose)
 
-        # Generate subtitles
+        # Generate subtitles (unit-level cues following the dub, as pipeline.py)
         t0 = time.time()
         try:
-            subtitle_path = step_write_subtitles(
-                translated, chunk_ranges, output_path, DEFAULT_LANGUAGE, verbose
-            )
+            subtitle_path = step_write_unit_subtitles(
+                translated, [(p["start"], p["end"]) for p in placements],
+                output_path, DEFAULT_LANGUAGE, verbose,
+                phrase_timings=[m.get("phrases") if m else None for m in unit_meta])
             
             if subtitle_path is None or not subtitle_path.exists():
                 results["stages"]["subtitles"] = {
@@ -527,6 +588,36 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             return False, results
         
+        # --- Collect the background diarization job -----------------------------
+        # Same as pipeline.py: the DiariZen result only feeds the timestamps sidecar,
+        # so it is collected here, after the GPU stages had time to run in parallel.
+        if diar_job is not None:
+            t0 = time.time()
+            try:
+                speaker_segments = finish_diarization(diar_job, verbose, raise_on_error=True)
+
+                unique_speakers = sorted(set(s for _, _, s in speaker_segments))
+                speaker_times = {}
+                for start, end, speaker in speaker_segments:
+                    speaker_times[speaker] = speaker_times.get(speaker, 0.0) + (end - start)
+
+                results["stages"]["diarize"] = {
+                    "status": "ok",
+                    "duration_s": round(time.monotonic() - diar_job.started, 3),
+                    "used_vocals_track": True,
+                    "vocals_path": str(audio_path),
+                    "num_speakers": len(unique_speakers),
+                    "num_segments": len(speaker_segments),
+                    "speaker_distribution": {k: round(v, 2) for k, v in speaker_times.items()}
+                }
+            except Exception as e:
+                results["stages"]["diarize"] = {
+                    "status": "failed",
+                    "error": str(e),
+                    "duration_s": round(time.time() - t0, 3)
+                }
+                speaker_segments = []
+
         # --- Stage 8b: Sidecar JSONs (timestamps + translated text) -----------------
         # The same sidecars production writes (step_write_timestamps / step_write_translated);
         # tests/eval_speech_rate.py scores the run from them, and run_tests.sh gates the
@@ -537,8 +628,33 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             timestamps_path = step_write_timestamps(
                 asr_result, output_path, verbose, speaker_segments=speaker_segments
             )
+            # Per-unit placement info merged into the sidecar, exactly as
+            # pipeline.py writes it - tests/eval_speech_rate.py scores the run
+            # from these fields (unit mode).
+            qa_failed_set = set(translate_info.get("qa_failed_indices", []))
+            term_flags = translate_info.get("terminology_flags", [])
+            term_by_chunk: dict[int, list[str]] = {}
+            for flag in term_flags:
+                head = flag.split(":", 1)[0]          # "chunk 12"
+                if head.startswith("chunk "):
+                    try:
+                        term_by_chunk.setdefault(int(head.split()[1]), []).append(
+                            flag.split(":", 1)[1].strip())
+                    except (ValueError, IndexError):
+                        pass
+            unit_info = [{
+                "source": u.text, "words": [u.first, u.last],
+                "dub_start": round(p["start"], 3), "dub_end": round(p["end"], 3),
+                "speed": round(p["speed"], 3), "natural_s": round(p["natural"], 3),
+                "drift_s": round(p["drift"], 3), "fast_pace": bool(m and m.get("fast")),
+                "condensed": int(m.get("condensed", 0)) if m else 0,
+                "translation_qa_failed": orig_i in qa_failed_set,
+                "terminology": term_by_chunk.get(orig_i, []),
+                "speaker": DEFAULT_SPEAKER,
+            } for orig_i, u, p, m in zip(kept_idx, units, placements, unit_meta)]
             translated_json_path = step_write_translated(
-                translated, chunk_ranges, output_path, DEFAULT_LANGUAGE, verbose
+                translated, chunk_ranges, output_path, DEFAULT_LANGUAGE, verbose,
+                extra=unit_info
             )
             results["stages"]["sidecars"] = {
                 "status": "ok" if (timestamps_path and translated_json_path) else "failed",
@@ -631,7 +747,8 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             "diarization_ran": "diarize" in results["stages"] and results["stages"]["diarize"]["status"] == "ok",
             "asr_produced_text": "asr" in results["stages"] and results["stages"]["asr"]["status"] == "ok",
             "translation_produced_text": "translate" in results["stages"] and results["stages"]["translate"]["status"] == "ok",
-            "tts_produced_audio": "tts" in results["stages"] and results["stages"]["tts"]["status"] == "ok",
+            "speech_qa_produced_audio": "speech_qa" in results["stages"] and results["stages"]["speech_qa"]["status"] == "ok",
+            "translated_track_verified": results["stages"].get("verify", {}).get("status") == "ok",
             "subtitles_generated": "subtitles" in results["stages"] and results["stages"]["subtitles"]["status"] == "ok",
             "output_has_audio": probe_audio_stream_count(output_path) > 0,
         }
@@ -647,6 +764,7 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
     finally:
         # Cleanup
         import shutil
+        cancel_diarization(diar_job)
         shutil.rmtree(temp_dir, ignore_errors=True)
     
     return results["success"], results

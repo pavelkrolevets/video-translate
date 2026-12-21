@@ -117,18 +117,46 @@ def step_write_subtitles(translated: list[str], chunk_ranges: list[tuple[float, 
 
 
 def step_write_unit_subtitles(translated: list[str], spans: list[tuple[float, float]],
-                              output_path: Path, language: str, verbose: bool) -> Path | None:
+                              output_path: Path, language: str, verbose: bool,
+                              phrase_timings: list | None = None) -> Path | None:
     """Write subtitles for dubbing units: each unit's translation split into readable cues.
 
     A unit (a whole sentence) is split into cues of at most two lines, cutting at
     sentence/clause punctuation where possible, and the cues share the unit's span
     (where its dub plays) in proportion to their length.
+
+    `phrase_timings[k]`, when given, holds the measured (text, start_s, end_s) spans
+    of unit k's phrases relative to the unit start (as recorded by phrase-level
+    synthesis). Those real boundaries are used as cue boundaries instead of
+    proportional estimates; phrases too long for one cue are split within their
+    own span. Units without recorded phrase spans fall back to proportional cues.
     """
+    max_cue_chars = SUBTITLE_LINE_MAX_CHARS * SUBTITLE_LINES_PER_CUE
     cues: list[tuple[str, float, float]] = []
-    for text, (start, end) in zip(translated, spans):
-        if text.strip():
-            cues.extend(subtitle_cues(text, start, end,
-                                      SUBTITLE_LINE_MAX_CHARS * SUBTITLE_LINES_PER_CUE))
+    for k, (text, (start, end)) in enumerate(zip(translated, spans)):
+        if not text.strip():
+            continue
+        ph = phrase_timings[k] if phrase_timings and k < len(phrase_timings) else None
+        if ph:
+            # Only trust recorded spans when they describe exactly this text: a unit
+            # re-synthesized later (e.g. by the track QA loop) keeps spans from an
+            # earlier rendition, and showing those would put stale words on screen.
+            joined = " ".join(" ".join(pt.split()) for pt, _, _ in ph if pt.strip())
+            if joined == " ".join(text.split()):
+                placed = False
+                for ptext, ps, pe in ph:
+                    ptext = " ".join(ptext.split())
+                    if not ptext or pe <= ps:
+                        continue
+                    cs, ce = start + ps, start + pe
+                    if len(ptext) <= max_cue_chars:
+                        cues.append((ptext, cs, ce))
+                    else:
+                        cues.extend(subtitle_cues(ptext, cs, ce, max_cue_chars))
+                    placed = True
+                if placed:
+                    continue
+        cues.extend(subtitle_cues(text, start, end, max_cue_chars))
     return step_write_subtitles([c[0] for c in cues], [(c[1], c[2]) for c in cues],
                                 output_path, language, verbose)
 
