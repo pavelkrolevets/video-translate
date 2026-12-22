@@ -23,7 +23,7 @@ from pathlib import Path
 
 import soundfile as sf
 
-from .cache import unit_hashes, load_manifest
+from .cache import unit_hashes, load_manifest, CACHE_VERSION
 
 RESYNTH = "resynth"   # text or voice edited -> re-synthesize with TTS
 REUSE = "reuse"       # unchanged / slot-only edit -> reuse the cached WAV
@@ -31,6 +31,66 @@ REUSE = "reuse"       # unchanged / slot-only edit -> reuse the cached WAV
 
 class UpdateError(Exception):
     """Raised when update mode cannot proceed (missing cache, malformed sidecar)."""
+
+
+def auto_update_decision(sidecar_path, cache_dir, *, input_path, speaker: str,
+                         language: str, source_language: str | None = None
+                         ) -> tuple[bool, str]:
+    """Decide whether a normal run should reuse the previous run's dub via update mode.
+
+    Update mode is the fast path for repeated runs: it skips ASR, translation,
+    diarization and Demucs and re-synthesizes only the units whose text or voice
+    changed. It is only safe when the cached audio still matches what the user
+    would get from a full run now, so this returns (use_update, note):
+
+      (True, "")               - sidecar + cache exist and every setting that
+                                 shapes the cached audio still matches
+      (False, "")              - first run: nothing to reuse (the caller stays
+                                 quiet instead of explaining the obvious)
+      (False, "<explanation>") - artifacts exist but cannot be reused (the input
+                                 file changed, a voice/language setting changed,
+                                 the cache is stale or corrupt); the caller logs
+                                 the note and does a full re-render instead
+
+    The note is empty whenever there is simply nothing there, so a first run adds
+    no noise to the log.
+    """
+    sidecar_path = Path(sidecar_path)
+    manifest = load_manifest(cache_dir)
+
+    if not sidecar_path.exists():
+        if manifest is not None:
+            return False, (f"no sidecar ({sidecar_path.name}) next to an existing "
+                           "dub cache")
+        return False, ""
+    if manifest is None:
+        return False, (f"sidecar ({sidecar_path.name}) found but no readable dub "
+                       "cache manifest")
+    if manifest.get("version") != CACHE_VERSION:
+        return False, (f"dub cache version {manifest.get('version')!r} != "
+                       f"{CACHE_VERSION}")
+
+    recorded = manifest.get("input") or {}
+    if not recorded:
+        return False, ("dub cache has no input record (written by an older run); "
+                       "one full re-render will refresh it")
+    try:
+        st = Path(input_path).stat()
+    except OSError:
+        return False, f"input {input_path} is not readable"
+    if recorded.get("size") != st.st_size or recorded.get("mtime") != st.st_mtime:
+        return False, "input file changed since the cached run"
+
+    if manifest.get("speaker") != speaker:
+        return False, (f"--speaker changed since the cached run "
+                       f"({manifest.get('speaker')!r} -> {speaker!r})")
+    if manifest.get("target_language") != language:
+        return False, (f"--language changed since the cached run "
+                       f"({manifest.get('target_language')!r} -> {language!r})")
+    if source_language and manifest.get("source_language") not in (None, source_language):
+        return False, (f"--source-language changed since the cached run "
+                       f"({manifest.get('source_language')!r} -> {source_language!r})")
+    return True, ""
 
 
 def load_sidecar(sidecar_path) -> dict:

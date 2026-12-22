@@ -61,6 +61,17 @@ def _record_hash(hashes: dict) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def input_fingerprint(input_path) -> dict:
+    """Identity record for the source video: path, size and mtime.
+
+    Stored in the manifest under "input" so the automatic incremental update can
+    tell that the input file changed since the cached run and do a full re-render
+    instead of silently dubbing old audio over a new video.
+    """
+    st = Path(input_path).stat()
+    return {"path": str(Path(input_path)), "size": st.st_size, "mtime": st.st_mtime}
+
+
 def _unit_wav_name(k: int) -> str:
     return f"unit_{k:06d}.wav"
 
@@ -86,7 +97,7 @@ def unit_cache_refs(k: int, text: str, speaker: str, slot: tuple[float, float],
 def build_manifest(*, units, translated, chunk_audios, placements, unit_meta,
                    slots, chunk_ranges, unit_speakers, speaker, vocals_path,
                    background_path, source_language, target_language,
-                   total_duration) -> dict:
+                   total_duration, input_record=None) -> dict:
     """Assemble the manifest dict (no disk I/O) so it can be tested model-free."""
     unit_records = []
     n = len(translated)
@@ -124,7 +135,7 @@ def build_manifest(*, units, translated, chunk_audios, placements, unit_meta,
             **hashes,
             "record_hash": _record_hash(hashes),
         })
-    return {
+    manifest = {
         "version": CACHE_VERSION,
         "source_language": source_language,
         "target_language": target_language,
@@ -135,12 +146,15 @@ def build_manifest(*, units, translated, chunk_audios, placements, unit_meta,
         "total_duration": round(float(total_duration), 3),
         "units": unit_records,
     }
+    if input_record is not None:
+        manifest["input"] = input_record
+    return manifest
 
 
 def write_dub_cache(cache_dir: Path, *, units, translated, chunk_audios, placements,
                     unit_meta, slots, chunk_ranges, unit_speakers, speaker,
                     vocals_path, background_path, source_language, target_language,
-                    total_duration, verbose) -> Path | None:
+                    total_duration, input_path=None, verbose) -> Path | None:
     """Persist the dubbing cache for `cache_dir`. Returns the manifest path, or None.
 
     Writes one WAV per kept unit (the synthesized dub audio, natural pace, before
@@ -159,7 +173,8 @@ def write_dub_cache(cache_dir: Path, *, units, translated, chunk_audios, placeme
         chunk_ranges=chunk_ranges, unit_speakers=unit_speakers, speaker=speaker,
         vocals_path=vocals_path, background_path=background_path,
         source_language=source_language, target_language=target_language,
-        total_duration=total_duration)
+        total_duration=total_duration,
+        input_record=input_fingerprint(input_path) if input_path is not None else None)
 
     written = 0
     try:
