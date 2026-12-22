@@ -107,6 +107,19 @@ Options:
                    per-unit dub audio, separated stems, and a manifest with content
                    hashes over each unit's editable fields). The cache lets a later
                    re-render reuse unchanged units instead of redoing the whole video.
+--update           Rebuild an existing dub from an edited .translated.json sidecar using
+                   the <output stem>.dubcache/ cache: only units whose text or voice
+                   changed are re-synthesized (ASR, translation, diarization and Demucs
+                   are skipped). A pure timing edit or deletion needs no TTS at all.
+--update-sidecar   Read the sidecar from this file instead of the default
+                   <output stem>.translated.json next to the output.
+--update-qa        With --update: run the QA gates on the rebuild - the speech-QA loop
+                   (slot fitting + ASR round-trip, re-translating misheard units) on the
+                   re-synthesized units, plus the final-track verification report merged
+                   into the quality sidecar. Suppressed by --no-qa.
+--allow-reseparate With --update: regenerate the cached Demucs stems from the input when
+                   the cache is missing them, instead of failing; the regenerated stems
+                   repair the cache for future updates.
 --no-full-context  Translate chunk by chunk (legacy path) instead of translating the whole
                    transcript in context windows and splitting it back per chunk
 --no-phrase-level  Disable phrase-level synthesis (synthesize each chunk as one block)

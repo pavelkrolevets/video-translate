@@ -261,6 +261,31 @@ def test_sidecar_id() -> None:
               and data["items"][1]["text"] == "three")
 
 
+def test_sidecar_id_pin() -> None:
+    # Update mode rewrites the sidecar with each unit's MANIFEST id pinned via `extra`,
+    # so a sidecar rebuilt after deletions keeps stable ids instead of a fresh
+    # positional 0,1,2 index that would mis-map the next --update against the cache.
+    print("step_write_translated id pin (update mode):")
+    import json
+    from vtlib.output import step_write_translated
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "out.mkv"
+        # Surviving units whose manifest ids are 0, 2, 5 (ids 1, 3, 4 were deleted).
+        translated = ["alpha", "gamma", "delta"]
+        chunk_ranges = [(0.0, 1.0), (2.0, 3.0), (5.0, 6.0)]
+        extra = [{"id": 0, "speaker": "A"},
+                 {"id": 2, "speaker": "B"},
+                 {"id": 5, "speaker": "A"}]
+        step_write_translated(translated, chunk_ranges, out, "ru", False, extra=extra)
+        data = json.loads((Path(td) / "out.translated.json").read_text())
+        ids = [it["id"] for it in data["items"]]
+        check("pinned manifest ids survive deletions (not positional 0,1,2)",
+              ids == [0, 2, 5], str(ids))
+        check("text/timing still come from the positional entry, id is overridden",
+              data["items"][1]["text"] == "gamma" and data["items"][1]["start_time"] == 2.0
+              and data["items"][2]["id"] == 5)
+
+
 def main() -> int:
     test_unit_hashes()
     test_build_manifest()
@@ -268,6 +293,7 @@ def main() -> int:
     test_edit_hash_diff()
     test_unit_cache_refs()
     test_sidecar_id()
+    test_sidecar_id_pin()
     print()
     if FAILURES:
         print(f"{len(FAILURES)} check(s) FAILED: {FAILURES}")

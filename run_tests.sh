@@ -215,6 +215,19 @@ if [ -f "tests/test_update_plan.py" ]; then
   echo
 fi
 
+# --- Update-CLI tests (model-free: the --update flag validation in pipeline.py's
+# parse_args - --update-qa / --allow-reseparate are update-mode-only). No GPU.
+if [ -f "tests/test_update_cli.py" ]; then
+  echo "Running update-CLI tests..."
+  if "$PY" tests/test_update_cli.py; then
+    echo "Update-CLI tests passed."
+  else
+    echo "Update-CLI tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
 # --- Full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux) ---
 if [ -f "tests/test_full_pipeline.py" ]; then
   echo "Running full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux)..."

@@ -92,7 +92,7 @@ from vtlib.output import step_write_unit_subtitles
 from vtlib.cache import write_dub_cache, unit_cache_refs
 from vtlib.config import PLACEMENT_GAP, FAST_PACE_INSTRUCT, QUESTION_INSTRUCT
 from vtlib.tts import synthesize_units
-from vtlib.update import plan_update, assemble_update_audios, UpdateError
+from vtlib.update import plan_update, assemble_update_audios, UpdateError, RESYNTH
 
 
 def device_and_dtype(prefer: str = "auto"):
@@ -137,6 +137,44 @@ def _free_model():
             torch.mps.empty_cache()
     except Exception:
         pass
+
+
+def _resolve_translate_model(args):
+    """Resolve --translate-model to a model directory (None + a printed error on a miss).
+
+    --translate-model is a subdirectory name under models/ or an absolute/relative
+    path; the default is the configured Qwen3 model. Shared by a normal run and
+    --update-qa (whose speech-QA loop may re-translate misheard units).
+    """
+    if not args.translate_model:
+        return TRANSLATE_MODEL_PATH
+    tm = Path(args.translate_model).expanduser()
+    if not tm.is_absolute():
+        tm = (MODELS_DIR / tm).resolve()
+    if not (tm / "config.json").exists():
+        print(f"ERROR: translation model not found at: {tm}", file=sys.stderr)
+        return None
+    return tm
+
+
+def _patch_manifest_separated(cache_dir: Path, verbose: bool) -> None:
+    """Best-effort: mark a regenerated-stem cache as separated in manifest.json.
+
+    --allow-reseparate recreates vocals.wav/background.wav after the fact; without
+    this the manifest would still claim the run was not separated, so a later
+    --update would keep asking for regeneration. A failure here only means the next
+    update may re-separate again, so it is logged and swallowed.
+    """
+    manifest_path = Path(cache_dir) / "manifest.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data["separated"] = True
+        data["vocals"] = "vocals.wav"
+        data["background"] = "background.wav"
+        manifest_path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                                 encoding="utf-8")
+    except (OSError, json.JSONDecodeError) as e:
+        log(f"  WARNING: could not update manifest after re-separation ({e})", verbose)
 
 
 def parse_args():
@@ -353,34 +391,116 @@ def run_update(args) -> int:
     log(f"Update: {len(plan['units'])} unit(s), {len(plan['resynth'])} to re-synthesize, "
         f"{len(plan['deleted'])} deleted", verbose)
 
+    manifest = plan.get("manifest") or {}
+    source_language = manifest.get("source_language", "und")
+
     try:
         device, dtype = device_and_dtype(args.device)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    # The original run's Demucs stems, cached next to the output.
-    vocals_path = cache_dir / "vocals.wav"
-    if not vocals_path.exists():
-        print(f"ERROR: cached vocal stem missing: {vocals_path} - re-run the pipeline "
-              "once (without --no-unit-cache) to build the cache", file=sys.stderr)
-        return 2
-    background_path = cache_dir / "background.wav"
-    if not background_path.exists():
-        # Separation was off (or the stem is absent): mix the dub over the voice only.
-        background_path = None
-        log("  No cached background stem; dubbing over the vocal stem only", verbose)
+    # --update-qa's speech-QA loop may re-translate misheard units, so resolve the
+    # translation model up front (same rules as a normal run).
+    translate_model_path = TRANSLATE_MODEL_PATH
+    if args.update_qa:
+        translate_model_path = _resolve_translate_model(args)
+        if translate_model_path is None:
+            return 2
 
     temp_dir = Path(tempfile.mkdtemp(prefix="qwen3_asr_upd_"))
     log(f"Temp dir: {temp_dir}", verbose)
     try:
+        # The original run's Demucs stems, cached next to the output. --allow-reseparate
+        # regenerates them from the input when the cache is missing them (the manifest
+        # marks a run separated when Demucs produced a background stem), and repairs the
+        # cache so future updates need no separation either.
+        vocals_path = cache_dir / "vocals.wav"
+        background_path = cache_dir / "background.wav"
+        if ((not vocals_path.exists())
+                or (manifest.get("separated") and not background_path.exists())) \
+                and args.allow_reseparate:
+            log("  Regenerating the cached Demucs stems from the input ...", verbose)
+            try:
+                audio_dir = temp_dir / "audio"
+                audio_dir.mkdir(parents=True, exist_ok=True)
+                audio_path = step_extract_audio(input_path, audio_dir, verbose)
+                sep_vocals, sep_bg = separate_vocals(audio_path, temp_dir / "separated",
+                                                     model=args.demucs_model, verbose=verbose)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sep_vocals, vocals_path)
+                shutil.copy2(sep_bg, background_path)
+                _patch_manifest_separated(cache_dir, verbose)
+            except Exception as e:  # noqa: BLE001
+                log(f"  WARNING: stem regeneration failed ({e})", verbose)
+        if not vocals_path.exists():
+            print(f"ERROR: cached vocal stem missing: {vocals_path} - re-run the pipeline "
+                  "once (without --no-unit-cache) to build the cache, or pass "
+                  "--allow-reseparate to regenerate the stems from the input",
+                  file=sys.stderr)
+            return 2
+        if not background_path.exists():
+            # Separation was off (or the stem is absent): mix the dub over the voice only.
+            background_path = None
+            log("  No cached background stem; dubbing over the vocal stem only", verbose)
+
         is_clone = str(args.speaker).strip().lower() == "clone"
         ref_audio = str(vocals_path) if is_clone else None
 
-        # Only load TTS when something actually changed; a slot-timing or deletion
-        # edit reuses every cached clip and needs no model at all.
+        # --update-qa runs the speech-QA loop on the re-synthesized subset instead of a
+        # bare TTS pass: fast-pace slot fitting, an ASR round-trip, and re-translation of
+        # misheard units, exactly as in a normal build. Its audio/text then feeds the same
+        # assemble step. Without it, edited units go through TTS once, unverified.
+        # --no-qa suppresses the QA gates even when --update-qa was passed.
+        qa_on = bool(args.update_qa) and not args.no_qa
+        resynth_subset = [u for u in plan["units"] if u["action"] == RESYNTH]
+        use_qa_speech = qa_on and bool(resynth_subset)
+
+        total_duration = max(probe_duration(input_path), plan["units"][-1]["slot"][1])
+
         tts_model = None
-        if plan["resynth"]:
+        if use_qa_speech:
+            try:
+                log(f"  Speech QA on {len(resynth_subset)} edited unit(s) ...", verbose)
+                # Slot capacity per edited unit: the gap until the next surviving unit
+                # starts (end of the track for the last one), exactly as a normal run
+                # measures it. Computed from the CURRENT plan slots, not the cached
+                # slot_duration, so a unit whose text AND timing were edited together
+                # is fitted against its new slot.
+                slots_qa: list[float] = []
+                for idx, u in enumerate(plan["units"]):
+                    if u["action"] != RESYNTH:
+                        continue
+                    nxt = (plan["units"][idx + 1]["slot"][0]
+                           if idx + 1 < len(plan["units"]) else total_duration)
+                    slots_qa.append(max(0.3, nxt - u["slot"][0] - PLACEMENT_GAP))
+                qa_texts, qa_audios, kept_idx, qa_meta = step_speech_qa(
+                    [u["text"] for u in resynth_subset],
+                    [(u.get("record") or {}).get("source", "") for u in resynth_subset],
+                    (source_language, args.language), args.speaker, ref_audio,
+                    translate_model_path, ASR_MODEL_PATH,
+                    (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH), device, dtype, verbose,
+                    brief="", slots=slots_qa, verify=True,
+                    phrase_level=not args.no_phrase_level,
+                    max_tempo_shift=args.max_tempo_shift if not args.no_tempo_match else 0.0,
+                    unit_speakers=None if is_clone else [u["speaker"] for u in resynth_subset])
+                if len(kept_idx) != len(resynth_subset):
+                    raise UpdateError(
+                        f"speech QA produced no audio for "
+                        f"{len(resynth_subset) - len(kept_idx)} edited unit(s); update mode "
+                        "cannot silently drop units - fix their text and retry")
+                for m, pos in enumerate(kept_idx):
+                    u = resynth_subset[pos]
+                    u["text"] = qa_texts[m]
+                    u["_phrases"] = qa_meta[m].get("phrases")
+                    u["_fast"] = bool(qa_meta[m].get("fast"))
+                    u["_qa_audio"] = qa_audios[m]
+            except UpdateError as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 2
+        elif plan["resynth"]:
+            # Only load TTS when something actually changed; a slot-timing or deletion
+            # edit reuses every cached clip and needs no model at all.
             log(f"  Loading TTS model for {len(plan['resynth'])} edited unit(s) ...", verbose)
             tts_model = _load_tts_model(TTS_MODEL_PATH, BASE_TTS_MODEL_PATH, args.speaker,
                                         device, dtype, verbose)
@@ -390,6 +510,15 @@ def run_update(args) -> int:
 
         def synthesize(resynth_units):
             """Re-synthesize the edited units, matching the original run's delivery."""
+            if use_qa_speech:
+                # Speech QA already synthesized (and verified) every edited unit.
+                out = []
+                for u in resynth_units:
+                    audio = u.get("_qa_audio")
+                    if audio is None:
+                        raise UpdateError(f"QA synthesis failed for unit {u['id']}")
+                    out.append(audio)
+                return out
             if tts_model is None:
                 raise UpdateError("TTS model unavailable but units need re-synthesis")
             texts = [u["text"] for u in resynth_units]
@@ -416,8 +545,6 @@ def run_update(args) -> int:
                     raise UpdateError(f"TTS synthesis failed for unit {u['id']}")
                 u["_phrases"] = pt
             return list(results)
-
-        total_duration = max(probe_duration(input_path), plan["units"][-1]["slot"][1])
         try:
             (chunk_audios, translated, unit_starts, unit_ends,
              unit_next) = assemble_update_audios(plan, cache_dir, synthesize,
@@ -439,6 +566,16 @@ def run_update(args) -> int:
             voice_volume=max(0.0, args.original_volume) / 100.0,
             work_dir=temp_dir, verbose=verbose,
             duck_depth=0.0 if args.no_duck else ORIGINAL_DUCK_DEPTH)
+
+        # --update-qa: an ASR gate over the finished, level-matched dub stem (a read-only
+        # report), merged into the quality sidecar below - the same final check a normal
+        # run does. Repairs already happened in the speech-QA loop above.
+        final_verification = None
+        if qa_on:
+            final_verification = step_verify_final_track(
+                dub_wav, sr, translated, placements,
+                (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose)
+
         del dub_wav, bed_wav
 
         translated_wav = temp_dir / "translated.wav"
@@ -462,6 +599,8 @@ def run_update(args) -> int:
         quality_metrics = measure_audio_quality(np.asarray(final_wav, dtype=np.float32),
                                                 final_sr, verbose)
         del final_wav
+        if final_verification is not None:
+            quality_metrics["final_track_verification"] = final_verification
         quality_path = output_path.parent / (output_path.stem + ".quality.json")
         quality_path.write_text(json.dumps(quality_metrics, ensure_ascii=False, indent=2),
                                 encoding="utf-8")
@@ -476,10 +615,14 @@ def run_update(args) -> int:
             rec = u.get("record") or {}
             p = placements[k]
             unit_info.append({
+                # Pin the manifest id (not a fresh positional index) so a later --update
+                # diffs this sidecar against the cache correctly after deletions/inserts.
+                "id": u["id"],
                 "source": rec.get("source", ""), "words": rec.get("words", [-1, -1]),
                 "dub_start": round(p["start"], 3), "dub_end": round(p["end"], 3),
                 "speed": round(p["speed"], 3), "natural_s": round(p["natural"], 3),
-                "drift_s": round(p["drift"], 3), "fast_pace": bool(rec.get("fast", False)),
+                "drift_s": round(p["drift"], 3),
+                "fast_pace": bool(u.get("_fast", rec.get("fast", False))),
                 "condensed": int(rec.get("condensed", 0)),
                 "translation_qa_failed": False, "terminology": [],
                 "speaker": u["speaker"], "translation_mode": "update",
@@ -496,7 +639,6 @@ def run_update(args) -> int:
                 translated, [(p["start"], p["end"]) for p in placements],
                 output_path, args.language, verbose, phrase_timings=phrase_timings)
 
-        source_language = (plan.get("manifest") or {}).get("source_language", "und")
         step_mux(input_path, translated_wav, output_path, temp_dir, source_language,
                  args.language, verbose, subtitle_path)
 
@@ -550,16 +692,9 @@ def main() -> int:
 
     # Resolve the translation model: --translate-model can be a subdirectory name
     # under models/ or an absolute/relative path. Default: Qwen3-8B.
-    if args.translate_model:
-        tm = Path(args.translate_model).expanduser()
-        if not tm.is_absolute():
-            tm = (MODELS_DIR / tm).resolve()
-        if not (tm / "config.json").exists():
-            print(f"ERROR: translation model not found at: {tm}", file=sys.stderr)
-            return 2
-        translate_model_path = tm
-    else:
-        translate_model_path = TRANSLATE_MODEL_PATH
+    translate_model_path = _resolve_translate_model(args)
+    if translate_model_path is None:
+        return 2
     log(f"Translation model: {translate_model_path.name}", verbose)
 
     # Optional user glossary (--glossary FILE): {"source term": "target term", ...}
