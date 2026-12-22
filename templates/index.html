@@ -96,6 +96,9 @@
   .dot.error { background: var(--danger); }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
   .status-title { font-size: 14px; font-weight: 600; }
+  .job-progress { padding: 12px 14px 4px; background: rgba(255,255,255,.03); }
+  .job-progress .modal-progress-row { margin-top: 6px; }
+  #job-progress-detail { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .log {
     max-height: 200px; overflow-y: auto; padding: 12px 14px; font-family: "SF Mono", ui-monospace, Menlo, monospace;
     font-size: 12px; line-height: 1.55; color: #b9c0cc; background: #0d1015;
@@ -373,6 +376,15 @@
       <div class="status-head">
         <span class="dot" id="dot"></span>
         <span class="status-title" id="status-title">Queued</span>
+      </div>
+      <div class="job-progress" id="job-progress" style="display:none">
+        <div class="modal-progress-track">
+          <div class="modal-progress-bar" id="job-progress-bar"></div>
+        </div>
+        <div class="modal-progress-row">
+          <span id="job-progress-text">0%</span>
+          <span id="job-progress-detail"></span>
+        </div>
       </div>
       <div class="log" id="log"></div>
       <div class="error-text" id="error-text" style="display:none"></div>
@@ -1363,6 +1375,23 @@
     logEl.scrollTop = logEl.scrollHeight;
   }
 
+  // Pipeline progress bar: percent + stage label + detail, parsed server-side
+  // from the pipeline log (see _PipelineProgress in app.py). prog == null hides
+  // the bar (queued / before the run starts).
+  function renderProgress(prog) {
+    const wrap = document.getElementById('job-progress');
+    if (!prog) { wrap.style.display = 'none'; return; }
+    wrap.style.display = 'block';
+    const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
+    document.getElementById('job-progress-bar').style.width = pct + '%';
+    const label = prog.label ? prog.label : '';
+    document.getElementById('job-progress-text').textContent =
+      label ? label + ' — ' + Math.round(pct) + '%' : Math.round(pct) + '%';
+    const detail = document.getElementById('job-progress-detail');
+    detail.textContent = prog.detail || '';
+    detail.title = prog.detail || '';
+  }
+
   async function poll(jobId) {
     if (currentJobId !== jobId) return;
     try {
@@ -1373,10 +1402,12 @@
       if (data.status === 'running' || data.status === 'queued') {
         setStatus('running', data.status === 'queued' ? 'Queued' : 'Translating…');
         renderLog(data.log);
+        renderProgress(data.status === 'queued' ? null : data.progress);
         polling = setTimeout(() => poll(jobId), 1200);
       } else if (data.status === 'done') {
         setStatus('done', 'Done — download your translated video');
         renderLog(data.log);
+        renderProgress({ percent: 100, detail: 'done' });
         errorText.style.display = 'none';
         linksEl.style.display = 'flex';
         dlVideo.href = '/download/' + jobId;
@@ -1415,6 +1446,7 @@
     if (dlSubtitlesReset) dlSubtitlesReset.style.display = 'none';
     errorText.style.display = 'none';
     logEl.innerHTML = '';
+    renderProgress(null);
     setStatus('running', 'Uploading…');
     btn.disabled = true;
     btn.textContent = 'Translating…';

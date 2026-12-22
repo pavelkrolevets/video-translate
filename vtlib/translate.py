@@ -692,9 +692,13 @@ def translate_full_context(trans_model, trans_tok, chunks: list[str], device, ve
     glossary = glossary or {}
     out: list[str] = [""] * len(chunks)
     tail: list[str] = []
-    for a, b in _split_full_context_windows(chunks):
+    windows = _split_full_context_windows(chunks)
+    # The window index/total doubles as progress for the UI progress bar (app.py
+    # parses "window [i/M]" lines); the plan line gives the total up front.
+    log(f"  translating {len(chunks)} chunk(s) in {len(windows)} context window(s) ...", verbose)
+    for wi, (a, b) in enumerate(windows, 1):
         segments = chunks[a:b]
-        log(f"  translating window [{a + 1}-{b}] ({len(segments)} segment(s), "
+        log(f"  window [{wi}/{len(windows)}] [{a + 1}-{b}] ({len(segments)} segment(s), "
             f"{sum(len(s) for s in segments)} chars) ...", verbose)
         messages = _full_context_messages(segments, tail[-FULL_CONTEXT_TAIL_UNITS:],
                                           glossary, source_lang, target_lang, brief)

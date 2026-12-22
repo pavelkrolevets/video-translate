@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -874,6 +875,186 @@ def _start_job_sweeper() -> None:
     threading.Thread(target=_loop, daemon=True, name="job-sweeper").start()
 
 
+# --- Pipeline progress for the UI progress bar ---------------------------------
+#
+# The pipeline reports its progress as plain log text; _PipelineProgress turns
+# those lines into a coarse percent + a short detail string the UI renders as a
+# progress bar. Stage weights reflect the typical wall-clock share of each
+# stage; the translation stage gets fine-grained per-window (or per-chunk)
+# progress. Parsing is best-effort: unrecognised lines leave the state alone and
+# the raw log is always shown alongside the bar.
+
+_PIPELINE_STAGES: dict[int, tuple[str, float]] = {
+    1: ("Transcribing", 30.0),          # (label, weight in percent of the run)
+    2: ("Translating", 25.0),
+    3: ("Synthesizing speech", 35.0),
+    4: ("Mixing & muxing", 10.0),
+}
+
+
+def _stage_bases(stages: dict[int, tuple[str, float]]) -> dict[int, float]:
+    """Percent at which each stage starts (cumulative weight of the earlier ones)."""
+    bases: dict[int, float] = {}
+    acc = 0.0
+    for s, (_, w) in stages.items():
+        bases[s] = acc
+        acc += w
+    return bases
+
+
+_STAGE_BASE = _stage_bases(_PIPELINE_STAGES)
+
+_RE_STAGE = re.compile(r"\bStage (\d):")
+_RE_WINDOWS_PLAN = re.compile(r"translating \d+ chunk\(s\) in (\d+) context window")
+_RE_WINDOW = re.compile(r"\bwindow \[(\d+)/(\d+)\]")
+_RE_TRANSLATING_CHUNK = re.compile(r"\[(\d+)/(\d+)\] translating\b")
+_RE_REVIEW_CHUNK = re.compile(r"\[(\d+)/(\d+)\] (passes QA|reviewing translation|QA check)")
+_RE_SPLIT_UNITS = re.compile(r"Split into (\d+) dubbing unit")
+_RE_QA_ROUND = re.compile(r"\bQA round (\d+)/(\d+)")
+_RE_TTS_CHUNK = re.compile(r"\[(\d+)/(\d+)\] synthesizing\b")
+_RE_QA_CHUNK = re.compile(r"\[chunk (\d+)/(\d+)\]")
+
+
+class _PipelineProgress:
+    """Derives a coarse (percent, detail) from the pipeline's log lines.
+
+    Stage markers move the bar between stage bands; per-unit lines (translation
+    windows, per-chunk translation/review, TTS synthesis, QA chunks) fill the
+    current stage's band. The percent never moves backwards - sub-phase restarts
+    (e.g. a second QA round) keep their high-water mark, and the detail string
+    says what is actually happening now.
+    """
+
+    def __init__(self) -> None:
+        self._stage = 0
+        self._frac = 0.0          # progress within the current stage, 0..1
+        self._detail = ""
+        self._percent = 0.0
+        self._windows_total = 0
+
+    def snapshot(self) -> dict:
+        label, _ = _PIPELINE_STAGES.get(self._stage, ("", 0.0))
+        return {"stage": self._stage, "label": label,
+                "percent": round(min(100.0, max(0.0, self._percent)), 1),
+                "detail": self._detail}
+
+    def feed(self, line: str) -> None:
+        """Parse one pipeline output line and update the state."""
+        text = line.removeprefix("[pipeline] ").strip()
+
+        if text == "Done.":
+            self._percent = 100.0
+            self._detail = "done"
+            return
+
+        m = _RE_STAGE.search(text)
+        if m:
+            stage = int(m.group(1))
+            if stage in _PIPELINE_STAGES and stage != self._stage:
+                self._stage = stage
+                self._frac = 0.0
+                self._detail = ""
+                self._recompute()
+            return
+
+        if self._stage == 1:
+            self._feed_stage1(text)
+        elif self._stage == 2:
+            self._feed_stage2(text)
+        elif self._stage == 3:
+            self._feed_stage3(text)
+        elif self._stage == 4:
+            self._feed_stage4(text)
+
+    # -- internals ---------------------------------------------------------
+    def _set_sub(self, frac: float, detail: str) -> None:
+        self._frac = max(self._frac, min(1.0, max(0.0, frac)))
+        self._detail = detail
+        self._recompute()
+
+    def _recompute(self) -> None:
+        _, weight = _PIPELINE_STAGES.get(self._stage, ("", 0.0))
+        self._percent = max(self._percent,
+                            _STAGE_BASE.get(self._stage, 0.0) + weight * self._frac)
+
+    def _feed_stage1(self, text: str) -> None:
+        # No per-unit progress is logged here; known milestones keep the bar
+        # moving through separation + ASR instead of sitting at 0%.
+        if "Separating vocals" in text:
+            self._set_sub(0.25, "separating vocals")
+        elif "Transcribing audio" in text:
+            self._set_sub(0.6, "transcribing")
+        elif "Aligned " in text and "token(s)" in text:
+            self._set_sub(0.9, "aligning words")
+
+    def _feed_stage2(self, text: str) -> None:
+        m = _RE_WINDOWS_PLAN.search(text)
+        if m:
+            self._windows_total = int(m.group(1))
+            self._detail = f"{self._windows_total} context window(s)"
+            return
+        m = _RE_WINDOW.search(text)
+        if m and self._windows_total:
+            i, total = int(m.group(1)), int(m.group(2))
+            # Windows are the long part of the stage; the shared per-chunk
+            # review/QA loop below covers the rest (0.6 .. 1.0 of the band).
+            self._set_sub(0.6 * i / total, f"window {i}/{total}")
+            return
+        m = _RE_TRANSLATING_CHUNK.search(text)
+        if m:
+            i, total = int(m.group(1)), int(m.group(2))
+            self._set_sub(0.6 * i / total, f"chunk {i}/{total}")
+            return
+        m = _RE_REVIEW_CHUNK.search(text)
+        if m:
+            i, total = int(m.group(1)), int(m.group(2))
+            self._set_sub(0.6 + 0.4 * i / total, f"review {i}/{total}")
+            return
+        m = _RE_SPLIT_UNITS.search(text)
+        if m:
+            self._detail = f"{m.group(1)} dubbing unit(s)"
+            return
+        if "Building terminology glossary" in text:
+            self._detail = "building glossary"
+        elif "Building context brief" in text:
+            self._detail = "building context brief"
+        elif "alignment:" in text:
+            self._detail = "slot alignment"
+
+    def _feed_stage3(self, text: str) -> None:
+        m = _RE_QA_ROUND.search(text)
+        if m:
+            self._detail = f"speech QA round {m.group(1)}/{m.group(2)}"
+            return
+        if text.startswith("Synthesizing ") and "chunk(s)" in text:
+            self._detail = "synthesizing"
+            return
+        m = _RE_TTS_CHUNK.search(text)
+        if m:
+            i, total = int(m.group(1)), int(m.group(2))
+            # Synthesis fills the first part of the band; the ASR round-trip
+            # verification that follows fills the rest.
+            self._set_sub(0.45 * i / total, f"synthesizing {i}/{total}")
+            return
+        m = _RE_QA_CHUNK.search(text)
+        if m:
+            i, total = int(m.group(1)), int(m.group(2))
+            self._set_sub(0.45 + 0.55 * i / total, f"verifying {i}/{total}")
+
+    def _feed_stage4(self, text: str) -> None:
+        m = _RE_QA_ROUND.search(text)
+        if m:
+            self._detail = f"track QA round {m.group(1)}/{m.group(2)}"
+            return
+        m = _RE_QA_CHUNK.search(text)
+        if m:
+            i, total = int(m.group(1)), int(m.group(2))
+            self._set_sub(i / total, f"track QA {i}/{total}")
+            return
+        if "Final-track verification" in text:
+            self._detail = "verifying final track"
+
+
 def _run_translation(job_id: str, input_path: Path, output_path: Path,
                      speaker: str, language: str,
                       translate_model: str | None, embed_subtitles: bool = True,
@@ -910,6 +1091,7 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
         job["argv"] = argv
 
     log_lines: list[str] = []
+    progress = _PipelineProgress()
     try:
         # Serialize GPU work: only one pipeline runs at a time; extra jobs wait
         # here (status stays "queued") until the slot frees up.
@@ -929,14 +1111,20 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
                 line = line.rstrip("\n")
                 if line:
                     log_lines.append(line)
+                    progress.feed(line)
                     with _JOB_LOCK:
                         JOBS[job_id]["log"] = log_lines[-50:]  # keep last 50 lines
                         JOBS[job_id]["last_line"] = line
+                        JOBS[job_id]["progress"] = progress.snapshot()
             proc.wait()
             with _JOB_LOCK:
                 JOBS[job_id]["log"] = log_lines[-50:]
                 if proc.returncode == 0:
                     JOBS[job_id]["status"] = "done"
+                    snap = progress.snapshot()
+                    snap["percent"] = 100.0
+                    snap["detail"] = "done"
+                    JOBS[job_id]["progress"] = snap
                 else:
                     JOBS[job_id]["status"] = "error"
                     JOBS[job_id]["error"] = f"Pipeline exited with code {proc.returncode}"
@@ -1000,6 +1188,7 @@ def translate():
             "status": "queued",
             "log": [],
             "last_line": "Queued...",
+            "progress": {"stage": 0, "label": "", "percent": 0.0, "detail": ""},
             "created_at": time.time(),
             "input_path": str(input_path),
             "output_path": str(output_path),
@@ -1040,6 +1229,7 @@ def status(job_id: str):
             "status": job["status"],
             "last_line": job.get("last_line", ""),
             "log": job.get("log", []),
+            "progress": job.get("progress"),
             "error": job.get("error"),
             "elapsed": time.time() - job["created_at"],
         })
