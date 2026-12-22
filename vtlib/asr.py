@@ -6,8 +6,22 @@ import gc
 from pathlib import Path
 import numpy as np
 from qwen_asr import Qwen3ASRModel
+from qwen_asr.inference.utils import SUPPORTED_LANGUAGES, normalize_language_name
 from .config import ASR_MAX_NEW_TOKENS
 from .util import log
+
+
+def normalize_source_language(name: str) -> str:
+    """Canonicalize a user-supplied source-language name ('english' -> 'English')
+    and validate it against the languages Qwen3-ASR supports.
+
+    Raises ValueError (listing the supported languages) when unsupported.
+    """
+    canonical = normalize_language_name(name)
+    if canonical not in SUPPORTED_LANGUAGES:
+        raise ValueError(f"Unsupported source language {name!r}. "
+                         f"Supported: {', '.join(SUPPORTED_LANGUAGES)}")
+    return canonical
 
 
 def _fix_chunk_glue(text: str) -> str:
@@ -28,13 +42,18 @@ def _fix_chunk_glue(text: str) -> str:
     return "".join(out)
 
 
-def step_transcribe(asr_model, audio_path: Path, verbose: bool):
+def step_transcribe(asr_model, audio_path: Path, verbose: bool,
+                    language: str | None = None):
     """Transcribe audio and align it to word-level timestamps.
+
+    `language` forces the spoken language (Qwen3-ASR then transcribes in that
+    language only); None keeps the model's auto-detection.
 
     Returns the ASRTranscription for the (single) sample.
     """
     log("Transcribing audio (Qwen3-ASR + forced aligner) ...", verbose)
-    results = asr_model.transcribe(str(audio_path), return_time_stamps=True)
+    results = asr_model.transcribe(str(audio_path), return_time_stamps=True,
+                                   language=language)
     if not results:
         raise RuntimeError("ASR returned no results.")
     res = results[0]

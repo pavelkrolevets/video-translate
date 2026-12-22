@@ -32,7 +32,8 @@ from .translate import (step_translate, translate_full_context, classify_unit_fi
                         _parse_numbered_translation, _generate, _backtranslate,
                         _retry_translation, _qa_gate, _load_translation_model, check_terminology)
 from .tts import step_synthesize, _tts_generate, _synthesize_text, _load_tts_model, synthesize_units, trim_edges, calibrate_chars_per_second
-from .asr import step_transcribe, _transcribe_audio, _word_timings_from_asr, _load_asr_model
+from .asr import (step_transcribe, normalize_source_language, _transcribe_audio,
+                  _word_timings_from_asr, _load_asr_model)
 from .track import (build_full_track, _assemble_track, blend_original_track, _stretch_wav,
                     mix_dub_over_original, place_dub_units)
 from .output import (step_write_timestamps, step_write_translated, step_write_subtitles,
@@ -89,7 +90,8 @@ __all__ = [
     "calibrate_chars_per_second",
     
     # ASR transcription
-    "step_transcribe", "_transcribe_audio", "_word_timings_from_asr", "_load_asr_model",
+    "step_transcribe", "normalize_source_language", "_transcribe_audio",
+    "_word_timings_from_asr", "_load_asr_model",
     
     # Track assembly
     "build_full_track", "blend_original_track", "_assemble_track", "_stretch_wav",

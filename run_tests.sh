@@ -241,6 +241,19 @@ if [ -f "tests/test_ui_progress.py" ]; then
   echo
 fi
 
+# --- Source-language tests (model-free: --source-language normalization and
+# validation against the Qwen3-ASR language list, plus the UI dropdown). No GPU.
+if [ -f "tests/test_source_language.py" ]; then
+  echo "Running source-language tests..."
+  if "$PY" tests/test_source_language.py; then
+    echo "Source-language tests passed."
+  else
+    echo "Source-language tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
 # --- Full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux) ---
 if [ -f "tests/test_full_pipeline.py" ]; then
   echo "Running full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux)..."

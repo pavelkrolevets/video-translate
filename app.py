@@ -1060,7 +1060,8 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
                       translate_model: str | None, embed_subtitles: bool = True,
                      original_volume: float = 30.0, no_qa: bool = False,
                      no_phrase_level: bool = False,
-                     demucs_model: str | None = None, no_diarize: bool = False) -> None:
+                     demucs_model: str | None = None, no_diarize: bool = False,
+                     source_language: str | None = None) -> None:
     """Run the pipeline as a subprocess and stream its output into the job."""
     argv = [
         str(VENV_PYTHON), str(PIPELINE), str(input_path),
@@ -1071,6 +1072,8 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
     ]
     if translate_model:
         argv += ["--translate-model", translate_model]
+    if source_language:
+        argv += ["--source-language", source_language]
 
     # Subtitles are embedded by default; the UI checkbox opts out
     if not embed_subtitles:
@@ -1156,6 +1159,8 @@ def translate():
 
     speaker = (request.form.get("speaker") or "Uncle_Fu").strip() or "Uncle_Fu"
     language = (request.form.get("language") or "Russian").strip() or "Russian"
+    # Empty (Auto-detect) or missing source language keeps the ASR auto-detection.
+    source_language = (request.form.get("source_language") or "").strip() or None
     # Subtitles are on by default; a missing field keeps the default.
     embed_subtitles = request.form.get("embed_subtitles", "true") == "true"
     translate_model = (request.form.get("translate_model") or "").strip() or None
@@ -1197,6 +1202,7 @@ def translate():
             "argv": [],
             "speaker": speaker,
             "language": language,
+            "source_language": source_language,
             "translate_model": translate_model,
             "embed_subtitles": embed_subtitles,
             "original_volume": original_volume,
@@ -1210,7 +1216,7 @@ def translate():
         target=_run_translation,
         args=(job_id, input_path, output_path, speaker, language,
               translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level,
-              demucs_model, no_diarize),
+              demucs_model, no_diarize, source_language),
         daemon=True,
     )
     t.start()

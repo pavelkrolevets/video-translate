@@ -125,6 +125,8 @@ Translation
 --no-qa              Skip all QA gates (back-translation, speech/track round-trips,
                      final-track verification) for faster runs
 --language NAME      Output language (default: Russian)
+--source-language N  Force the spoken (source) language instead of auto-detecting it
+                     (one of the languages Qwen3-ASR supports, e.g. English)
 
 Speech & mix
 --speaker NAME       TTS speaker (default: Uncle_Fu); `Clone` copies the voice tone from
@@ -174,7 +176,7 @@ The page has:
 
 - 📁 A file picker for the MKV video (up to 2 GB) — click or drag a file onto the card.
 - 🔍 **Check models** — verifies all five model snapshots are present (✅ all downloaded / ⚠️ N missing); ⬇️ **Download all models** fetches the missing ones into `models/` with a live status log.
-- 🎛️ Controls: speaker (default `Uncle_Fu`, or **Clone** to copy the voice from the original track), target language (dropdown, default `Russian`), translation model, Demucs model, diarization model, original-audio volume slider, subtitle embedding, QA / phrase-level toggles.
+- 🎛️ Controls: speaker (default `Uncle_Fu`, or **Clone** to copy the voice from the original track), target language (dropdown, default `Russian`), source language (Auto-detect by default, or any of the 30 languages Qwen3-ASR supports), translation model, original-audio volume slider, subtitle embedding, QA / phrase-level toggles. The Demucs and diarization models are fixed (`mdx_extra` / DiariZen) and no longer offered as UI pickers.
 - 📊 **Live progress bar** — stage (Transcribing → Translating → Synthesizing → Mixing), percent and a detail line (current context window, dubbing unit, QA chunk), parsed from the pipeline log and shown above the streaming log.
 - ⬇️ Download links for the translated MKV, the timestamps sidecar and the subtitles.
 - 🧹 **Clean up temp files** — removes all temporary files/folders created by the UI and the pipeline (with confirmation).

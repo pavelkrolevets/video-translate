@@ -223,7 +223,7 @@
 <body>
   <div class="card">
     <h1>🎙️ Qwen3 Voice Translator</h1>
-    <p class="subtitle">Upload a video to translate its speech into Russian. The translated voice track is added as an additional audio track alongside the original.</p>
+    <p class="subtitle">Upload a video to translate its speech into your chosen target language. The translated voice track is added as an additional audio track alongside the original.</p>
 
     <div class="file-row">
       <label class="file-btn" id="file-btn" for="file">🎬 Choose file</label>
@@ -239,7 +239,7 @@
       <button id="download-models-btn" class="secondary-btn accent-warning" type="button" {% if models_present %}style="display:none"{% endif %}>⬇️ Download all models</button>
     </div>
 
-    <div class="field" style="margin-top: 12px;">
+    <div class="field" style="display:none; margin-top: 12px;">
       <label for="demucs_model">🎤 Vocal separation model</label>
       <select id="demucs_model">
         <option value="mdx_extra" selected>MDX Extra (default)</option>
@@ -266,7 +266,7 @@
       <button id="download-demucs-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
     </div>
 
-    <div class="field" style="margin-top: 12px;">
+    <div class="field" style="display:none; margin-top: 12px;">
       <label for="diarize_model">🗣️ Speaker diarization model</label>
       <select id="diarize_model">
         <option value="BUT-FIT/diarizen-wavlm-large-s80-md" selected>DiariZen WavLM Large (default)</option>
@@ -319,6 +319,44 @@
           <option value="Korean">Korean</option>
           <option value="Portuguese">Portuguese</option>
           <option value="Spanish">Spanish</option>
+        </select>
+      </div>
+    </div>
+    <div class="row">
+      <div class="field">
+        <label for="source_language">Source language</label>
+        <select id="source_language">
+          <option value="" selected>Auto-detect</option>
+          <option value="Arabic">Arabic</option>
+          <option value="Cantonese">Cantonese</option>
+          <option value="Chinese">Chinese</option>
+          <option value="Czech">Czech</option>
+          <option value="Danish">Danish</option>
+          <option value="Dutch">Dutch</option>
+          <option value="English">English</option>
+          <option value="Filipino">Filipino</option>
+          <option value="Finnish">Finnish</option>
+          <option value="French">French</option>
+          <option value="German">German</option>
+          <option value="Greek">Greek</option>
+          <option value="Hindi">Hindi</option>
+          <option value="Hungarian">Hungarian</option>
+          <option value="Indonesian">Indonesian</option>
+          <option value="Italian">Italian</option>
+          <option value="Japanese">Japanese</option>
+          <option value="Korean">Korean</option>
+          <option value="Macedonian">Macedonian</option>
+          <option value="Malay">Malay</option>
+          <option value="Persian">Persian</option>
+          <option value="Polish">Polish</option>
+          <option value="Portuguese">Portuguese</option>
+          <option value="Romanian">Romanian</option>
+          <option value="Russian">Russian</option>
+          <option value="Spanish">Spanish</option>
+          <option value="Swedish">Swedish</option>
+          <option value="Thai">Thai</option>
+          <option value="Turkish">Turkish</option>
+          <option value="Vietnamese">Vietnamese</option>
         </select>
       </div>
     </div>
@@ -1455,6 +1493,7 @@
     form.append('video', file);
     form.append('speaker', document.getElementById('speaker').value);
     form.append('language', document.getElementById('language').value.trim() || 'Russian');
+    form.append('source_language', document.getElementById('source_language').value);
     const translateModel = document.getElementById('translate_model').value;
     if (translateModel) form.append('translate_model', translateModel);
     form.append('embed_subtitles', document.getElementById('embed-subtitles').checked);

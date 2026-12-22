@@ -64,7 +64,7 @@ from vtlib import (
     step_translate,
 
     # ASR transcription
-    step_transcribe,
+    step_transcribe, normalize_source_language,
 
     # Track assembly
     mix_dub_over_original,
@@ -234,6 +234,10 @@ def parse_args():
                         "tone from the original track (requires the Base model).")
     p.add_argument("--language", type=str, default=DEFAULT_LANGUAGE,
                    help=f"TTS output language (default: {DEFAULT_LANGUAGE})")
+    p.add_argument("--source-language", type=str, default=None, metavar="NAME",
+                   help="Force the spoken (source) language instead of auto-detecting it, "
+                        "e.g. --source-language English. Must be one of the languages "
+                        "Qwen3-ASR supports; the name is also used in the translation prompts")
     p.add_argument("--original-volume", type=float, default=ORIGINAL_BLEND_VOLUME * 100,
                    metavar="PERCENT",
                    help=f"Level of the original voice under the dub, in percent of its own level "
@@ -297,6 +301,11 @@ def parse_args():
         p.error("--update-qa applies to --update mode only")
     if args.allow_reseparate and not args.update:
         p.error("--allow-reseparate applies to --update mode only")
+    if args.source_language:
+        try:
+            args.source_language = normalize_source_language(args.source_language)
+        except ValueError as e:
+            p.error(str(e))
     return args
 
 
@@ -768,9 +777,10 @@ def main() -> int:
         log(f"  ASR model on: {asr_model.device}", verbose)
         
         # Transcribe
-        asr_result = step_transcribe(asr_model, audio_path, verbose)
+        asr_result = step_transcribe(asr_model, audio_path, verbose,
+                                     language=args.source_language)
         source_text = asr_result.text
-        source_language = asr_result.language or "en"
+        source_language = args.source_language or asr_result.language or "en"
         if not source_text.strip():
             log("ASR produced empty text — nothing to translate.", verbose)
             return 1
