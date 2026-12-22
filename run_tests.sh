@@ -228,6 +228,19 @@ if [ -f "tests/test_update_cli.py" ]; then
   echo
 fi
 
+# --- UI progress tests (model-free: the log -> progress-bar parser in app.py
+# and the status page markup that renders it). No GPU.
+if [ -f "tests/test_ui_progress.py" ]; then
+  echo "Running UI-progress tests..."
+  if "$PY" tests/test_ui_progress.py; then
+    echo "UI-progress tests passed."
+  else
+    echo "UI-progress tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
 # --- Full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux) ---
 if [ -f "tests/test_full_pipeline.py" ]; then
   echo "Running full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux)..."

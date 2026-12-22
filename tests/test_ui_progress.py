@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Model-free tests for the web UI translation progress bar.
+
+No models and no GPU. Two halves:
+
+  1. parser - `app._PipelineProgress` is a pure log-line parser. Feed it
+     realistic pipeline log sequences (stage markers, separation/ASR
+     milestones, full-context translation windows, legacy per-chunk
+     translation, the review loop, TTS synthesis, speech/track QA rounds,
+     "Done.") and check the derived snapshot: stage bands, per-unit
+     fractions, monotonic high-water percent, and detail strings.
+  2. UI - Flask's test client must serve the status page with the
+     progress-bar markup and the renderProgress() wiring that consumes the
+     /status/<job_id> payload.
+
+Run: .venv/bin/python tests/test_ui_progress.py
+Exit code is 0 only if every check passed.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import app  # noqa: E402  (flask + stdlib only; no model is loaded)
+
+FAILURES: list[str] = []
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    print(f"  [{'ok  ' if cond else 'FAIL'}] {name}" + (f" - {detail}" if detail and not cond else ""))
+    if not cond:
+        FAILURES.append(name)
+
+
+def near(a: float, b: float, tol: float = 0.06) -> bool:
+    """Snapshot percents are rounded to 1 decimal; allow half-a-unit slack."""
+    return abs(a - b) <= tol
+
+
+# -- parser ------------------------------------------------------------------
+
+def test_initial_state() -> None:
+    print("initial state:")
+    s = app._PipelineProgress().snapshot()
+    check("stage is 0", s["stage"] == 0, str(s))
+    check("percent is 0", s["percent"] == 0.0, str(s))
+    check("label is empty", s["label"] == "", str(s))
+
+
+def test_stage_bands() -> None:
+    print("stage bands:")
+    p = app._PipelineProgress()
+    expected = {1: (0.0, "Transcribing"), 2: (30.0, "Translating"),
+                3: (55.0, "Synthesizing speech"), 4: (90.0, "Mixing & muxing")}
+    for stage, (base, label) in expected.items():
+        p.feed(f"Stage {stage}: ...")
+        s = p.snapshot()
+        check(f"stage {stage} enters its band at {base}%",
+              s["stage"] == stage and near(s["percent"], base), str(s))
+        check(f"stage {stage} label is {label!r}", s["label"] == label, str(s))
+
+
+def test_stage1_milestones() -> None:
+    print("stage 1 milestones:")
+    p = app._PipelineProgress()
+    p.feed("Stage 1: Extracting audio and transcribing ...")
+    p.feed("Separating vocals using Demucs (mdx_extra)...")
+    s = p.snapshot()
+    check("separation -> 7.5%", near(s["percent"], 7.5), str(s))
+    check("detail 'separating vocals'", s["detail"] == "separating vocals", str(s))
+    p.feed("Transcribing audio (Qwen3-ASR + forced aligner) ...")
+    s = p.snapshot()
+    check("transcription -> 18%", near(s["percent"], 18.0), str(s))
+    check("detail 'transcribing'", s["detail"] == "transcribing", str(s))
+    p.feed("  Aligned 42 token(s)")
+    s = p.snapshot()
+    check("alignment -> 27%", near(s["percent"], 27.0), str(s))
+    check("detail 'aligning words'", s["detail"] == "aligning words", str(s))
+    before = p.snapshot()
+    p.feed("ffmpeg version 6.0 somewhere in the log")
+    check("unrecognised line leaves state alone", p.snapshot() == before, str(p.snapshot()))
+
+
+# (log line, expected stage, expected percent, expected detail)
+FULL_CONTEXT_LOG = [
+    ("[pipeline] Stage 1: Extracting audio and transcribing ...", 1, 0.0, ""),
+    ("Separating vocals using Demucs (mdx_extra)...", 1, 7.5, "separating vocals"),
+    ("Transcribing audio (Qwen3-ASR + forced aligner) ...", 1, 18.0, "transcribing"),
+    ("  Aligned 42 token(s)", 1, 27.0, "aligning words"),
+    ("Stage 2: Chunking and translating ...", 2, 30.0, ""),
+    ("Building terminology glossary...", 2, 30.0, "building glossary"),
+    ("Building context brief...", 2, 30.0, "building context brief"),
+    ("  translating 6 chunk(s) in 2 context window(s) ...", 2, 30.0, "2 context window(s)"),
+    ("  window [1/2] [1-3] (3 segment(s), 120 chars) ...", 2, 37.5, "window 1/2"),
+    ("  window [2/2] [4-6] (3 segment(s), 110 chars) ...", 2, 45.0, "window 2/2"),
+    ("  [1/6] passes QA (embedding 0.91): skipping review", 2, 46.7, "review 1/6"),
+    ("  [2/6] reviewing translation ...", 2, 48.3, "review 2/6"),
+    ("  [6/6] QA check (back-translation)...", 2, 55.0, "review 6/6"),
+    ("Split into 6 dubbing unit(s)", 2, 55.0, "6 dubbing unit(s)"),
+    ("Stage 3: Synthesizing translated speech ...", 3, 55.0, ""),
+    ("Synthesizing 6 chunk(s) (tempo-match, Qwen3-TTS, custom voice) ...", 3, 55.0, "synthesizing"),
+    ("  [1/6] synthesizing (unit 0, 4.2s) ...", 3, 57.6, "synthesizing 1/6"),
+    ("  [6/6] synthesizing (unit 5, 3.1s) ...", 3, 70.8, "synthesizing 6/6"),
+    ("Speech QA round 1/2: ...", 3, 70.8, "speech QA round 1/2"),
+    ("  [chunk 1/6] transcribing ...", 3, 74.0, "verifying 1/6"),
+    ("  [chunk 6/6] round-trip similarity: 0.87", 3, 90.0, "verifying 6/6"),
+    ("Stage 4: Assembling final track ...", 4, 90.0, ""),
+    ("Track QA round 1/1: ...", 4, 90.0, "track QA round 1/1"),
+    ("  [chunk 1/2] transcribing ...", 4, 95.0, "track QA 1/2"),
+    ("Final-track verification: ...", 4, 95.0, "verifying final track"),
+    ("Done.", 4, 100.0, "done"),
+]
+
+
+def test_full_context_log() -> None:
+    print("full-context log sequence:")
+    p = app._PipelineProgress()
+    percents: list[float] = []
+    for line, stage, pct, detail in FULL_CONTEXT_LOG:
+        p.feed(line)
+        s = p.snapshot()
+        percents.append(s["percent"])
+        check(f"{line.strip()[:46]!r} -> stage {stage}, {pct}%, {detail!r}",
+              s["stage"] == stage and near(s["percent"], pct) and s["detail"] == detail,
+              str(s))
+    check("percent never decreases across the run",
+          all(b >= a for a, b in zip(percents, percents[1:])), str(percents))
+
+
+def test_legacy_per_chunk_log() -> None:
+    print("legacy per-chunk translation log:")
+    p = app._PipelineProgress()
+    p.feed("Stage 2: Chunking and translating ...")
+    p.feed("  [1/3] translating (50 chars) ...")
+    s = p.snapshot()
+    check("[1/3] translating -> 35%, detail 'chunk 1/3'",
+          near(s["percent"], 35.0) and s["detail"] == "chunk 1/3", str(s))
+    p.feed("  [3/3] translating (48 chars) ...")
+    s = p.snapshot()
+    check("[3/3] translating -> 45%", near(s["percent"], 45.0), str(s))
+    p.feed("  [1/3] passes QA (embedding 0.8): skipping review")
+    s = p.snapshot()
+    check("review [1/3] -> 48.3%, detail 'review 1/3'",
+          near(s["percent"], 48.3) and s["detail"] == "review 1/3", str(s))
+
+
+def test_percent_is_monotonic_across_qa_rounds() -> None:
+    print("high-water mark across QA rounds:")
+    p = app._PipelineProgress()
+    p.feed("Stage 3: Synthesizing translated speech ...")
+    p.feed("  [chunk 4/6] round-trip similarity: 0.9")
+    high = p.snapshot()["percent"]
+    check("verifying 4/6 -> 83.6%", near(high, 83.6), str(high))
+    p.feed("Speech QA round 2/2: ...")
+    p.feed("  [chunk 1/6] transcribing ...")
+    s = p.snapshot()
+    check("second round restart does not move the bar back",
+          near(s["percent"], high), str(s))
+    check("detail reflects the current chunk", s["detail"] == "verifying 1/6", str(s))
+
+
+def test_unrecognised_lines_are_ignored() -> None:
+    print("unrecognised lines:")
+    p = app._PipelineProgress()
+    p.feed("Stage 2: Chunking and translating ...")
+    p.feed("  translating 2 chunk(s) in 1 context window(s) ...")
+    before = p.snapshot()
+    for line in ["", "ffmpeg version 6.0", "  demucs noise", "Some random text"]:
+        p.feed(line)
+    check("state unchanged by noise", p.snapshot() == before, str(p.snapshot()))
+
+
+# -- UI ----------------------------------------------------------------------
+
+def test_index_serves_progress_bar() -> None:
+    print("status page markup:")
+    client = app.app.test_client()
+    r = client.get("/")
+    check("GET / returns 200", r.status_code == 200, str(r.status_code))
+    html = r.get_data(as_text=True)
+    for marker in ['id="job-progress"', 'id="job-progress-bar"',
+                   'id="job-progress-text"', 'id="job-progress-detail"',
+                   'function renderProgress']:
+        check(f"page contains {marker}", marker in html)
+    check("poll() feeds renderProgress from /status", "renderProgress(data.status" in html)
+    check("done branch forces 100%", "renderProgress({ percent: 100" in html)
+    check("new job resets the bar", "renderProgress(null)" in html)
+
+
+def main() -> int:
+    test_initial_state()
+    test_stage_bands()
+    test_stage1_milestones()
+    test_full_context_log()
+    test_legacy_per_chunk_log()
+    test_percent_is_monotonic_across_qa_rounds()
+    test_unrecognised_lines_are_ignored()
+    test_index_serves_progress_bar()
+    print()
+    if FAILURES:
+        print(f"{len(FAILURES)} check(s) FAILED: {FAILURES}")
+        return 1
+    print("All UI-progress checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
