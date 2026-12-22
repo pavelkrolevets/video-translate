@@ -361,7 +361,8 @@ def step_track_qa(
                 f"{FINAL_QA_MAX_ATTEMPTS} rounds — using best effort", verbose)
             break
 
-        # 3) Re-translate failing units (no longer than now), re-synthesize, rebuild.
+        # 3) Re-translate failing units, re-synthesize, rebuild. A retry that would
+        #    outgrow the fitted line is rejected - length is placement's job.
         log(f"Track QA round {attempt}: {len(failed)} unit(s) failed, "
             f"re-translating with feedback ...", verbose)
         trans_model, trans_tok = _load_translation_model(translate_model_path, device, dtype, verbose)
@@ -372,7 +373,7 @@ def step_track_qa(
         try:
             for i in failed:
                 messages = _retry_translation_messages(source_chunks[i], source_lang, target_lang,
-                                                       heard_text[i], brief, max_chars=len(translated[i]))
+                                                       heard_text[i], brief)
                 retry = (_generate(trans_model, trans_tok, messages, device,
                                    DEFAULT_MAX_NEW_TOKENS_TRANSLATE) or "").strip()
                 if retry and retry != translated[i].strip() and len(retry) > 1.1 * len(translated[i]):

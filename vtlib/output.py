@@ -61,7 +61,10 @@ def step_write_translated(translated: list[str], chunk_ranges: list[tuple[float,
         if not text.strip():
             continue
         start, end = chunk_ranges[i] if i < len(chunk_ranges) else (0.0, 0.0)
-        entry = {"text": text, "start_time": start, "end_time": end}
+        # `id` is the unit's position in the kept order - the same index the dubcache
+        # manifest uses - so an edited sidecar entry can be mapped back to its cached
+        # audio by update mode. Empty units are skipped, so ids may be non-contiguous.
+        entry = {"id": i, "text": text, "start_time": start, "end_time": end}
         if extra and i < len(extra) and extra[i]:
             entry.update(extra[i])
         entries.append(entry)

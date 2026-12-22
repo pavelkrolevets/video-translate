@@ -89,7 +89,10 @@ from vtlib.track import place_dub_units, _read_mono
 from vtlib.text import _chars_per_second
 from vtlib.units import restore_punctuation, repair_word_timings, build_dub_units
 from vtlib.output import step_write_unit_subtitles
-from vtlib.config import PLACEMENT_GAP
+from vtlib.cache import write_dub_cache, unit_cache_refs
+from vtlib.config import PLACEMENT_GAP, FAST_PACE_INSTRUCT, QUESTION_INSTRUCT
+from vtlib.tts import synthesize_units
+from vtlib.update import plan_update, assemble_update_audios, UpdateError
 
 
 def device_and_dtype(prefer: str = "auto"):
@@ -146,8 +149,29 @@ def parse_args():
                         "leaving the input file untouched)")
     p.add_argument("--in-place", action="store_true",
                    help="Replace the input file with the muxed result (it is NOT modified by default)")
+    p.add_argument("--update", action="store_true",
+                   help="Rebuild an existing dub from an edited .translated.json sidecar, reusing "
+                        "the <output stem>.dubcache/ cache: only units whose text or voice changed "
+                        "are re-synthesized (ASR, translation, diarization and Demucs are skipped)")
+    p.add_argument("--update-sidecar", type=Path, default=None, metavar="FILE",
+                   help="Sidecar to read in --update mode (default: <output stem>.translated.json "
+                        "next to the output)")
+    p.add_argument("--update-qa", action="store_true",
+                   help="With --update: run the QA gates on the rebuild - the speech-QA loop "
+                        "(slot fitting + ASR round-trip verification, re-translating misheard "
+                        "units) on the re-synthesized units, and the final-track verification "
+                        "report merged into the quality sidecar. Suppressed by --no-qa")
+    p.add_argument("--allow-reseparate", action="store_true",
+                   help="With --update: regenerate the cached Demucs stems from the input when "
+                        "the cache is missing them (or when the manifest says the run was "
+                        "separated but the background stem is gone), instead of failing; the "
+                        "regenerated stems repair the cache for future updates")
     p.add_argument("--keep-temp", action="store_true",
                    help="Keep the temp directory (do not delete on exit)")
+    p.add_argument("--no-unit-cache", action="store_true",
+                   help="Do not write the per-run dubbing cache (<output stem>.dubcache/: "
+                        "per-unit audio + stems + a manifest with content hashes) that --update "
+                        "reuses to re-render only the units whose editable fields changed")
     p.add_argument("--no-qa", action="store_true",
                    help="Skip the QA gates (back-translation verification, the ASR "
                         "round-trip checks of the synthesized audio, and the final "
@@ -231,6 +255,10 @@ def parse_args():
         p.error("--max-tempo-shift must be >= 0")
     if args.max_tempo_shift > 1.0:
         p.error("--max-tempo-shift must be <= 1.0 (100% tempo shift is never useful)")
+    if args.update_qa and not args.update:
+        p.error("--update-qa applies to --update mode only")
+    if args.allow_reseparate and not args.update:
+        p.error("--allow-reseparate applies to --update mode only")
     return args
 
 
@@ -272,8 +300,220 @@ def _assign_voices_to_units(units, speaker_segments: list[tuple[float, float, st
     return out
 
 
+def run_update(args) -> int:
+    """Rebuild a dubbed video from an edited sidecar + dubcache, re-synthesizing only
+    the units whose text or voice changed.
+
+    This is the incremental counterpart of a normal run: ASR, translation,
+    diarization and Demucs are skipped. The cached vocal/background stems and the
+    per-unit audio of unchanged units are reused; only edited/new units go through
+    TTS again. The rebuilt track is then mixed, loudness-normalized, muxed and its
+    sidecars rewritten - the same stage-4 tail as a normal run, fed from the cache.
+    A pure slot-timing or deletion edit needs no TTS at all. --allow-reseparate
+    regenerates missing cached stems with Demucs; --update-qa runs the QA gates on
+    the rebuild (speech QA on the re-synthesized units + final-track verification).
+    """
+    verbose = args.verbose
+    _silence_noisy_loggers()
+
+    input_path: Path = args.input.resolve()
+    if not input_path.exists():
+        print(f"ERROR: input file not found: {input_path}", file=sys.stderr)
+        return 2
+    if not shutil.which("ffmpeg"):
+        print("ERROR: ffmpeg not found on PATH", file=sys.stderr)
+        return 2
+
+    # Resolve the output with the same rules as a normal run.
+    if args.output:
+        output_path = args.output.expanduser()
+        if not output_path.is_absolute():
+            output_path = (input_path.parent / output_path).resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+    elif args.in_place:
+        output_path = input_path
+    else:
+        output_path = input_path.with_name(input_path.stem + ".translated.mkv")
+
+    sidecar_path = (args.update_sidecar.expanduser().resolve() if args.update_sidecar
+                    else output_path.parent / (output_path.stem + ".translated.json"))
+    cache_dir = output_path.parent / (output_path.stem + ".dubcache")
+
+    # Fail fast on a missing/incomplete cache, before any model or device work.
+    try:
+        plan = plan_update(sidecar_path, cache_dir)
+    except UpdateError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    if not plan["units"]:
+        print("ERROR: update plan is empty - every unit was deleted from the sidecar",
+              file=sys.stderr)
+        return 2
+
+    log(f"Update: {len(plan['units'])} unit(s), {len(plan['resynth'])} to re-synthesize, "
+        f"{len(plan['deleted'])} deleted", verbose)
+
+    try:
+        device, dtype = device_and_dtype(args.device)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    # The original run's Demucs stems, cached next to the output.
+    vocals_path = cache_dir / "vocals.wav"
+    if not vocals_path.exists():
+        print(f"ERROR: cached vocal stem missing: {vocals_path} - re-run the pipeline "
+              "once (without --no-unit-cache) to build the cache", file=sys.stderr)
+        return 2
+    background_path = cache_dir / "background.wav"
+    if not background_path.exists():
+        # Separation was off (or the stem is absent): mix the dub over the voice only.
+        background_path = None
+        log("  No cached background stem; dubbing over the vocal stem only", verbose)
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="qwen3_asr_upd_"))
+    log(f"Temp dir: {temp_dir}", verbose)
+    try:
+        is_clone = str(args.speaker).strip().lower() == "clone"
+        ref_audio = str(vocals_path) if is_clone else None
+
+        # Only load TTS when something actually changed; a slot-timing or deletion
+        # edit reuses every cached clip and needs no model at all.
+        tts_model = None
+        if plan["resynth"]:
+            log(f"  Loading TTS model for {len(plan['resynth'])} edited unit(s) ...", verbose)
+            tts_model = _load_tts_model(TTS_MODEL_PATH, BASE_TTS_MODEL_PATH, args.speaker,
+                                        device, dtype, verbose)
+            if tts_model is None:
+                print("ERROR: TTS model failed to load", file=sys.stderr)
+                return 2
+
+        def synthesize(resynth_units):
+            """Re-synthesize the edited units, matching the original run's delivery."""
+            if tts_model is None:
+                raise UpdateError("TTS model unavailable but units need re-synthesis")
+            texts = [u["text"] for u in resynth_units]
+            speakers = [u["speaker"] for u in resynth_units]
+            instructs = []
+            for u in resynth_units:
+                rec = u.get("record") or {}
+                src = rec.get("source", "")
+                if rec.get("fast"):
+                    instructs.append(FAST_PACE_INSTRUCT)
+                elif src.rstrip().endswith(("?", "\uff1f")):
+                    instructs.append(QUESTION_INSTRUCT)
+                else:
+                    instructs.append("")
+            phrase_timings: list = [None] * len(texts)
+            results = synthesize_units(tts_model, texts, args.speaker, args.language,
+                                       ref_audio=ref_audio, instructs=instructs,
+                                       phrase_level=not args.no_phrase_level,
+                                       verbose=verbose,
+                                       speakers=None if is_clone else speakers,
+                                       phrase_timings=phrase_timings)
+            for u, pt, res in zip(resynth_units, phrase_timings, results):
+                if res is None:
+                    raise UpdateError(f"TTS synthesis failed for unit {u['id']}")
+                u["_phrases"] = pt
+            return list(results)
+
+        total_duration = max(probe_duration(input_path), plan["units"][-1]["slot"][1])
+        try:
+            (chunk_audios, translated, unit_starts, unit_ends,
+             unit_next) = assemble_update_audios(plan, cache_dir, synthesize,
+                                                 total_duration=total_duration)
+        except UpdateError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
+        del tts_model
+        _free_model()
+
+        # Place the units on the timeline exactly as a normal run does (tempo match
+        # on by default; a unit never overwrites another).
+        full_wav, sr, placements = place_dub_units(
+            chunk_audios, unit_starts, unit_ends, unit_next, total_duration, verbose,
+            tempo_match=not args.no_tempo_match, max_tempo_shift=args.max_tempo_shift)
+
+        full_wav, dub_wav, bed_wav = mix_dub_over_original(
+            full_wav, sr, vocals_path, background_path,
+            voice_volume=max(0.0, args.original_volume) / 100.0,
+            work_dir=temp_dir, verbose=verbose,
+            duck_depth=0.0 if args.no_duck else ORIGINAL_DUCK_DEPTH)
+        del dub_wav, bed_wav
+
+        translated_wav = temp_dir / "translated.wav"
+        step_write_audio(full_wav, sr, translated_wav, verbose, subtype="FLOAT")
+
+        # Loudness-normalize to the original soundtrack (EBU R128); --target-lufs
+        # overrides. The input video stands in for the original soundtrack's loudness.
+        target_lufs = args.target_lufs
+        if target_lufs is None:
+            measured = _measure_loudness(input_path)
+            if measured and "input_i" in measured:
+                target_lufs = float(measured["input_i"])
+        if target_lufs is None:
+            measured_mix = _measure_loudness(translated_wav)
+            if measured_mix and "input_i" in measured_mix:
+                target_lufs = float(measured_mix["input_i"])
+        if target_lufs is not None:
+            normalize_loudness(translated_wav, target_lufs, sr, verbose)
+
+        final_wav, final_sr = sf.read(str(translated_wav), dtype="float32", always_2d=False)
+        quality_metrics = measure_audio_quality(np.asarray(final_wav, dtype=np.float32),
+                                                final_sr, verbose)
+        del final_wav
+        quality_path = output_path.parent / (output_path.stem + ".quality.json")
+        quality_path.write_text(json.dumps(quality_metrics, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+        log(f"  Audio quality: peak={quality_metrics['peak_dbfs']:.1f} dBFS, "
+            f"RMS={quality_metrics['rms_dbfs']:.1f} dBFS", verbose)
+
+        # Rewrite the translated sidecar + subtitles to match the rebuilt track. The
+        # sidecar's start/end stay the source slot so a later --update can diff it.
+        chunk_ranges = [tuple(u["slot"]) for u in plan["units"]]
+        unit_info = []
+        for k, u in enumerate(plan["units"]):
+            rec = u.get("record") or {}
+            p = placements[k]
+            unit_info.append({
+                "source": rec.get("source", ""), "words": rec.get("words", [-1, -1]),
+                "dub_start": round(p["start"], 3), "dub_end": round(p["end"], 3),
+                "speed": round(p["speed"], 3), "natural_s": round(p["natural"], 3),
+                "drift_s": round(p["drift"], 3), "fast_pace": bool(rec.get("fast", False)),
+                "condensed": int(rec.get("condensed", 0)),
+                "translation_qa_failed": False, "terminology": [],
+                "speaker": u["speaker"], "translation_mode": "update",
+                **unit_cache_refs(k, u["text"], u["speaker"], u["slot"], None),
+            })
+        step_write_translated(translated, chunk_ranges, output_path, args.language,
+                              verbose, extra=unit_info)
+
+        subtitle_path = None
+        if not args.no_subtitles:
+            phrase_timings = [u.get("_phrases") or (u.get("record") or {}).get("phrases")
+                              for u in plan["units"]]
+            subtitle_path = step_write_unit_subtitles(
+                translated, [(p["start"], p["end"]) for p in placements],
+                output_path, args.language, verbose, phrase_timings=phrase_timings)
+
+        source_language = (plan.get("manifest") or {}).get("source_language", "und")
+        step_mux(input_path, translated_wav, output_path, temp_dir, source_language,
+                 args.language, verbose, subtitle_path)
+
+        log("Done.", verbose)
+        return 0
+    finally:
+        if args.keep_temp:
+            log(f"Keeping temp dir: {temp_dir}", verbose)
+        else:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            log("Temp dir removed.", verbose)
+
+
 def main() -> int:
     args = parse_args()
+    if args.update:
+        return run_update(args)
     verbose = args.verbose
     _silence_noisy_loggers()
 
@@ -606,6 +846,29 @@ def main() -> int:
                 dub_wav, sr, translated, placements,
                 (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose)
 
+        # Persist the per-run dubbing cache (per-unit dub audio + vocal/accompaniment
+        # stems + a manifest with content hashes over each unit's editable fields) so a
+        # later `--update` can re-synthesize only the units that changed instead of
+        # redoing ASR / translation / diarization / Demucs / TTS for the whole video.
+        # Best-effort: a cache failure must never fail an otherwise good run.
+        # `dubcache_rel` gates the sidecar's `audio` pointer below, so it is set only
+        # when the cache actually exists (never a dangling pointer).
+        dubcache_rel = None
+        if not args.no_unit_cache:
+            try:
+                if write_dub_cache(
+                        output_path.parent / (output_path.stem + ".dubcache"),
+                        units=units, translated=translated, chunk_audios=chunk_audios,
+                        placements=placements, unit_meta=unit_meta, slots=slots,
+                        chunk_ranges=chunk_ranges, unit_speakers=unit_speakers,
+                        speaker=args.speaker, vocals_path=audio_path,
+                        background_path=background_path, source_language=source_language,
+                        target_language=args.language, total_duration=total_duration,
+                        verbose=verbose) is not None:
+                    dubcache_rel = f"{output_path.stem}.dubcache"
+            except Exception as e:  # noqa: BLE001
+                log(f"  WARNING: dub cache write failed ({e}); continuing without it", verbose)
+
         if args.keep_temp:
             # Stems for inspection / tests/eval_speech_rate.py --temp-dir (same scale as the mix).
             step_write_audio(dub_wav, sr, temp_dir / "dub.wav", False, subtype="FLOAT")
@@ -677,17 +940,25 @@ def main() -> int:
                     term_by_chunk.setdefault(int(head.split()[1]), []).append(flag.split(":", 1)[1].strip())
                 except (ValueError, IndexError):
                     pass
-        unit_info = [{
-            "source": u.text, "words": [u.first, u.last],
-            "dub_start": round(p["start"], 3), "dub_end": round(p["end"], 3),
-            "speed": round(p["speed"], 3), "natural_s": round(p["natural"], 3),
-            "drift_s": round(p["drift"], 3), "fast_pace": bool(m and m.get("fast")),
-            "condensed": int(m.get("condensed", 0)) if m else 0,
-            "translation_qa_failed": orig_i in qa_failed_set,
-            "terminology": term_by_chunk.get(orig_i, []),
-            "speaker": unit_speakers[k] if unit_speakers and k < len(unit_speakers) else args.speaker,
-            "translation_mode": translate_info.get("mode", ""),
-        } for k, (orig_i, u, p, m) in enumerate(zip(kept_idx, units, placements, unit_meta))]
+        unit_info = []
+        for k, (orig_i, u, p, m) in enumerate(zip(kept_idx, units, placements, unit_meta)):
+            spk = unit_speakers[k] if unit_speakers and k < len(unit_speakers) else args.speaker
+            slot = chunk_ranges[k] if k < len(chunk_ranges) else (0.0, 0.0)
+            unit_info.append({
+                "source": u.text, "words": [u.first, u.last],
+                "dub_start": round(p["start"], 3), "dub_end": round(p["end"], 3),
+                "speed": round(p["speed"], 3), "natural_s": round(p["natural"], 3),
+                "drift_s": round(p["drift"], 3), "fast_pace": bool(m and m.get("fast")),
+                "condensed": int(m.get("condensed", 0)) if m else 0,
+                "translation_qa_failed": orig_i in qa_failed_set,
+                "terminology": term_by_chunk.get(orig_i, []),
+                "speaker": spk,
+                "translation_mode": translate_info.get("mode", ""),
+                # Identity block mirroring the dubcache manifest: content hashes over
+                # the editable fields plus (when cached) a pointer at the unit's audio,
+                # so update mode can map an edited sidecar entry back to its cached unit.
+                **unit_cache_refs(k, translated[k], spk, slot, dubcache_rel),
+            })
         step_write_translated(translated, chunk_ranges, output_path, args.language, verbose,
                               extra=unit_info)
         

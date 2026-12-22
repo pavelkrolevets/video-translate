@@ -103,6 +103,10 @@ Options:
 --output PATH        Output MKV path (default: <input stem>.translated.mkv next to the input)
 --in-place           Replace the input file with the result (off by default; the input is not modified)
 --keep-temp          Keep the temp directory (do not delete on exit)
+--no-unit-cache    Do not write the per-run dubbing cache (<output stem>.dubcache/:
+                   per-unit dub audio, separated stems, and a manifest with content
+                   hashes over each unit's editable fields). The cache lets a later
+                   re-render reuse unchanged units instead of redoing the whole video.
 --no-full-context  Translate chunk by chunk (legacy path) instead of translating the whole
                    transcript in context windows and splitting it back per chunk
 --no-phrase-level  Disable phrase-level synthesis (synthesize each chunk as one block)

@@ -189,6 +189,32 @@ if [ -f "tests/test_translation_fit.py" ]; then
   echo
 fi
 
+# --- Dub-cache unit tests (model-free: manifest building, per-unit audio +
+# stem round-trip, and the edit->hash diff that --update relies on). No GPU.
+if [ -f "tests/test_dub_cache.py" ]; then
+  echo "Running dub-cache unit tests..."
+  if "$PY" tests/test_dub_cache.py; then
+    echo "Dub-cache unit tests passed."
+  else
+    echo "Dub-cache unit tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
+# --- Update-plan unit tests (model-free: the --update classifier that diffs an
+# edited sidecar against the manifest and decides reuse / resynth / delete). No GPU.
+if [ -f "tests/test_update_plan.py" ]; then
+  echo "Running update-plan unit tests..."
+  if "$PY" tests/test_update_plan.py; then
+    echo "Update-plan unit tests passed."
+  else
+    echo "Update-plan unit tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
 # --- Full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux) ---
 if [ -f "tests/test_full_pipeline.py" ]; then
   echo "Running full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux)..."
