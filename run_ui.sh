@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Start the Qwen3 Voice Translator web UI.
+# Start the Auto-video-dub web UI.
 # Opens the UI in your default browser at http://127.0.0.1:5000/
 #
 set -euo pipefail
@@ -28,7 +28,7 @@ fi
 
 URL="http://127.0.0.1:5000/"
 
-echo "Starting Qwen3 Voice Translator UI ..."
+echo "Starting Auto-video-dub UI ..."
 echo "  UI:  $URL"
 echo "  Press Ctrl+C to stop."
 echo

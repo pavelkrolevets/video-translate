@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Stop the Qwen3 Voice Translator web UI if it is running.
+# Stop the Auto-video-dub web UI if it is running.
 # Kills the process that serves http://127.0.0.1:5000/ (or the project's
 # app.py if it was started differently), then exits.
 #
@@ -35,11 +35,11 @@ if [ "${#PIDS[@]}" -gt 0 ]; then
 fi
 
 if [ "${#PIDS[@]}" -eq 0 ]; then
-  echo "The Qwen3 Voice Translator UI is not running."
+  echo "The Auto-video-dub UI is not running."
   exit 0
 fi
 
-echo "Stopping Qwen3 Voice Translator UI ..."
+echo "Stopping Auto-video-dub UI ..."
 for pid in "${PIDS[@]}"; do
   # Only kill processes that actually look like our app (avoid clobbering an
   # unrelated process that happens to own the port).

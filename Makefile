@@ -1,4 +1,4 @@
-# Qwen3 Voice Translator — Flask web UI
+# Auto-video-dub — Flask web UI
 #
 # The UI is served by app.py (Flask) on http://127.0.0.1:5000/.
 # run_ui.sh is a thin wrapper that starts the same server and opens a browser.
@@ -75,7 +75,7 @@ cleanup:
 
 # Help
 help:
-	@echo "Qwen3 Voice Translator — Makefile"
+	@echo "Auto-video-dub — Makefile"
 	@echo ""
 	@echo "Targets:"
 	@echo "  install        Create .venv and install Python dependencies"
