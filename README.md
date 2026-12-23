@@ -148,7 +148,8 @@ Speech & mix
 --no-phrase-level    Synthesize each chunk as one block
 --no-tempo-match     Play every unit at natural speed (default: tempo-match to source pacing)
 --max-tempo-shift F  Max speed-up to fit a slot, as a fraction (default: 0.30 = 30%;
-                     a unit shorter than its slot is never slowed down)
+                     a unit shorter than its slot is never slowed down; up to 4.0 = 5x
+                     for very fast source speech, at some cost to naturalness)
 --calibrate-tts-rate Measure the speaker's real chars/sec on a probe line before translating
                      and use it for slot capacities (adds one model load/synthesis cycle)
 --per-speaker-voices Assign a different TTS voice to each diarized speaker (named-speaker

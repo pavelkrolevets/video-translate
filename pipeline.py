@@ -245,7 +245,9 @@ def parse_args():
                    help=f"Max speed-up of a dub unit to fit its time slot, as a fraction of "
                         f"natural speed (0.30 = at most 30%% faster; a unit shorter than its "
                         f"slot is never slowed down - the silence in the slot is the pause; "
-                        f"default: {TEMPO_MAX_SHIFT})")
+                        f"default: {TEMPO_MAX_SHIFT}). Raise it (up to 4.0 = 5x) to match very "
+                        f"fast source speech; large shifts stay intelligible but sound less "
+                        f"natural.")
     p.add_argument("--speaker", type=str, default=DEFAULT_SPEAKER,
                    help=f"TTS speaker (default: {DEFAULT_SPEAKER}). Use 'Clone' to clone the voice "
                         "tone from the original track (requires the Base model).")
@@ -312,8 +314,8 @@ def parse_args():
     args.verbose = not args.quiet
     if args.max_tempo_shift < 0:
         p.error("--max-tempo-shift must be >= 0")
-    if args.max_tempo_shift > 1.0:
-        p.error("--max-tempo-shift must be <= 1.0 (100% tempo shift is never useful)")
+    if args.max_tempo_shift > 4.0:
+        p.error("--max-tempo-shift must be <= 4.0 (400% tempo shift is never useful)")
     if args.update_qa and not args.update:
         p.error("--update-qa applies to --update mode only")
     if args.update and args.full:

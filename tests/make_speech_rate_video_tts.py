@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Generate a 1-minute speech-rate test video (3 tiers) with Qwen3-TTS.
+"""Generate a speech-rate test video (4 tiers, ~1:12) with Qwen3-TTS.
 
-Three tiers of continuous English narration (one topic, one voice) whose pace
-rises from ~110 wpm through ~150 to ~200 wpm, ~18-20 s each. Speech is
+Four tiers of continuous English narration (one topic, one voice) whose pace
+rises from ~110 wpm through ~150 and ~200 to ~500 wpm. Speech is
 synthesized with the project's Qwen3-TTS CustomVoice model, so the source text
 is known exactly and the voice is natural speech (unlike the old `say`-based
 ramp). The TTS model has no speed parameter and its natural pace varies widely
 between samples of the same text, so each tier synthesizes several takes
 (--takes) and keeps the one closest to its target wpm; the residual is
-time-stretched (pitch-preserved, librosa phase vocoder), clamped so the audio
-stays natural. The slow tier uses a slow-pace instruct, the fast tier the
-repo's fast-pace instruct.
+time-stretched (pitch-preserved, librosa phase vocoder), clamped to
+MAX_STRETCH. The slow tier uses a slow-pace instruct, the fast and blazing
+tiers the repo's fast-pace instruct; the blazing tier is intentionally
+stretched far past natural pace (Qwen3-TTS tops out around ~200 wpm) so the
+fixture exercises very fast source speech.
 
 Writes:
   tests/test_speech_rate.mkv          test video (H.264 + AAC 48 kHz stereo, ~1:00)
@@ -57,10 +59,13 @@ WIDTH, HEIGHT = 854, 480
 # delivery is NEUTRAL_INSTRUCT). Qwen3-TTS has no speed parameter and its natural
 # pace varies a lot between samples of the same text, so each tier synthesizes
 # several takes and keeps the one closest to its target wpm; the residual is
-# time-stretched, clamped to MAX_STRETCH so the audio stays natural speech.
+# time-stretched, clamped to MAX_STRETCH. The first three tiers stay close to
+# natural speech; the blazing tier deliberately stretches past it (Qwen3-TTS
+# tops out around ~200 wpm, so 500 wpm needs roughly x2.5-3.5).
 SLOW_INSTRUCT = ("Speak slowly and clearly, in a calm neutral tone, "
                  "pausing gently between phrases.")
-MAX_STRETCH = 1.25      # clamp for the pitch-preserved fit stretch (either way)
+MAX_STRETCH = 3.5       # clamp for the pitch-preserved fit stretch (either way);
+                        # the blazing tier relies on the high end to reach 500 wpm
 TARGET_TIER_RMS_DBFS = -20.0  # per-tier loudness match: raw TTS takes vary widely
 
 TIERS = [
@@ -91,9 +96,22 @@ TIERS = [
             "bright electric bulbs."
         ),
     },
+    {
+        "name": "blazing", "target_wpm": 500, "instruct": FAST_PACE_INSTRUCT,
+        "text": (
+            "Speed is the whole point now. Trains cut the travel time between ports to "
+            "hours. Cables carried warnings faster than any ship. The keepers learned to "
+            "read the telegraph while they trimmed the wicks. Storms still came, but the "
+            "lights never failed. By dawn the channel buoys had shifted, the tugs were "
+            "lined up, and the pilots were already aboard. Nothing waits for anyone on a "
+            "fast coast. You keep the light burning, you keep the rhythm, and the harbor "
+            "keeps its promise. That is the whole job, and it never slows down for "
+            "weather, war, or night."
+        ),
+    },
 ]
 
-TIER_COLORS = [(24, 60, 110), (40, 110, 80), (160, 70, 30)]
+TIER_COLORS = [(24, 60, 110), (40, 110, 80), (160, 70, 30), (140, 40, 110)]
 
 
 def word_count(text: str) -> int:
@@ -106,12 +124,17 @@ def synth_tts(model, text: str, instruct: str, speaker: str) -> np.ndarray:
         text=[text], speaker=[speaker], language=["English"],
         instruct=[instruct], non_streaming_mode=True,
     )
-    if not results:
+    # A glitched MPS generation can come back with an empty result list or a
+    # zero sample rate (the resample below would divide by zero); both are
+    # retryable - build_tier counts them as failed takes.
+    if not results or not sr:
         raise RuntimeError("TTS produced no audio")
     wav = np.asarray(results[0], dtype=np.float32)
     if sr != SR:
         import scipy.signal
         wav = scipy.signal.resample(wav, int(round(len(wav) * SR / sr))).astype(np.float32)
+    if wav.size == 0:
+        raise RuntimeError("TTS produced empty audio")
     return trim_edges(wav, SR)
 
 
@@ -169,15 +192,19 @@ def build_tier(model, tier: dict, speaker: str, takes: int, max_takes: int,
     while attempts < max_takes:
         if attempts >= takes and best is not None and lo <= best[2] <= hi:
             break   # enough takes and one of them can reach the target
-        audio = synth_tts(model, tier["text"], instruct, speaker)
         attempts += 1
+        try:
+            audio = synth_tts(model, tier["text"], instruct, speaker)
+        except Exception as e:  # noqa: BLE001 - transient TTS/MPS glitch: retry the take
+            print(f"  take {attempts}: synthesis failed ({e}); retrying ...")
+            continue
         natural_wpm = words * 60.0 / (len(audio) / SR)
         dist = abs(natural_wpm - target)
         print(f"  take {attempts}: {natural_wpm:5.1f} wpm"
               + ("" if lo <= natural_wpm <= hi else "  (out of stretch reach)"))
         if best is None or dist < best[0]:
             best = (dist, audio, natural_wpm)
-    assert best is not None
+    assert best is not None, f"no usable take for tier {tier['name']!r} in {attempts} attempt(s)"
     _, audio, natural_wpm = best
 
     audio, rate = stretch_to_wpm(audio, words, target)

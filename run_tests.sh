@@ -293,6 +293,20 @@ if [ -f "tests/test_auto_update.py" ]; then
   echo
 fi
 
+# --- Tempo-shift tests (model-free: the --max-tempo-shift CLI ceiling raised to 4.0
+# for very fast source speech, the placement stretch it unlocks past the old x1.30
+# cap, and the widened classify_unit_fit band). No GPU.
+if [ -f "tests/test_tempo_shift.py" ]; then
+  echo "Running tempo-shift tests..."
+  if "$PY" tests/test_tempo_shift.py; then
+    echo "Tempo-shift tests passed."
+  else
+    echo "Tempo-shift tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
 # --- GPU-embedding tests (model-free: the QA embedding model prefers the run's GPU
 # device and falls back to CPU only if it cannot load there; from_pretrained is mocked). No GPU.
 if [ -f "tests/test_gpu_embedding.py" ]; then
