@@ -2,7 +2,7 @@
 """Voice-translate an MKV video.
 
 Pipeline: extract audio -> transcribe (Qwen3-ASR + forced aligner for word-level
-timestamps) -> translate (Qwen3-4B) -> synthesize translated speech (Qwen3-TTS
+timestamps) -> translate (Qwen3-8B) -> synthesize translated speech (Qwen3-TTS
 CustomVoice) -> verify the synthesized audio with an ASR round-trip (re-translate
 with feedback for chunks that don't match) -> place each chunk at its source segment
 timing and mix it over the original soundtrack (dub loudness-matched to the original
@@ -15,10 +15,12 @@ Usage:
     python pipeline.py input.mkv [--output out.mkv] [--in-place] [--keep-temp]
                                   [--chunk-size 1200] [--speaker Uncle_Fu]
                                   [--language Russian] [--quiet]
+    python pipeline.py --folder DIR      # batch: every media file in DIR
 
 By default the result is written to <input stem>.translated.mkv next to the input
 file, which is left untouched. --output picks a different path; --in-place rewrites
-the input file itself instead.
+the input file itself instead. --folder translates every media file in a directory,
+each result landing next to its original.
 """
 
 from __future__ import annotations
@@ -92,7 +94,8 @@ from vtlib.output import step_write_unit_subtitles
 from vtlib.cache import write_dub_cache, unit_cache_refs
 from vtlib.config import PLACEMENT_GAP, FAST_PACE_INSTRUCT, QUESTION_INSTRUCT
 from vtlib.tts import synthesize_units
-from vtlib.update import plan_update, assemble_update_audios, UpdateError, RESYNTH
+from vtlib.update import (plan_update, assemble_update_audios, UpdateError, RESYNTH,
+                          auto_update_decision)
 
 
 def device_and_dtype(prefer: str = "auto"):
@@ -181,7 +184,16 @@ def parse_args():
     p = argparse.ArgumentParser(
         description="Voice-translate an MKV video (ASR -> translate -> TTS -> mux)."
     )
-    p.add_argument("input", type=Path, help="Input MKV video file")
+    p.add_argument("input", type=Path, nargs="?", default=None,
+                   help="Input MKV video file (or use --folder to translate every video in a directory)")
+    p.add_argument("--folder", type=Path, default=None, metavar="DIR",
+                   help="Batch mode: translate every media file in DIR; each result is written "
+                        "next to its original (<stem>.translated.mkv). Cannot be combined with "
+                        "an input file, --output, --in-place or --update")
+    p.add_argument("--resume", action="store_true",
+                   help="With --folder: continue a stopped batch from its checkpoint "
+                        "(.translate_checkpoint.json in the folder), skipping files that are "
+                        "already translated")
     p.add_argument("--output", type=Path, default=None,
                    help="Output MKV path (default: <input stem>.translated.mkv next to the input, "
                         "leaving the input file untouched)")
@@ -190,7 +202,12 @@ def parse_args():
     p.add_argument("--update", action="store_true",
                    help="Rebuild an existing dub from an edited .translated.json sidecar, reusing "
                         "the <output stem>.dubcache/ cache: only units whose text or voice changed "
-                        "are re-synthesized (ASR, translation, diarization and Demucs are skipped)")
+                        "are re-synthesized (ASR, translation, diarization and Demucs are skipped). "
+                        "A repeat run picks this automatically when the previous sidecar + cache "
+                        "still match; --full forces a full re-render instead")
+    p.add_argument("--full", action="store_true",
+                   help="Force a full re-render even when a previous run left a sidecar + dub "
+                        "cache that an incremental update could reuse")
     p.add_argument("--update-sidecar", type=Path, default=None, metavar="FILE",
                    help="Sidecar to read in --update mode (default: <output stem>.translated.json "
                         "next to the output)")
@@ -299,6 +316,8 @@ def parse_args():
         p.error("--max-tempo-shift must be <= 1.0 (100% tempo shift is never useful)")
     if args.update_qa and not args.update:
         p.error("--update-qa applies to --update mode only")
+    if args.update and args.full:
+        p.error("--update and --full are mutually exclusive")
     if args.allow_reseparate and not args.update:
         p.error("--allow-reseparate applies to --update mode only")
     if args.source_language:
@@ -306,6 +325,19 @@ def parse_args():
             args.source_language = normalize_source_language(args.source_language)
         except ValueError as e:
             p.error(str(e))
+    if args.folder is not None and args.input is not None:
+        p.error("provide either an input file or --folder, not both")
+    if args.input is None and args.folder is None:
+        p.error("provide an input file or --folder DIR")
+    if args.resume and args.folder is None:
+        p.error("--resume applies to --folder mode only")
+    if args.folder is not None:
+        if args.output is not None:
+            p.error("--output cannot be combined with --folder (each result goes next to its original)")
+        if args.in_place:
+            p.error("--in-place cannot be combined with --folder")
+        if args.update or args.update_sidecar is not None:
+            p.error("--update cannot be combined with --folder")
     return args
 
 
@@ -347,6 +379,29 @@ def _assign_voices_to_units(units, speaker_segments: list[tuple[float, float, st
     return out
 
 
+def _resolve_run_paths(args, input_path: Path) -> tuple[Path, Path, Path]:
+    """Resolve (output, sidecar, dub cache) paths with the run's rules.
+
+    Shared by run_one, run_update and the automatic update check so all three
+    agree on where a run's artifacts live. Does not create directories.
+    """
+    if args.output:
+        output_path = args.output.expanduser()
+        if not output_path.is_absolute():
+            # Relative --output resolves against the input file's directory.
+            output_path = (input_path.parent / output_path).resolve()
+    elif args.in_place:
+        output_path = input_path
+    else:
+        # Default: write next to the input, leaving the input file untouched.
+        output_path = input_path.with_name(input_path.stem + ".translated.mkv")
+
+    sidecar_path = (args.update_sidecar.expanduser().resolve() if args.update_sidecar
+                    else output_path.parent / (output_path.stem + ".translated.json"))
+    cache_dir = output_path.parent / (output_path.stem + ".dubcache")
+    return output_path, sidecar_path, cache_dir
+
+
 def run_update(args) -> int:
     """Rebuild a dubbed video from an edited sidecar + dubcache, re-synthesizing only
     the units whose text or voice changed.
@@ -371,20 +426,10 @@ def run_update(args) -> int:
         print("ERROR: ffmpeg not found on PATH", file=sys.stderr)
         return 2
 
-    # Resolve the output with the same rules as a normal run.
+    # Resolve the output/sidecar/cache with the same rules as a normal run.
+    output_path, sidecar_path, cache_dir = _resolve_run_paths(args, input_path)
     if args.output:
-        output_path = args.output.expanduser()
-        if not output_path.is_absolute():
-            output_path = (input_path.parent / output_path).resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
-    elif args.in_place:
-        output_path = input_path
-    else:
-        output_path = input_path.with_name(input_path.stem + ".translated.mkv")
-
-    sidecar_path = (args.update_sidecar.expanduser().resolve() if args.update_sidecar
-                    else output_path.parent / (output_path.stem + ".translated.json"))
-    cache_dir = output_path.parent / (output_path.stem + ".dubcache")
 
     # Fail fast on a missing/incomplete cache, before any model or device work.
     try:
@@ -661,10 +706,151 @@ def run_update(args) -> int:
             log("Temp dir removed.", verbose)
 
 
+# Media extensions accepted in --folder batch mode (mirrors ALLOWED_UPLOAD_EXTENSIONS
+# in app.py; the pipeline extracts audio via ffmpeg, so audio files work too).
+MEDIA_EXTENSIONS = {
+    ".mkv", ".mp4", ".mov", ".avi", ".webm", ".ts", ".mts", ".m2ts", ".wmv", ".flv",
+    ".m4a", ".mka", ".wav", ".mp3", ".flac", ".ogg", ".oga", ".opus", ".wma", ".aac",
+    ".mpg", ".mpeg", ".3gp",
+}
+
+
+def collect_media_files(folder: Path) -> list[Path]:
+    """Media files directly inside `folder`, sorted by name.
+
+    Previous batch outputs (<stem>.translated.mkv) are skipped so re-running the
+    batch never re-translates its own results. Subdirectories are not scanned.
+    """
+    files = []
+    for p in sorted(folder.iterdir()):
+        if not p.is_file() or p.suffix.lower() not in MEDIA_EXTENSIONS:
+            continue
+        if p.name.endswith(".translated.mkv"):
+            continue
+        files.append(p)
+    return files
+
+
+# Batch checkpoint: written inside the --folder directory after every completed
+# file, so a stopped batch (the process is killed; nothing runs in-process) can
+# be continued with --resume. Removed when a batch finishes with no failures.
+CHECKPOINT_NAME = ".translate_checkpoint.json"
+CHECKPOINT_VERSION = 1
+
+
+def _batch_options_fingerprint(args) -> dict:
+    """The run options that shape the dubbed audio, recorded in the checkpoint so
+    --resume refuses to mix results produced with different settings."""
+    return {
+        "speaker": str(args.speaker),
+        "language": str(args.language),
+        "source_language": args.source_language,
+        "demucs_model": args.demucs_model,
+        "no_diarize": bool(args.no_diarize),
+        "original_volume": float(args.original_volume),
+    }
+
+
+def _write_checkpoint(path: Path, folder: Path, args, completed: list[str]) -> None:
+    path.write_text(json.dumps({
+        "version": CHECKPOINT_VERSION,
+        "folder": str(folder),
+        "options": _batch_options_fingerprint(args),
+        "completed": list(completed),
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def run_batch(args) -> int:
+    """Translate every media file in --folder, writing each result next to its original.
+
+    A checkpoint (.translate_checkpoint.json in the folder) lists the files that
+    are already translated; it is written after every completed file, kept when
+    the batch is interrupted or has failures (so --resume can continue from it),
+    and removed when everything succeeded.
+    """
+    folder = args.folder.expanduser().resolve()
+    if not folder.is_dir():
+        print(f"ERROR: --folder is not a directory: {folder}", file=sys.stderr)
+        return 2
+
+    verbose = args.verbose
+    ckpt_path = folder / CHECKPOINT_NAME
+    completed: list[str] = []
+    if args.resume:
+        if not ckpt_path.exists():
+            print(f"ERROR: --resume: no checkpoint ({CHECKPOINT_NAME}) in {folder}; "
+                  "run without --resume to start a fresh batch", file=sys.stderr)
+            return 2
+        try:
+            data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: --resume: unreadable checkpoint: {exc}", file=sys.stderr)
+            return 2
+        if data.get("version") != CHECKPOINT_VERSION or data.get("folder") != str(folder):
+            print("ERROR: --resume: checkpoint does not match this folder", file=sys.stderr)
+            return 2
+        if data.get("options") != _batch_options_fingerprint(args):
+            print("ERROR: --resume: checkpoint was created with different options "
+                  "(speaker/language/...); start a fresh run instead", file=sys.stderr)
+            return 2
+        completed = [str(n) for n in data.get("completed", [])]
+
+    all_files = collect_media_files(folder)
+    files = [p for p in all_files if p.name not in completed]
+    if not files:
+        if not all_files:
+            print(f"ERROR: no media files found in {folder}", file=sys.stderr)
+            return 2
+        log(f"Resume: all {len(all_files)} file(s) already translated — "
+            f"removing {CHECKPOINT_NAME}", verbose)
+        ckpt_path.unlink(missing_ok=True)
+        return 0
+
+    log(f"Batch mode: {len(files)} file(s) in {folder}"
+        + (f" (resuming; {len(completed)} already done)" if args.resume and completed else ""),
+        verbose)
+    _write_checkpoint(ckpt_path, folder, args, completed)
+
+    failures: list[str] = []
+    for i, path in enumerate(files, 1):
+        print(f"[batch {i}/{len(files)}] {path.name}", flush=True)
+        args.input = path
+        try:
+            rc = run_one(args)
+        except Exception as exc:  # noqa: BLE001  (one bad file must not stop the batch)
+            log(f"  ERROR: {path.name} failed: {exc}", verbose)
+            failures.append(f"{path.name}: {exc}")
+            continue
+        if rc != 0:
+            failures.append(f"{path.name}: pipeline exited with code {rc}")
+        else:
+            completed.append(path.name)
+            _write_checkpoint(ckpt_path, folder, args, completed)
+            log(f"  Wrote {path.with_name(path.stem + '.translated.mkv')}", verbose)
+
+    ok = len(files) - len(failures)
+    print(f"Batch finished: {ok}/{len(files)} file(s) translated", flush=True)
+    for f in failures:
+        print(f"FAILED: {f}", file=sys.stderr)
+    if not failures:
+        ckpt_path.unlink(missing_ok=True)
+        log(f"Batch complete — {CHECKPOINT_NAME} removed.", verbose)
+    else:
+        log(f"Checkpoint kept at {ckpt_path.name} — re-run with --resume to retry "
+            "the failed file(s).", verbose)
+    return 1 if failures else 0
+
+
 def main() -> int:
     args = parse_args()
     if args.update:
         return run_update(args)
+    if args.folder:
+        return run_batch(args)
+    return run_one(args)
+
+
+def run_one(args) -> int:
     verbose = args.verbose
     _silence_noisy_loggers()
 
@@ -676,19 +862,27 @@ def main() -> int:
         print("ERROR: ffmpeg not found on PATH", file=sys.stderr)
         return 2
 
+    output_path, sidecar_path, cache_dir = _resolve_run_paths(args, input_path)
     if args.output:
-        output_path = args.output.expanduser()
-        if not output_path.is_absolute():
-            # Relative --output resolves against the input file's directory.
-            output_path = (input_path.parent / output_path).resolve()
         # Ensure the output directory exists
         output_path.parent.mkdir(parents=True, exist_ok=True)
-    elif args.in_place:
-        # Explicit opt-in: replace the input file with the muxed result.
-        output_path = input_path
-    else:
-        # Default: write next to the input, leaving the input file untouched.
-        output_path = input_path.with_name(input_path.stem + ".translated.mkv")
+
+    # Automatic incremental update: when a previous run left a sidecar + dub cache
+    # and everything that shapes the cached audio still matches (same input file,
+    # speaker and languages), skip ASR/translation/diarization/Demucs and rebuild
+    # from the cache instead. --full (or --no-unit-cache) forces a full re-render;
+    # a first run or a changed setting falls back silently or with a one-line note.
+    if not args.full and not args.no_unit_cache:
+        use_update, note = auto_update_decision(
+            sidecar_path, cache_dir, input_path=input_path,
+            speaker=args.speaker, language=args.language,
+            source_language=args.source_language)
+        if use_update:
+            log("Incremental update: reusing the previous run's sidecar + dub cache "
+                "(pass --full to force a full re-render)", verbose)
+            return run_update(args)
+        if note:
+            log(f"Full re-render: {note}", verbose)
 
     try:
         device, dtype = device_and_dtype(args.device)
@@ -1009,6 +1203,7 @@ def main() -> int:
                         speaker=args.speaker, vocals_path=audio_path,
                         background_path=background_path, source_language=source_language,
                         target_language=args.language, total_duration=total_duration,
+                        input_path=input_path,
                         verbose=verbose) is not None:
                     dubcache_rel = f"{output_path.stem}.dubcache"
             except Exception as e:  # noqa: BLE001

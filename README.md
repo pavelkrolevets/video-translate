@@ -11,7 +11,7 @@ All models run **locally** (Apple Silicon MPS / CPU). No external API calls.
 
 **Highlights**
 
-- 🔄 **Incremental re-renders** — edit the sidecar JSON, re-run with `--update`, and only the units you changed are re-synthesized (see **Incremental updates** below)
+- 🔄 **Incremental re-renders** — re-runs automatically reuse the previous dub cache: only the units you changed are re-synthesized (see **Incremental updates** below)
 - 🧠 **Full-context translation** — the whole transcript in context windows, with glossary, review pass and embedding QA gates
 - ⏱️ **Tempo-matched dubbing** — units fit their source slots by pace and light stretch; text is never rewritten to fit
 - 🌐 **Web UI** with a live progress bar, model checks and one-click downloads
@@ -32,17 +32,21 @@ All models run **locally** (Apple Silicon MPS / CPU). No external API calls.
 
 Each unit is placed at its source timing — fitted to the slot by pace, light time-stretch or pause, never cutting into the next unit — and mixed over the original soundtrack: the dub is loudness-matched, the separated background (music/effects) stays at its original level, and the original voice stays faintly audible (`--original-volume`, 30% default) and ducks while the dub plays (`--no-duck` disables ducking). The Russian track is written as the **primary/default** AAC audio track; the original track(s) are kept as secondary (copied, not re-encoded). Output duration = max(video, audio).
 
-## Incremental updates (`--update`) 🔄
+## Incremental updates (automatic on re-runs) 🔄
 
-Every normal run writes a per-run **dubbing cache** (`<output stem>.dubcache/`): each unit's synthesized audio, the separated stems, and a manifest with content hashes over the unit's editable fields (`text`, `speaker`, timing). `--no-unit-cache` skips writing it.
+Every normal run writes a per-run **dubbing cache** (`<output stem>.dubcache/`): each unit's synthesized audio, the separated stems, and a manifest with content hashes over the unit's editable fields (`text`, `speaker`, timing) plus a fingerprint of the input file. `--no-unit-cache` skips writing it.
+
+**Re-running the same command reuses that cache.** When the previous run's sidecar and dub cache still exist and still match the current input file, speaker and languages, the run skips ASR, translation, diarization and Demucs and rebuilds only the units whose text or voice changed. If anything no longer matches — a different input video, a changed speaker/language, a stale or corrupt cache — the run falls back to a full re-render automatically and logs why. `--full` forces a full re-render even when the cache is reusable.
 
 To re-render after edits:
 
 1. Edit `<stem>.translated.json` — fix a translation, change a speaker, nudge a timing, delete a unit.
-2. Re-run: `.venv/bin/python pipeline.py input.mkv --update`
+2. Re-run: `.venv/bin/python pipeline.py input.mkv` (add `--update` to request the update rebuild explicitly).
 
 Only units whose **text or voice changed** are re-synthesized — ASR, translation, diarization and Demucs are all skipped. A pure timing edit or deletion needs no TTS at all. Units are re-placed globally, so a deletion shifts everything after it.
 
+- `--update` — request the update-mode rebuild explicitly (matching re-runs do this automatically)
+- `--full` — force a full re-render instead of the automatic incremental update
 - `--update-sidecar FILE` — read the sidecar from elsewhere (default: `<output stem>.translated.json`)
 - `--update-qa` — run the QA gates on the rebuild: speech QA (slot fitting + ASR round-trip) on the re-synthesized units, plus the final-track verification report
 - `--allow-reseparate` — regenerate the cached Demucs stems from the input when the cache is missing them, instead of failing
@@ -98,12 +102,19 @@ python3.12 -m venv .venv
 .venv/bin/python pipeline.py input.mkv
 ```
 
-The result is written to `<input stem>.translated.mkv` next to the input, which is left untouched; `--output out.mkv` or `--in-place` change that.
+The result is written to `<input stem>.translated.mkv` next to the input, which is left untouched; `--output out.mkv` or `--in-place` change that. To translate a whole folder at once, use `--folder DIR` — every media file in it is processed and each result lands next to its original.
 
 Options:
 
 ```
 Output & runs
+--folder DIR         Batch mode: translate every media file in DIR; each result is
+                     written next to its original (<stem>.translated.mkv). Previous
+                     outputs are skipped, so re-runs never re-translate their results
+--resume             With --folder: continue a stopped batch from its checkpoint
+                     (.translate_checkpoint.json in the folder), skipping files that
+                     are already translated; the checkpoint is removed when the batch
+                     finishes cleanly
 --output PATH        Output MKV path (default: <input stem>.translated.mkv next to the input)
 --in-place           Replace the input file with the result
 --keep-temp          Keep the temp directory (do not delete on exit)
@@ -111,7 +122,10 @@ Output & runs
 
 Incremental updates (see above)
 --update             Rebuild from an edited sidecar using the dubbing cache: only units
-                     whose text or voice changed are re-synthesized
+                     whose text or voice changed are re-synthesized. Matching re-runs
+                     pick this up automatically
+--full               Force a full re-render even when the previous sidecar + dub cache
+                     could be reused for an incremental update
 --update-sidecar F   Sidecar file to read instead of <output stem>.translated.json
 --update-qa          Run the QA gates on the rebuild (speech QA + final-track check)
 --allow-reseparate   Regenerate missing cached Demucs stems instead of failing
@@ -174,10 +188,11 @@ Speakers are detected with **DiariZen** (BUT Speech@FIT DiariZen toolkit, WavLM 
 
 The page has:
 
-- 📁 A file picker for the MKV video (up to 2 GB) — click or drag a file onto the card.
+- 📁 A file picker for the MKV video (up to 2 GB) — click or drag a file onto the card — or a **folder path**: every video inside is translated in one batch and the results are saved next to the originals on disk (no download links).
 - 🔍 **Check models** — verifies all five model snapshots are present (✅ all downloaded / ⚠️ N missing); ⬇️ **Download all models** fetches the missing ones into `models/` with a live status log.
 - 🎛️ Controls: speaker (default `Uncle_Fu`, or **Clone** to copy the voice from the original track), target language (dropdown, default `Russian`), source language (Auto-detect by default, or any of the 30 languages Qwen3-ASR supports), translation model, original-audio volume slider, subtitle embedding, QA / phrase-level toggles. The Demucs and diarization models are fixed (`mdx_extra` / DiariZen) and no longer offered as UI pickers.
 - 📊 **Live progress bar** — stage (Transcribing → Translating → Synthesizing → Mixing), percent and a detail line (current context window, dubbing unit, QA chunk), parsed from the pipeline log and shown above the streaming log.
+- ⏹ **Stop / ▶️ Resume** — Stop kills the running pipeline; folder batches keep a checkpoint (`.translate_checkpoint.json`) of the files already translated, and Resume continues from it. The checkpoint is removed once the batch finishes cleanly.
 - ⬇️ Download links for the translated MKV, the timestamps sidecar and the subtitles.
 - 🧹 **Clean up temp files** — removes all temporary files/folders created by the UI and the pipeline (with confirmation).
 

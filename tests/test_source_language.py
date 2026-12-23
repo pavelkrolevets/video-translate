@@ -99,8 +99,8 @@ def test_ui_argv_plumbing() -> None:
     import app
 
     params = list(inspect.signature(app._run_translation).parameters)
-    check("_run_translation takes source_language last",
-          params[-1] == "source_language", str(params))
+    check("_run_translation takes source_language before folder/resume",
+          params[-3:] == ["source_language", "folder", "resume"], str(params))
 
     captured: list[list[str]] = []
 

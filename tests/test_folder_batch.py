@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Model-free tests for the --folder batch mode (pipeline.py) and the UI folder field.
+
+No models, no GPU and no real pipeline runs: the folder scan is pure file
+system logic, the --folder argument guards are pure validation, the batch loop
+is driven with a stubbed run_one, and the UI checks only render the page and
+exercise the /translate route through Flask's test client with the pipeline
+subprocess stubbed out.
+
+Run: .venv/bin/python tests/test_folder_batch.py
+Exit code is 0 only if every check passed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import pipeline  # noqa: E402  (imports torch/transformers once; no model is loaded)
+import app  # noqa: E402  (flask + stdlib only; no model is loaded)
+
+FAILURES: list[str] = []
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    print(f"  [{'ok  ' if cond else 'FAIL'}] {name}" + (f" - {detail}" if detail and not cond else ""))
+    if not cond:
+        FAILURES.append(name)
+
+
+def parse(argv: list[str]):
+    """Run pipeline.parse_args() with a patched sys.argv.
+
+    Returns (args, exit_code, stderr_text). `args` is None and `exit_code` is the
+    SystemExit code when argparse rejects the arguments.
+    """
+    old_argv = sys.argv
+    sys.argv = ["pipeline.py"] + argv
+    buf = io.StringIO()
+    args = None
+    code = 0
+    try:
+        with contextlib.redirect_stderr(buf):
+            args = pipeline.parse_args()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 0
+    finally:
+        sys.argv = old_argv
+    return args, code, buf.getvalue()
+
+
+def test_collect_media_files() -> None:
+    print("folder scan:")
+    with tempfile.TemporaryDirectory() as td:
+        folder = Path(td)
+        (folder / "b.mkv").write_bytes(b"x")
+        (folder / "A.MP4").write_bytes(b"x")          # extension matching is case-insensitive
+        (folder / "c.txt").write_bytes(b"x")           # not media
+        (folder / "d.translated.mkv").write_bytes(b"x")  # previous batch output -> skipped
+        (folder / "e.wav").write_bytes(b"x")           # audio files are accepted too
+        (folder / "noext").write_bytes(b"x")           # no extension -> skipped
+        sub = folder / "sub"
+        sub.mkdir()
+        (sub / "f.mkv").write_bytes(b"x")              # subdirectories are not scanned
+
+        got = [p.name for p in pipeline.collect_media_files(folder)]
+        check("sorted media files only, outputs excluded",
+              got == ["A.MP4", "b.mkv", "e.wav"], str(got))
+
+
+def test_cli_folder_guards() -> None:
+    print("--folder argument guards:")
+    args, code, err = parse(["--folder", "some/dir"])
+    check("--folder alone parses", code == 0 and args is not None
+          and str(args.folder) == "some/dir" and args.input is None, err.strip()[:120])
+
+    args, code, err = parse([])
+    check("no input and no --folder exits 2", code == 2, f"exit={code}")
+    check("error mentions both options",
+          "input file or --folder" in err, err.strip()[:120])
+
+    args, code, err = parse(["input.mkv", "--folder", "dir"])
+    check("input + --folder exits 2", code == 2, f"exit={code}")
+    check("error says not both", "not both" in err, err.strip()[:120])
+
+    for extra, label in ((["--output", "out.mkv"], "--output"),
+                         (["--in-place"], "--in-place"),
+                         (["--update"], "--update"),
+                         (["--update-sidecar", "x.json"], "--update-sidecar")):
+        args, code, err = parse(["--folder", "dir"] + extra)
+        check(f"--folder + {label} exits 2", code == 2, f"exit={code}")
+        check(f"error names {label}", label in err, err.strip()[:120])
+
+    args, code, err = parse(["input.mkv"])
+    check("plain single-file run still parses", code == 0 and args is not None
+          and str(args.input) == "input.mkv" and args.folder is None, err.strip()[:120])
+
+
+def test_batch_loop() -> None:
+    print("batch loop (run_one stubbed):")
+    with tempfile.TemporaryDirectory() as td:
+        folder = Path(td)
+        for name in ("z.mkv", "a.mkv", "m.mp4"):
+            (folder / name).write_bytes(b"x")
+
+        args, code, err = parse(["--folder", str(folder)])
+        assert code == 0, err
+
+        seen: list[str] = []
+        results = {"a.mkv": 1}  # a.mkv fails with exit code 1; z.mkv can be made to raise
+
+        def stub_run_one(a) -> int:
+            seen.append(str(a.input.name))
+            rc = results.get(str(a.input.name), 0)
+            if rc == "raise":
+                raise RuntimeError("boom")
+            return rc
+
+        old_run_one = pipeline.run_one
+        pipeline.run_one = stub_run_one
+        try:
+            out, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+                rc = pipeline.run_batch(args)
+        finally:
+            pipeline.run_one = old_run_one
+
+        check("every file attempted in sorted order", seen == ["a.mkv", "m.mp4", "z.mkv"], str(seen))
+        check("one failed file still returns 1", rc == 1, f"rc={rc}")
+        check("summary printed", "2/3 file(s) translated" in out.getvalue(), out.getvalue()[-200:])
+        check("failure listed on stderr", "a.mkv" in err_buf.getvalue(), err_buf.getvalue()[-200:])
+
+        # An exception inside one file must not stop the batch.
+        results["z.mkv"] = "raise"
+        seen.clear()
+        old_run_one = pipeline.run_one
+        pipeline.run_one = stub_run_one
+        try:
+            out, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+                rc = pipeline.run_batch(args)
+        finally:
+            pipeline.run_one = old_run_one
+        check("exception in one file does not stop the batch",
+              seen == ["a.mkv", "m.mp4", "z.mkv"] and rc == 1, str(seen))
+        check("exception message reported", "boom" in err_buf.getvalue(), err_buf.getvalue()[-200:])
+
+        # All-success run returns 0.
+        results.clear()
+        seen.clear()
+        pipeline.run_one = stub_run_one
+        try:
+            out, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+                rc = pipeline.run_batch(args)
+        finally:
+            pipeline.run_one = old_run_one
+        check("all files ok returns 0", rc == 0 and "3/3 file(s) translated" in out.getvalue(),
+              f"rc={rc}")
+
+    with tempfile.TemporaryDirectory() as td:
+        empty = Path(td) / "empty"
+        empty.mkdir()
+        args, code, err = parse(["--folder", str(empty)])
+        assert code == 0, err
+        out, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+            rc = pipeline.run_batch(args)
+        check("empty folder returns 2", rc == 2, f"rc={rc}")
+        check("empty folder error printed", "no media files" in err_buf.getvalue(),
+              err_buf.getvalue()[-200:])
+
+    args, code, err = parse(["--folder", "/nonexistent/folder/xyz"])
+    assert code == 0, err
+    out, err_buf = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+        rc = pipeline.run_batch(args)
+    check("missing folder returns 2", rc == 2, f"rc={rc}")
+    check("missing folder error printed", "not a directory" in err_buf.getvalue(),
+          err_buf.getvalue()[-200:])
+
+
+def test_ui_folder_route() -> None:
+    print("UI /translate folder route:")
+    client = app.app.test_client()
+
+    with tempfile.TemporaryDirectory() as td:
+        folder = Path(td)
+        (folder / "movie.mkv").write_bytes(b"x")
+
+        captured: list[tuple] = []
+        done = threading.Event()
+        old_runner = app._run_translation
+
+        def stub_runner(job_id, input_path, output_path, *rest):
+            captured.append((str(job_id), input_path, output_path, rest[-1]))
+            done.set()
+
+        app._run_translation = stub_runner
+        try:
+            resp = client.post("/translate", data={"folder": str(folder)})
+            check("folder POST accepted", resp.status_code == 200, str(resp.status_code))
+            job_id = resp.get_json().get("job_id")
+            check("job id returned", bool(job_id))
+            check("runner called once", done.wait(timeout=5) and len(captured) == 1)
+            jid, inp, out, folder_arg = captured[0]
+            check("runner got folder, no input/output paths",
+                  inp is None and out is None and folder_arg == str(folder),
+                  f"{inp}, {out}, {folder_arg}")
+            with app._JOB_LOCK:
+                job = dict(app.JOBS.get(jid, {}))
+            check("job registered as folder job",
+                  job.get("folder") == str(folder)
+                  and job.get("input_path") is None
+                  and job.get("output_path") is None
+                  and job.get("job_dir") is None)
+            resp = client.get(f"/status/{jid}")
+            check("status exposes the folder flag",
+                  resp.get_json().get("folder") == str(folder))
+            with app._JOB_LOCK:
+                app.JOBS[jid]["status"] = "done"
+            resp = client.get(f"/download/{jid}")
+            check("download 404s for folder job", resp.status_code == 404,
+                  str(resp.status_code))
+            resp = client.get(f"/download-timestamps/{jid}")
+            check("timestamps 404 for folder job", resp.status_code == 404,
+                  str(resp.status_code))
+            resp = client.get(f"/download-subtitles/{jid}")
+            check("subtitles 404 for folder job", resp.status_code == 404,
+                  str(resp.status_code))
+            with app._JOB_LOCK:
+                app.JOBS.pop(jid, None)
+
+            resp = client.post("/translate", data={"folder": "/nonexistent/folder/xyz"})
+            check("missing folder rejected", resp.status_code == 400
+                  and "Folder not found" in resp.get_json().get("error", ""),
+                  str(resp.get_json()))
+
+            with tempfile.TemporaryDirectory() as td2:
+                empty = Path(td2)
+                (empty / "readme.txt").write_bytes(b"x")
+                resp = client.post("/translate", data={"folder": str(empty)})
+                check("folder without media rejected", resp.status_code == 400
+                      and "No media files" in resp.get_json().get("error", ""),
+                      str(resp.get_json()))
+
+            resp = client.post("/translate",
+                               data={"folder": str(folder),
+                                     "video": (io.BytesIO(b"x"), "a.mkv")},
+                               content_type="multipart/form-data")
+            check("file + folder rejected", resp.status_code == 400
+                  and "not both" in resp.get_json().get("error", ""),
+                  str(resp.get_json()))
+
+            resp = client.post("/translate", data={})
+            check("empty POST still rejected", resp.status_code == 400,
+                  str(resp.status_code))
+        finally:
+            app._run_translation = old_runner
+
+
+def test_ui_folder_plumbing() -> None:
+    print("UI folder argv plumbing:")
+    import inspect
+
+    params = list(inspect.signature(app._run_translation).parameters)
+    check("_run_translation takes folder before resume",
+          params[-2:] == ["folder", "resume"], str(params))
+
+    captured: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, argv, **kwargs):
+            captured.append(argv)
+            self.stdout = None  # makes _run_translation bail out right after recording argv
+
+    old_popen = app.subprocess.Popen
+    app.subprocess.Popen = _FakePopen
+    try:
+        with app._JOB_LOCK:
+            app.JOBS["smoke"] = {"status": "queued", "log": [], "last_line": "",
+                                 "progress": {}, "created_at": 0.0,
+                                 "input_path": None, "output_path": None,
+                                 "job_dir": None, "folder": "/tmp/folder",
+                                 "error": None, "argv": []}
+        app._run_translation("smoke", None, None, "Uncle_Fu", "Russian", None,
+                             True, 30.0, False, False, None, False, None, "/tmp/folder")
+        argv = captured[-1]
+        check("argv uses --folder", "--folder" in argv and argv[argv.index("--folder") + 1] == "/tmp/folder",
+              " ".join(argv))
+        check("folder argv has no --output", "--output" not in argv, " ".join(argv))
+        check("folder argv has no positional input",
+              len(argv) == 3 or not argv[2].endswith(".mkv"), " ".join(argv))
+        with app._JOB_LOCK:
+            app.JOBS.pop("smoke", None)
+    finally:
+        app.subprocess.Popen = old_popen
+
+    html = app.app.test_client().get("/").get_data(as_text=True)
+    check("page has the folder input", 'id="folder"' in html)
+    check("page submits the folder field", "form.append('folder', folder)" in html)
+    check("page hides download links for folder jobs", "data.folder" in html)
+
+
+def main() -> int:
+    test_collect_media_files()
+    test_cli_folder_guards()
+    test_batch_loop()
+    test_ui_folder_route()
+    test_ui_folder_plumbing()
+    print()
+    if FAILURES:
+        print(f"{len(FAILURES)} check(s) FAILED: {FAILURES}")
+        return 1
+    print("All folder-batch checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

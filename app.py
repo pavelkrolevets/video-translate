@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -813,7 +814,8 @@ def _sweep_old_jobs() -> int:
 
     with _JOB_LOCK:
         stale = [jid for jid, job in JOBS.items()
-                 if job.get("status") in ("done", "error") and job.get("created_at", 0) < cutoff]
+                 if job.get("status") in ("done", "error", "stopped")
+                 and job.get("created_at", 0) < cutoff]
         for jid in stale:
             job_dir = JOBS[jid].get("job_dir")
             if job_dir:
@@ -1055,21 +1057,53 @@ class _PipelineProgress:
             self._detail = "verifying final track"
 
 
+def _terminate_job_process(proc) -> None:
+    """Best-effort kill of the pipeline's whole process group.
+
+    The pipeline is spawned in its own session (start_new_session), so killing
+    the group also reaps children like ffmpeg.
+    """
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _run_translation(job_id: str, input_path: Path, output_path: Path,
                      speaker: str, language: str,
                       translate_model: str | None, embed_subtitles: bool = True,
                      original_volume: float = 30.0, no_qa: bool = False,
                      no_phrase_level: bool = False,
                      demucs_model: str | None = None, no_diarize: bool = False,
-                     source_language: str | None = None) -> None:
+                     source_language: str | None = None,
+                     folder: str | None = None,
+                     resume: bool = False) -> None:
     """Run the pipeline as a subprocess and stream its output into the job."""
-    argv = [
-        str(VENV_PYTHON), str(PIPELINE), str(input_path),
-        "--output", str(output_path),
-        "--speaker", speaker,
-        "--language", language,
-        "--original-volume", str(original_volume),
-    ]
+    if folder is not None:
+        # Batch mode: the pipeline walks the folder itself and writes each
+        # result next to its original, so no --output is passed.
+        argv = [
+            str(VENV_PYTHON), str(PIPELINE), "--folder", folder,
+            "--speaker", speaker,
+            "--language", language,
+            "--original-volume", str(original_volume),
+        ]
+        if resume:
+            argv.append("--resume")
+    else:
+        argv = [
+            str(VENV_PYTHON), str(PIPELINE), str(input_path),
+            "--output", str(output_path),
+            "--speaker", speaker,
+            "--language", language,
+            "--original-volume", str(original_volume),
+        ]
     if translate_model:
         argv += ["--translate-model", translate_model]
     if source_language:
@@ -1101,13 +1135,23 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
         _PIPELINE_SEMAPHORE.acquire()
         try:
             with _JOB_LOCK:
+                if JOBS[job_id].get("status") == "stopped":
+                    return  # stopped from the queue before the pipeline started
                 JOBS[job_id]["status"] = "running"
             proc = subprocess.Popen(
                 argv,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                start_new_session=(os.name == "posix"),
             )
+            with _JOB_LOCK:
+                JOBS[job_id]["proc"] = proc
+                stop_now = JOBS[job_id].get("stop_requested")
+            if stop_now:
+                # Stopped in the window between Popen and the /stop route finding
+                # the proc: kill it right away; wait() below reports it as stopped.
+                _terminate_job_process(proc)
             if proc.stdout is None:
                 raise RuntimeError("could not capture pipeline output")
             for line in proc.stdout:
@@ -1122,11 +1166,18 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
             proc.wait()
             with _JOB_LOCK:
                 JOBS[job_id]["log"] = log_lines[-50:]
+                JOBS[job_id]["proc"] = None
                 if proc.returncode == 0:
                     JOBS[job_id]["status"] = "done"
                     snap = progress.snapshot()
                     snap["percent"] = 100.0
                     snap["detail"] = "done"
+                    JOBS[job_id]["progress"] = snap
+                elif JOBS[job_id].get("stop_requested"):
+                    JOBS[job_id]["status"] = "stopped"
+                    JOBS[job_id]["error"] = None
+                    snap = progress.snapshot()
+                    snap["detail"] = "stopped"
                     JOBS[job_id]["progress"] = snap
                 else:
                     JOBS[job_id]["status"] = "error"
@@ -1146,16 +1197,36 @@ def index():
 
 @app.route("/translate", methods=["POST"])
 def translate():
+    # Either an uploaded video or a server-side folder to translate in batch.
+    folder_raw = (request.form.get("folder") or "").strip()
     f = request.files.get("video")
-    if f is None or f.filename == "":
+    has_file = f is not None and f.filename != ""
+    if folder_raw and has_file:
+        return jsonify({"error": "Choose either a file or a folder, not both."}), 400
+    if not folder_raw and not has_file:
         return jsonify({"error": "No video file uploaded."}), 400
 
-    # Reject obviously non-media uploads before buffering them to disk.
-    original_name = Path(f.filename).name or "input.mkv"
-    ext = Path(original_name).suffix.lower()
-    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
-        return jsonify({"error": f"Unsupported file type '{ext or '(no extension)'}'. "
-                                 "Upload a video or audio file (mkv, mp4, mov, wav, ...)."}), 400
+    input_path = None
+    output_path = None
+    job_dir = None
+    folder = None
+    original_name = None
+    if has_file:
+        # Reject obviously non-media uploads before buffering them to disk.
+        original_name = Path(f.filename).name or "input.mkv"
+        ext = Path(original_name).suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+            return jsonify({"error": f"Unsupported file type '{ext or '(no extension)'}'. "
+                                     "Upload a video or audio file (mkv, mp4, mov, wav, ...)."}), 400
+    else:
+        folder = Path(folder_raw).expanduser()
+        if not folder.is_dir():
+            return jsonify({"error": f"Folder not found: {folder}"}), 400
+        media = [p for p in sorted(folder.iterdir())
+                 if p.is_file() and p.suffix.lower() in ALLOWED_UPLOAD_EXTENSIONS
+                 and not p.name.endswith(".translated.mkv")]
+        if not media:
+            return jsonify({"error": f"No media files found in {folder}"}), 400
 
     speaker = (request.form.get("speaker") or "Uncle_Fu").strip() or "Uncle_Fu"
     language = (request.form.get("language") or "Russian").strip() or "Russian"
@@ -1181,12 +1252,12 @@ def translate():
                                       f"Please download it first or select a different model."}), 400
 
     job_id = uuid.uuid4().hex[:12]
-    job_dir = _job_dir(job_id)
-    # original_name was validated (and sanitized) above, before the upload was buffered.
-    input_path = job_dir / ("input_" + original_name)
-    f.save(str(input_path))
-
-    output_path = job_dir / (Path(original_name).stem + ".translated.mkv")
+    if has_file:
+        job_dir = _job_dir(job_id)
+        # original_name was validated (and sanitized) above, before the upload was buffered.
+        input_path = job_dir / ("input_" + original_name)
+        f.save(str(input_path))
+        output_path = job_dir / (Path(original_name).stem + ".translated.mkv")
 
     with _JOB_LOCK:
         JOBS[job_id] = {
@@ -1195,9 +1266,12 @@ def translate():
             "last_line": "Queued...",
             "progress": {"stage": 0, "label": "", "percent": 0.0, "detail": ""},
             "created_at": time.time(),
-            "input_path": str(input_path),
-            "output_path": str(output_path),
-            "job_dir": str(job_dir),
+            "input_path": str(input_path) if input_path else None,
+            "output_path": str(output_path) if output_path else None,
+            "job_dir": str(job_dir) if job_dir else None,
+            "folder": str(folder) if folder else None,
+            "stop_requested": False,
+            "proc": None,
             "error": None,
             "argv": [],
             "speaker": speaker,
@@ -1216,7 +1290,8 @@ def translate():
         target=_run_translation,
         args=(job_id, input_path, output_path, speaker, language,
               translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level,
-              demucs_model, no_diarize, source_language),
+              demucs_model, no_diarize, source_language,
+              str(folder) if folder else None),
         daemon=True,
     )
     t.start()
@@ -1237,8 +1312,86 @@ def status(job_id: str):
             "log": job.get("log", []),
             "progress": job.get("progress"),
             "error": job.get("error"),
+            "folder": job.get("folder"),
             "elapsed": time.time() - job["created_at"],
         })
+
+
+@app.route("/stop/<job_id>", methods=["POST"])
+def stop_job(job_id: str):
+    """Stop a running (or queued) job by killing the pipeline's process tree.
+
+    Folder batches keep a checkpoint (.translate_checkpoint.json) listing every
+    completed file, so a stopped batch can be continued with /resume.
+    """
+    with _JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            abort(404)
+        status = job.get("status")
+        if status not in ("queued", "running"):
+            return jsonify({"error": f"Job is not running (status: {status})."}), 409
+        job["stop_requested"] = True
+        proc = job.get("proc")
+        if proc is None:
+            # Queued (or between Popen and registration): the runner notices the
+            # request and exits without letting the pipeline do any work.
+            job["status"] = "stopped"
+            return jsonify({"stopped": True, "queued_cancelled": True})
+
+    _terminate_job_process(proc)
+    return jsonify({"stopped": True})
+
+
+@app.route("/resume/<job_id>", methods=["POST"])
+def resume_job(job_id: str):
+    """Continue a stopped folder batch from its on-disk checkpoint.
+
+    Starts a new job with the same options plus --resume; files recorded in the
+    checkpoint as completed are skipped by the pipeline.
+    """
+    with _JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            abort(404)
+        if job.get("status") != "stopped" or not job.get("folder"):
+            return jsonify({"error": "Job is not a stopped folder batch."}), 409
+        folder = job["folder"]
+        opts = {k: job.get(k) for k in (
+            "speaker", "language", "source_language", "translate_model",
+            "embed_subtitles", "original_volume", "no_qa", "no_phrase_level",
+            "no_diarize", "demucs_model")}
+
+    new_id = uuid.uuid4().hex[:12]
+    with _JOB_LOCK:
+        JOBS[new_id] = {
+            "status": "queued",
+            "log": [],
+            "last_line": "Resuming...",
+            "progress": {"stage": 0, "label": "", "percent": 0.0, "detail": ""},
+            "created_at": time.time(),
+            "input_path": None,
+            "output_path": None,
+            "job_dir": None,
+            "folder": folder,
+            "resume_of": job_id,
+            "stop_requested": False,
+            "proc": None,
+            "error": None,
+            "argv": [],
+            **opts,
+        }
+
+    t = threading.Thread(
+        target=_run_translation,
+        args=(new_id, None, None, opts["speaker"], opts["language"],
+              opts["translate_model"], opts["embed_subtitles"], opts["original_volume"],
+              opts["no_qa"], opts["no_phrase_level"], opts["demucs_model"],
+              opts["no_diarize"], opts["source_language"], folder, True),
+        daemon=True,
+    )
+    t.start()
+    return jsonify({"job_id": new_id})
 
 
 @app.route("/download/<job_id>")
@@ -1249,6 +1402,8 @@ def download(job_id: str):
             abort(404)
         if job["status"] != "done":
             abort(409)
+        if not job.get("output_path"):
+            abort(404)  # folder-batch job: results live next to the originals
         output_path = Path(job["output_path"])
         if not output_path.exists():
             abort(404)
@@ -1269,6 +1424,8 @@ def download_timestamps(job_id: str):
         job = JOBS.get(job_id)
         if job is None:
             abort(404)
+        if not job.get("output_path"):
+            abort(404)  # folder-batch job: results live next to the originals
         output_path = Path(job["output_path"])
         sidecar = output_path.with_suffix(".timestamps.json")
         if not sidecar.exists():
@@ -1330,6 +1487,8 @@ def download_subtitles(job_id: str):
         job = JOBS.get(job_id)
         if job is None:
             abort(404)
+        if not job.get("output_path"):
+            abort(404)  # folder-batch job: results live next to the originals
         output_path = Path(job["output_path"])
 
         # Prefer the SRT the pipeline already wrote next to the output (the same

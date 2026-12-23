@@ -254,6 +254,45 @@ if [ -f "tests/test_source_language.py" ]; then
   echo
 fi
 
+# --- Folder-batch tests (model-free: --folder scanning, CLI guards and the batch
+# loop with a stubbed pipeline, plus the UI folder route). No GPU.
+if [ -f "tests/test_folder_batch.py" ]; then
+  echo "Running folder-batch tests..."
+  if "$PY" tests/test_folder_batch.py; then
+    echo "Folder-batch tests passed."
+  else
+    echo "Folder-batch tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
+# --- Stop/resume tests (model-free: the batch checkpoint lifecycle with a stubbed
+# pipeline, the /stop and /resume routes, and the UI buttons). No GPU.
+if [ -f "tests/test_stop_resume.py" ]; then
+  echo "Running stop/resume tests..."
+  if "$PY" tests/test_stop_resume.py; then
+    echo "Stop/resume tests passed."
+  else
+    echo "Stop/resume tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
+# --- Auto-update tests (model-free: auto_update_decision guards over a hand-built
+# dub cache, the --full CLI guards, manifest input records and pipeline wiring). No GPU.
+if [ -f "tests/test_auto_update.py" ]; then
+  echo "Running auto-update tests..."
+  if "$PY" tests/test_auto_update.py; then
+    echo "Auto-update tests passed."
+  else
+    echo "Auto-update tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
 # --- Full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux) ---
 if [ -f "tests/test_full_pipeline.py" ]; then
   echo "Running full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux)..."

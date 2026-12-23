@@ -47,6 +47,7 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;
   }
   input[type="file"] { display: none; }
+  .folder-input { flex: 1; min-width: 220px; }
   .secondary-btn {
     margin-top: 12px; width: 100%; padding: 10px 14px; font-size: 13px; font-weight: 600;
     border: 1px solid var(--border); border-radius: 10px; cursor: pointer; color: var(--text);
@@ -56,6 +57,8 @@
   .secondary-btn:active:not(:disabled) { transform: translateY(1px); }
   .secondary-btn:disabled { opacity: .5; cursor: not-allowed; }
   .secondary-btn.accent-warning { border-color: #6b5230; color: #ffd28a; }
+  .run-row { display: flex; gap: 10px; margin-top: 12px; }
+  .run-row .secondary-btn { margin-top: 0; flex: 1; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 18px 0 6px; }
   .field { display: flex; flex-direction: column; gap: 6px; }
   label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
@@ -94,6 +97,7 @@
   .dot.running { background: var(--accent); animation: pulse 1s infinite; }
   .dot.done { background: var(--accent-2); }
   .dot.error { background: var(--danger); }
+  .dot.stopped { background: #ffd28a; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
   .status-title { font-size: 14px; font-weight: 600; }
   .job-progress { padding: 12px 14px 4px; background: rgba(255,255,255,.03); }
@@ -229,6 +233,12 @@
       <label class="file-btn" id="file-btn" for="file">🎬 Choose file</label>
       <span class="file-name" id="file-name">no file selected</span>
       <input type="file" id="file" accept="video/*,.mkv,.mp4,.mov,.webm">
+    </div>
+
+    <div class="file-row">
+      <span class="file-name" style="flex: 0 0 auto; max-width: none;">📂 or folder:</span>
+      <input type="text" id="folder" class="folder-input"
+             placeholder="path to a folder — every video inside is translated; results are saved next to the originals">
     </div>
 
     <div class="models-section">
@@ -410,6 +420,11 @@
 
     <button id="translate-btn" disabled>Translate</button>
 
+    <div class="run-row" id="run-row" style="display:none">
+      <button id="stop-btn" class="secondary-btn accent-warning" type="button" style="display:none">⏹ Stop</button>
+      <button id="resume-btn" class="secondary-btn" type="button" style="display:none">▶️ Resume</button>
+    </div>
+
     <div class="status" id="status">
       <div class="status-head">
         <span class="dot" id="dot"></span>
@@ -482,6 +497,17 @@
   const fileBtn = document.getElementById('file-btn');
   const fileInput = document.getElementById('file');
   const fileName = document.getElementById('file-name');
+  const folderInput = document.getElementById('folder');
+  const runRow = document.getElementById('run-row');
+  const stopBtn = document.getElementById('stop-btn');
+  const resumeBtn = document.getElementById('resume-btn');
+
+  function showRunControls(stop, resume) {
+    stopBtn.style.display = stop ? 'inline-block' : 'none';
+    resumeBtn.style.display = resume ? 'inline-block' : 'none';
+    runRow.style.display = (stop || resume) ? 'flex' : 'none';
+    if (stop) { stopBtn.disabled = false; stopBtn.textContent = '⏹ Stop'; }
+  }
   const btn = document.getElementById('translate-btn');
   const statusEl = document.getElementById('status');
   const dot = document.getElementById('dot');
@@ -506,16 +532,23 @@
     if (!file) return;
     fileName.textContent = file.name;
     fileBtn.classList.add('has-file');
-    btn.disabled = false;
     // stash the File object on the input for the form submission
     const dt = new DataTransfer();
     dt.items.add(file);
     fileInput.files = dt.files;
+    updateTranslateBtn();
+  }
+
+  // The Translate button is enabled when a file is picked or a folder path typed.
+  function updateTranslateBtn() {
+    const hasFile = fileInput.files && fileInput.files.length > 0;
+    btn.disabled = !(hasFile || folderInput.value.trim());
   }
 
   // Click on the compact button triggers the hidden file input.
   fileBtn.addEventListener('click', (e) => { e.preventDefault(); fileInput.click(); });
   fileInput.addEventListener('change', (e) => setFile(e.target.files[0]));
+  folderInput.addEventListener('input', updateTranslateBtn);
 
   // Drag-and-drop onto the card (bonus).
   const card = document.querySelector('.card');
@@ -1442,18 +1475,36 @@
         renderLog(data.log);
         renderProgress(data.status === 'queued' ? null : data.progress);
         polling = setTimeout(() => poll(jobId), 1200);
+      } else if (data.status === 'stopped') {
+        setStatus('stopped', data.folder
+          ? 'Stopped — Resume continues from the checkpoint'
+          : 'Stopped');
+        renderLog(data.log);
+        renderProgress(null);
+        errorText.style.display = 'none';
+        linksEl.style.display = 'none';
+        showRunControls(false, !!data.folder);
+        btn.disabled = false;
+        btn.textContent = 'Translate';
       } else if (data.status === 'done') {
-        setStatus('done', 'Done — download your translated video');
         renderLog(data.log);
         renderProgress({ percent: 100, detail: 'done' });
         errorText.style.display = 'none';
-        linksEl.style.display = 'flex';
-        dlVideo.href = '/download/' + jobId;
-        dlTimestamps.href = '/download-timestamps/' + jobId;
-        // Show subtitle download if available
-        const dlSubtitles = document.getElementById('dl-subtitles');
-        dlSubtitles.style.display = 'block';
-        dlSubtitles.href = '/download-subtitles/' + jobId;
+        showRunControls(false, false);
+        if (data.folder) {
+          // Batch job: results were written next to the originals on disk.
+          setStatus('done', 'Done — results saved next to the originals');
+          linksEl.style.display = 'none';
+        } else {
+          setStatus('done', 'Done — download your translated video');
+          linksEl.style.display = 'flex';
+          dlVideo.href = '/download/' + jobId;
+          dlTimestamps.href = '/download-timestamps/' + jobId;
+          // Show subtitle download if available
+          const dlSubtitles = document.getElementById('dl-subtitles');
+          dlSubtitles.style.display = 'block';
+          dlSubtitles.href = '/download-subtitles/' + jobId;
+        }
         btn.disabled = false;
         btn.textContent = 'Translate';
       } else if (data.status === 'error') {
@@ -1462,6 +1513,7 @@
         errorText.textContent = data.error || 'Unknown error';
         errorText.style.display = 'block';
         linksEl.style.display = 'none';
+        showRunControls(false, false);
         btn.disabled = false;
         btn.textContent = 'Translate';
       }
@@ -1474,9 +1526,62 @@
     }
   }
 
+  stopBtn.addEventListener('click', async () => {
+    if (!currentJobId) return;
+    stopBtn.disabled = true;
+    stopBtn.textContent = '⏹ Stopping…';
+    try {
+      await fetch('/stop/' + currentJobId, { method: 'POST' });
+    } catch (err) {
+      stopBtn.disabled = false;
+      stopBtn.textContent = '⏹ Stop';
+      setStatus('error', 'Stop failed');
+      errorText.textContent = String(err);
+      errorText.style.display = 'block';
+    }
+    // On success the next poll reports the 'stopped' status.
+  });
+
+  resumeBtn.addEventListener('click', async () => {
+    if (!currentJobId) return;
+    resumeBtn.disabled = true;
+    try {
+      const res = await fetch('/resume/' + currentJobId, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatus('error', 'Resume failed');
+        errorText.textContent = data.error || ('HTTP ' + res.status);
+        errorText.style.display = 'block';
+        resumeBtn.disabled = false;
+        return;
+      }
+      if (polling) clearTimeout(polling);
+      errorText.style.display = 'none';
+      logEl.innerHTML = '';
+      renderProgress(null);
+      linksEl.style.display = 'none';
+      showRunControls(true, false);
+      setStatus('running', 'Resuming…');
+      currentJobId = data.job_id;
+      poll(data.job_id);
+    } catch (err) {
+      setStatus('error', 'Resume failed');
+      errorText.textContent = String(err);
+      errorText.style.display = 'block';
+      resumeBtn.disabled = false;
+    }
+  });
+
   btn.addEventListener('click', async () => {
     const file = fileInput.files[0];
-    if (!file) return;
+    const folder = folderInput.value.trim();
+    if (file && folder) {
+      setStatus('error', 'Choose a file or a folder');
+      errorText.textContent = 'A file and a folder are both set — clear one of them.';
+      errorText.style.display = 'block';
+      return;
+    }
+    if (!file && !folder) return;
 
     if (polling) clearTimeout(polling);
     linksEl.style.display = 'none';
@@ -1485,12 +1590,14 @@
     errorText.style.display = 'none';
     logEl.innerHTML = '';
     renderProgress(null);
-    setStatus('running', 'Uploading…');
+    setStatus('running', folder ? 'Starting batch…' : 'Uploading…');
     btn.disabled = true;
     btn.textContent = 'Translating…';
+    showRunControls(true, false);
 
     const form = new FormData();
-    form.append('video', file);
+    if (file) form.append('video', file);
+    else form.append('folder', folder);
     form.append('speaker', document.getElementById('speaker').value);
     form.append('language', document.getElementById('language').value.trim() || 'Russian');
     form.append('source_language', document.getElementById('source_language').value);
