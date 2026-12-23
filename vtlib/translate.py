@@ -24,24 +24,41 @@ _embed_state: dict = {"model": None, "tokenizer": None, "device": None, "failed"
 def _load_embedding_model(device: str) -> bool:
     """Load the multilingual sentence-embedding model (cached at module level).
 
-    Returns True if the model is available (already loaded or just loaded).
+    The run's compute device (the GPU when one is available) is preferred so QA
+    scoring does not sit on the CPU; if the model cannot load there (e.g. a GPU
+    memory/OOM hiccup), CPU is tried as a fallback before giving up. Returns True
+    if the model is available (already loaded or just loaded).
     """
     if _embed_state["model"] is not None:
         return True
     if _embed_state["failed"]:
         return False
-    try:
-        dtype = torch.float32 if device == "cpu" else torch.bfloat16
-        tok = AutoTokenizer.from_pretrained(EMBEDDING_MODEL_ID)
-        model = AutoModel.from_pretrained(EMBEDDING_MODEL_ID, dtype=dtype, device_map=device)
-        model.eval()
-        _embed_state.update(model=model, tokenizer=tok, device=device)
-        return True
-    except Exception as e:  # noqa: BLE001
-        _embed_state["failed"] = True
-        log(f"  WARNING: could not load embedding model {EMBEDDING_MODEL_ID!r} ({e}); "
-            "translation QA falls back to back-translation overlap only")
-        return False
+    last_err: Exception | None = None
+    # Prefer the requested (GPU) device, then fall back to CPU. dict.fromkeys
+    # dedupes while preserving order, so device == "cpu" is only tried once.
+    for dev in dict.fromkeys((device, "cpu")):
+        try:
+            dtype = torch.float32 if dev == "cpu" else torch.bfloat16
+            tok = AutoTokenizer.from_pretrained(EMBEDDING_MODEL_ID)
+            model = AutoModel.from_pretrained(EMBEDDING_MODEL_ID, dtype=dtype, device_map=dev)
+            model.eval()
+            _embed_state.update(model=model, tokenizer=tok, device=dev)
+            return True
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            # Release any partially allocated weights before the next attempt.
+            gc.collect()
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                elif torch.backends.mps.is_available():
+                    torch.mps.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+    _embed_state["failed"] = True
+    log(f"  WARNING: could not load embedding model {EMBEDDING_MODEL_ID!r} ({last_err}); "
+        "translation QA falls back to back-translation overlap only")
+    return False
 
 def _free_embedding_model():
     """Free the embedding model and clear the device cache (MPS memory budget)."""
@@ -53,17 +70,19 @@ def _free_embedding_model():
     except Exception:
         pass
 
-def _embedding_similarity(a: str, b: str) -> float | None:
+def _embedding_similarity(a: str, b: str, device: str = "cpu") -> float | None:
     """Cosine similarity between two texts under a multilingual sentence-embedding model.
 
     Both texts are encoded in one batched forward pass (mean-pooled, L2-normalized),
-    so the score is the plain dot product of the two embeddings. Returns 0.0 when
-    either text is empty, and None when the model is unavailable, so the caller can
-    fall back to another signal instead of failing every translation.
+    so the score is the plain dot product of the two embeddings. `device` is the run's
+    compute device so the embedding model runs on the GPU when one is available (it
+    falls back to CPU if it cannot load there). Returns 0.0 when either text is empty,
+    and None when the model is unavailable, so the caller can fall back to another
+    signal instead of failing every translation.
     """
     if not a.strip() or not b.strip():
         return 0.0
-    if not _load_embedding_model(_embed_state["device"] or "cpu"):
+    if not _load_embedding_model(device):
         return None
     try:
         inputs = _embed_state["tokenizer"]([a, b], padding=True, truncation=True,
@@ -166,7 +185,7 @@ def _qa_gate(trans_model, trans_tok, chunk: str, translation: str, source_lang: 
     best_key: tuple[float, float] | None = None
     best_text = translation
     for attempt in range(max_retries + 1):
-        semantic = _embedding_similarity(chunk, translation)
+        semantic = _embedding_similarity(chunk, translation, device)
         lexical = None
         back = ""
         if semantic is None or semantic < SEMANTIC_QA_THRESHOLD:
@@ -287,7 +306,7 @@ def build_glossary(trans_model, trans_tok, source_text: str, target_lang: str,
             {"role": "user", "content": rendering},
         ]
         back = _generate(trans_model, trans_tok, messages, device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
-        semantic = _embedding_similarity(term, back)
+        semantic = _embedding_similarity(term, back, device)
         if _term_round_trips(term, back, semantic):
             verified[term] = rendering
             continue
@@ -308,7 +327,7 @@ def build_glossary(trans_model, trans_tok, source_text: str, target_lang: str,
                                                          f"{source_lang}. Output only the translation."},
                            {"role": "user", "content": rendering2}],
                           device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
-        semantic2 = _embedding_similarity(term, back2)
+        semantic2 = _embedding_similarity(term, back2, device)
         if rendering2.strip() and rendering2.strip() != rendering and \
                 _term_round_trips(term, back2, semantic2):
             verified[term] = rendering2
@@ -422,11 +441,11 @@ def check_terminology(trans_model, trans_tok, source_chunks: list[str],
                 bad.append(term)
         if not bad:
             continue
-        old_sim = _embedding_similarity(source, translation)
+        old_sim = _embedding_similarity(source, translation, device)
         messages = _term_fix_messages(source, translation, bad, source_lang, target_lang, brief)
         new = (_generate(trans_model, trans_tok, messages, device,
                          DEFAULT_MAX_NEW_TOKENS_TRANSLATE) or "").strip()
-        new_sim = _embedding_similarity(source, new) if new else None
+        new_sim = _embedding_similarity(source, new, device) if new else None
         drops_bad = new and not any(b.lower() in new.lower() for b in bad)
         sim_ok = (old_sim is None or new_sim is None
                   or new_sim >= old_sim - TERM_FIX_TOLERANCE)
@@ -830,7 +849,7 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
         draft = translated[i]
         # Fast path: a draft that already passes the semantic QA gate skips the review pass.
         if not skip_qa:
-            sem = _embedding_similarity(chunk, draft)
+            sem = _embedding_similarity(chunk, draft, device)
             if sem is not None and sem >= SEMANTIC_QA_THRESHOLD:
                 log(f"  [{i+1}/{len(text_chunks)}] passes QA (embedding {sem:.2f}): "
                     "skipping review", verbose)

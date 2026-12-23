@@ -293,6 +293,19 @@ if [ -f "tests/test_auto_update.py" ]; then
   echo
 fi
 
+# --- GPU-embedding tests (model-free: the QA embedding model prefers the run's GPU
+# device and falls back to CPU only if it cannot load there; from_pretrained is mocked). No GPU.
+if [ -f "tests/test_gpu_embedding.py" ]; then
+  echo "Running GPU-embedding tests..."
+  if "$PY" tests/test_gpu_embedding.py; then
+    echo "GPU-embedding tests passed."
+  else
+    echo "GPU-embedding tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
 # --- Full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux) ---
 if [ -f "tests/test_full_pipeline.py" ]; then
   echo "Running full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux)..."
