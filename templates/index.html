@@ -6,161 +6,245 @@
 <title>Auto-video-dub</title>
 <style>
   :root {
-    --bg: #0f1115;
-    --panel: #181b22;
-    --panel-2: #1f232c;
-    --text: #e8eaee;
-    --muted: #8b93a3;
+    color-scheme: dark;
+    --bg: #0b0d12;
+    --panel: #151821;
+    --panel-2: #1b1f2a;
+    --panel-3: #232836;
+    --text: #eceef3;
+    --muted: #98a0b0;
+    --faint: #646c7d;
     --accent: #5b8cff;
     --accent-2: #7be0a3;
     --danger: #ff7b7b;
-    --border: #2a2f3a;
+    --warn: #ffd28a;
+    --border: #272d3a;
+    --border-soft: #1e2330;
+    --radius: 12px;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: radial-gradient(1200px 800px at 20% -10%, #1b2335 0%, var(--bg) 55%);
+    background:
+      radial-gradient(1000px 700px at 12% -12%, rgba(91, 140, 255, .11), transparent 60%),
+      radial-gradient(900px 650px at 108% 12%, rgba(123, 224, 163, .05), transparent 55%),
+      var(--bg);
     color: var(--text); min-height: 100vh; display: flex; align-items: center; justify-content: center;
-    padding: 24px;
+    padding: 24px; -webkit-font-smoothing: antialiased;
   }
   .card {
-    width: 100%; max-width: 640px; background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
-    border: 1px solid var(--border); border-radius: 18px; padding: 32px; box-shadow: 0 20px 60px rgba(0,0,0,.5);
+    width: 100%; max-width: 680px; background: linear-gradient(180deg, var(--panel) 0%, #11141b 100%);
+    border: 1px solid var(--border); border-radius: 20px; padding: 32px;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, .55);
+    transition: border-color .2s, box-shadow .2s;
+  }
+  .card.drag { border-color: var(--accent); box-shadow: 0 24px 70px rgba(0, 0, 0, .55), 0 0 0 4px rgba(91, 140, 255, .15); }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -.01em; }
+  .subtitle { color: var(--muted); font-size: 13px; margin: 0 0 8px; line-height: 1.6; max-width: 60ch; }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .section-label {
+    display: flex; align-items: center; gap: 12px; margin: 24px 0 10px;
+    font-size: 11px; font-weight: 700; color: var(--faint);
+    text-transform: uppercase; letter-spacing: .09em;
+  }
+  .section-label::after { content: ""; flex: 1; height: 1px; background: var(--border-soft); }
+
+  /* --- source tiles --- */
+  .input-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .tile {
+    position: relative; display: flex; flex-direction: column; gap: 5px; min-width: 0;
+    padding: 13px 15px; text-align: left;
+    border: 1px dashed var(--border); border-radius: var(--radius);
+    background: rgba(255, 255, 255, .015);
     transition: border-color .2s, background .2s;
   }
-  .card.drag { border-color: var(--accent); background: rgba(91,140,255,.06); }
-  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -.01em; }
-  .subtitle { color: var(--muted); font-size: 13px; margin: 0 0 24px; line-height: 1.5; }
-  .file-row {
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px;
-  }
-  .file-btn {
-    display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; font-size: 13px; font-weight: 600;
-    border: 1px solid var(--border); background: var(--panel-2); color: var(--text); border-radius: 9px;
-    cursor: pointer; transition: border-color .2s, background .2s, transform .1s;
-  }
-  .file-btn:hover { border-color: var(--accent); background: #262b36; }
-  .file-btn:active { transform: translateY(1px); }
-  .file-btn.has-file { border-color: var(--accent-2); color: var(--accent-2); }
-  .file-name {
+  .tile-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+  .tile-head .spacer { flex: 1; }
+  .tile-value {
     font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, monospace;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  label.tile { cursor: pointer; }
+  label.tile:hover { border-color: var(--accent); background: rgba(91, 140, 255, .06); }
+  .tile.has-file { border-style: solid; border-color: var(--accent-2); background: rgba(123, 224, 163, .07); }
+  .tile.has-file .tile-value { color: var(--accent-2); }
+  .tile-cta {
+    flex: 0 0 auto; padding: 5px 11px; font-size: 12px; font-weight: 600; font-family: inherit;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); color: var(--text);
+    cursor: pointer; transition: border-color .2s, background .2s;
+  }
+  button.tile-cta:hover:not(:disabled) { border-color: var(--accent); background: #262b36; }
+  button.tile-cta:disabled { opacity: .5; cursor: not-allowed; }
+  span.tile-cta { pointer-events: none; }
   input[type="file"] { display: none; }
-  .folder-input { flex: 1; min-width: 220px; }
   .secondary-btn {
-    margin-top: 12px; width: 100%; padding: 10px 14px; font-size: 13px; font-weight: 600;
-    border: 1px solid var(--border); border-radius: 10px; cursor: pointer; color: var(--text);
+    padding: 9px 14px; font-size: 13px; font-weight: 600; font-family: inherit;
+    border: 1px solid var(--border); border-radius: 9px; cursor: pointer; color: var(--text);
     background: var(--panel-2); transition: border-color .2s, background .2s, transform .1s;
   }
   .secondary-btn:hover:not(:disabled) { border-color: var(--accent); background: #262b36; }
   .secondary-btn:active:not(:disabled) { transform: translateY(1px); }
   .secondary-btn:disabled { opacity: .5; cursor: not-allowed; }
-  .secondary-btn.accent-warning { border-color: #6b5230; color: #ffd28a; }
+  .secondary-btn.accent-warning { border-color: #6b5230; color: var(--warn); }
+  #download-models-btn { margin-top: 10px; width: 100%; }
   .run-row { display: flex; gap: 10px; margin-top: 12px; }
-  .run-row .secondary-btn { margin-top: 0; flex: 1; }
-  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 18px 0 6px; }
-  .field { display: flex; flex-direction: column; gap: 6px; }
-  label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .run-row .secondary-btn { flex: 1; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+  .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .card > .field + .field { margin-top: 14px; }
+  label { font-size: 11px; font-weight: 600; color: var(--faint); text-transform: uppercase; letter-spacing: .07em; }
   input[type="text"], select {
-    background: #0e1116; border: 1px solid var(--border); color: var(--text);
-    padding: 10px 12px; border-radius: 9px; font-size: 14px; outline: none; transition: border-color .2s;
+    width: 100%; background: #0d1017; border: 1px solid var(--border); color: var(--text);
+    padding: 10px 12px; border-radius: 9px; font-size: 14px; font-family: inherit;
+    outline: none; transition: border-color .2s, box-shadow .2s;
   }
-  input[type="text"]:focus, select:focus { border-color: var(--accent); }
-  button {
-    margin-top: 18px; width: 100%; padding: 13px 18px; font-size: 15px; font-weight: 600;
-    border: 0; border-radius: 11px; cursor: pointer; color: #0b0e12;
-    background: linear-gradient(180deg, #7ba3ff 0%, var(--accent) 100%); transition: transform .1s, filter .2s;
+  input[type="text"]:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(91, 140, 255, .15); }
+  .switch-label {
+    display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 500;
+    color: var(--text); text-transform: none; letter-spacing: normal; cursor: pointer;
   }
-  button:hover:not(:disabled) { filter: brightness(1.08); }
-  button:active:not(:disabled) { transform: translateY(1px); }
-  button:disabled { opacity: .5; cursor: not-allowed; }
+  input[type="checkbox"] {
+    appearance: none; -webkit-appearance: none; margin: 0; flex-shrink: 0;
+    width: 36px; height: 20px; border-radius: 999px; position: relative;
+    background: var(--panel-3); border: 1px solid var(--border); cursor: pointer;
+    transition: background .2s, border-color .2s;
+  }
+  input[type="checkbox"]::before {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+    border-radius: 50%; background: var(--muted); transition: transform .18s, background .18s;
+  }
+  input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+  input[type="checkbox"]:checked::before { transform: translateX(16px); background: #0b0e12; }
+  input[type="checkbox"]:focus-visible { box-shadow: 0 0 0 3px rgba(91, 140, 255, .25); }
+  input[type="range"] {
+    appearance: none; -webkit-appearance: none; width: 100%; height: 6px; margin: 6px 0 2px;
+    border-radius: 999px; background: var(--panel-3); border: 1px solid var(--border-soft);
+    outline: none; cursor: pointer;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    appearance: none; -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%;
+    background: var(--text); border: 2px solid var(--accent); box-shadow: 0 2px 8px rgba(0, 0, 0, .4);
+    cursor: pointer;
+  }
+  input[type="range"]::-moz-range-thumb {
+    width: 16px; height: 16px; border-radius: 50%;
+    background: var(--text); border: 2px solid var(--accent); box-shadow: 0 2px 8px rgba(0, 0, 0, .4);
+    cursor: pointer;
+  }
+  #translate-btn {
+    margin-top: 20px; width: 100%; padding: 14px 18px; font-size: 15px; font-weight: 700;
+    font-family: inherit; letter-spacing: .01em; border: 0; border-radius: 12px; cursor: pointer;
+    color: #0b0e12; background: linear-gradient(180deg, #7ba3ff 0%, var(--accent) 100%);
+    box-shadow: 0 8px 24px rgba(91, 140, 255, .28), inset 0 1px 0 rgba(255, 255, 255, .25);
+    transition: transform .1s, filter .2s, box-shadow .2s;
+  }
+  #translate-btn:hover:not(:disabled) { filter: brightness(1.08); box-shadow: 0 10px 30px rgba(91, 140, 255, .4), inset 0 1px 0 rgba(255, 255, 255, .25); }
+  #translate-btn:active:not(:disabled) { transform: translateY(1px); }
+  #translate-btn:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
   .models-section {
-    margin: 4px 0 14px; border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
-    background: rgba(255,255,255,.02);
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 13px 15px;
+    background: rgba(255, 255, 255, .015);
   }
   .models-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .secondary-btn.small { margin-top: 0; width: auto; padding: 8px 12px; font-size: 12px; }
+  .secondary-btn.small { padding: 7px 12px; font-size: 12px; }
   .models-status { font-size: 13px; font-weight: 600; }
   .models-status.ok { color: var(--accent-2); }
-  .models-status.missing { color: #ffd28a; }
-  .hf-warning {
-    margin-top: 4px; font-size: 11px; line-height: 1.5; color: #ffd28a;
-  }
-  .hf-warning a { color: #ffd28a; text-decoration: underline; }
+  .models-status.missing { color: var(--warn); }
+  .hf-warning { margin-top: 4px; font-size: 11px; line-height: 1.5; color: var(--warn); }
+  .hf-warning a { color: var(--warn); text-decoration: underline; }
   .status {
-    margin-top: 20px; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: none;
+    margin-top: 20px; border: 1px solid var(--border); border-radius: var(--radius);
+    overflow: hidden; display: none; background: #0d1017;
   }
   .status.show { display: block; }
-  .status-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px; background: rgba(255,255,255,.03); border-bottom: 1px solid var(--border); }
-  .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .status-head {
+    display: flex; align-items: center; gap: 10px; padding: 12px 15px;
+    background: rgba(255, 255, 255, .03); border-bottom: 1px solid var(--border-soft);
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
   .dot.running { background: var(--accent); animation: pulse 1s infinite; }
-  .dot.done { background: var(--accent-2); }
-  .dot.error { background: var(--danger); }
-  .dot.stopped { background: #ffd28a; }
+  .dot.done { background: var(--accent-2); box-shadow: 0 0 8px rgba(123, 224, 163, .6); }
+  .dot.error { background: var(--danger); box-shadow: 0 0 8px rgba(255, 123, 123, .5); }
+  .dot.stopped { background: var(--warn); box-shadow: 0 0 8px rgba(255, 210, 138, .5); }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
   .status-title { font-size: 14px; font-weight: 600; }
-  .job-progress { padding: 12px 14px 4px; background: rgba(255,255,255,.03); }
+  .job-progress { padding: 12px 15px 6px; background: rgba(255, 255, 255, .03); }
   .job-progress .modal-progress-row { margin-top: 6px; }
   #job-progress-detail { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #job-progress-time { color: var(--muted); }
   .log {
-    max-height: 200px; overflow-y: auto; padding: 12px 14px; font-family: "SF Mono", ui-monospace, Menlo, monospace;
-    font-size: 12px; line-height: 1.55; color: #b9c0cc; background: #0d1015;
+    max-height: 220px; overflow-y: auto; padding: 12px 15px;
+    font-family: "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 12px; line-height: 1.6; color: #b9c0cc; background: #0a0d12;
   }
   .log .line { white-space: pre-wrap; word-break: break-all; }
   .log .line:last-child { color: var(--text); }
   .links { display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
   .links a {
     flex: 1; min-width: 140px; text-align: center; text-decoration: none; color: var(--text);
-    border: 1px solid var(--border); background: var(--panel-2); padding: 12px; border-radius: 10px; font-size: 13px;
-    transition: border-color .2s, background .2s;
+    border: 1px solid var(--border); background: var(--panel-2); padding: 12px; border-radius: 10px;
+    font-size: 13px; font-weight: 500; transition: border-color .2s, background .2s, transform .1s;
   }
-  .links a:hover { border-color: var(--accent); background: #262b36; }
-  .cleanup-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 18px; flex-wrap: wrap; }
+  .links a:hover { border-color: var(--accent); background: #262b36; transform: translateY(-1px); }
+  .cleanup-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 22px; flex-wrap: wrap; }
   .cleanup-btn {
     display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; font-size: 12px; font-weight: 600;
-    border: 1px solid var(--border); border-radius: 9px; cursor: pointer; color: var(--text);
-    background: var(--panel-2); transition: border-color .2s, background .2s, transform .1s;
+    font-family: inherit; border: 1px solid var(--border); border-radius: 9px; cursor: pointer;
+    color: var(--muted); background: transparent;
+    transition: border-color .2s, background .2s, color .2s;
   }
-  .cleanup-btn:hover:not(:disabled) { border-color: var(--accent); background: #262b36; }
+  .cleanup-btn:hover:not(:disabled) { border-color: var(--accent); background: var(--panel-2); color: var(--text); }
   .cleanup-btn:active:not(:disabled) { transform: translateY(1px); }
   .cleanup-btn:disabled { opacity: .5; cursor: not-allowed; }
   .cleanup-result { font-size: 12px; color: var(--muted); }
   .cleanup-result.ok { color: var(--accent-2); }
   .cleanup-result.error { color: var(--danger); }
-  .footer { color: var(--muted); font-size: 11px; text-align: center; margin-top: 14px; line-height: 1.5; }
-  .error-text { color: var(--danger); font-size: 13px; padding: 0 14px 12px; }
+  .footer { color: var(--faint); font-size: 11px; text-align: center; margin-top: 14px; line-height: 1.5; }
+  .error-text { color: var(--danger); font-size: 13px; padding: 0 15px 12px; }
 
   /* --- advanced settings section --- */
   .advanced-section {
-    margin: 12px 0; border: 1px solid var(--border); border-radius: 12px;
-    background: rgba(255,255,255,.02); overflow: hidden;
+    margin: 16px 0; border: 1px solid var(--border); border-radius: var(--radius);
+    background: rgba(255, 255, 255, .015); overflow: hidden;
   }
   .advanced-header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 14px; cursor: pointer; user-select: none;
-    background: rgba(255,255,255,.03);
+    padding: 12px 15px; cursor: pointer; user-select: none;
+    background: rgba(255, 255, 255, .02); transition: background .2s;
   }
-  .advanced-header:hover { background: rgba(255,255,255,.05); }
+  .advanced-header:hover { background: rgba(255, 255, 255, .05); }
   .advanced-title { font-size: 13px; font-weight: 600; color: var(--text); }
   .advanced-toggle { font-size: 10px; color: var(--muted); transition: transform .2s; }
-  .advanced-content {
-    padding: 14px; border-top: 1px solid var(--border);
-  }
+  .advanced-content { padding: 14px 15px; border-top: 1px solid var(--border-soft); }
   .advanced-content .row { margin: 0 0 12px; }
   .advanced-content .row:last-child { margin-bottom: 0; }
   .advanced-content label {
-    display: flex; align-items: center; gap: 8px; font-size: 13px;
+    display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 500;
     color: var(--text); cursor: pointer; text-transform: none; letter-spacing: normal;
   }
-  .advanced-content input[type="checkbox"] {
-    width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer;
+
+  /* --- progress bars (status panel + modals) --- */
+  .modal-progress-track {
+    background: var(--panel-3); border: 1px solid var(--border-soft);
+    border-radius: 999px; overflow: hidden; height: 10px;
+  }
+  .modal-progress-bar {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg, var(--accent), var(--accent-2), var(--accent));
+    background-size: 200% 100%; animation: bar-sheen 3s linear infinite;
+    transition: width .3s ease;
+  }
+  @keyframes bar-sheen { to { background-position: -200% 0; } }
+  .modal-progress-row {
+    display: flex; justify-content: space-between; margin-top: 8px;
+    font-size: 12px; color: var(--text); font-family: ui-monospace, Menlo, monospace;
   }
 
   /* --- download modal --- */
   .modal-overlay {
     position: fixed; inset: 0; z-index: 1000;
-    background: rgba(5, 7, 10, .72); backdrop-filter: blur(3px);
+    background: rgba(4, 6, 10, .74); backdrop-filter: blur(4px);
     display: flex; align-items: center; justify-content: center; padding: 24px;
   }
   .modal {
@@ -175,30 +259,18 @@
   }
   .modal-head {
     display: flex; align-items: center; gap: 10px;
-    padding: 16px 18px; border-bottom: 1px solid var(--border);
+    padding: 15px 18px; border-bottom: 1px solid var(--border-soft);
   }
   .modal-title { flex: 1; font-size: 14px; font-weight: 600; color: var(--text); }
   .modal-close {
     border: none; background: none; color: var(--muted); font-size: 22px; line-height: 1;
-    cursor: pointer; padding: 0 4px; border-radius: 6px;
+    cursor: pointer; padding: 0 4px; border-radius: 6px; font-family: inherit;
   }
   .modal-close:hover { color: var(--text); background: var(--panel-2); }
   .modal-body { padding: 18px; }
-  .modal-progress-track {
-    background: var(--panel-2); border: 1px solid var(--border);
-    border-radius: 999px; overflow: hidden; height: 10px;
-  }
-  .modal-progress-bar {
-    height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-2));
-    transition: width .3s ease;
-  }
-  .modal-progress-row {
-    display: flex; justify-content: space-between; margin-top: 8px;
-    font-size: 12px; color: var(--text); font-family: ui-monospace, Menlo, monospace;
-  }
   .modal-size { margin-top: 4px; font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
   .modal-log {
-    max-height: 160px; margin-top: 12px; border: 1px solid var(--border);
+    max-height: 160px; margin-top: 12px; border: 1px solid var(--border-soft);
     border-radius: 10px;
   }
   .modal .error-text { padding: 10px 0 0; }
@@ -222,6 +294,11 @@
   }
   .verify-result ul { margin: 6px 0 0; padding-left: 18px; }
   .verify-result li { margin-top: 2px; }
+
+  @media (max-width: 560px) {
+    .card { padding: 22px; }
+    .input-grid, .row { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -229,18 +306,20 @@
     <h1>🎙️ Auto-video-dub</h1>
     <p class="subtitle">Upload a video to translate its speech into your chosen target language. The translated voice track is added as an additional audio track alongside the original.</p>
 
-    <div class="file-row">
-      <label class="file-btn" id="file-btn" for="file">🎬 Choose file</label>
-      <span class="file-name" id="file-name">no file selected</span>
+    <div class="section-label">Source</div>
+    <div class="input-grid">
+      <label class="tile" id="file-btn" for="file">
+        <span class="tile-head">🎬 Video file<span class="spacer"></span><span class="tile-cta">Choose…</span></span>
+        <span class="tile-value" id="file-name">no file selected</span>
+      </label>
+      <div class="tile">
+        <span class="tile-head">📁 Video folder<span class="spacer"></span><button id="pick-folder-btn" class="tile-cta" type="button">Browse…</button></span>
+        <span class="tile-value" id="folder-name">no folder selected</span>
+      </div>
       <input type="file" id="file" accept="video/*,.mkv,.mp4,.mov,.webm">
     </div>
 
-    <div class="file-row">
-      <input type="text" id="folder" class="folder-input"
-             placeholder="folder path — every video inside is translated; results are saved next to the originals">
-      <button id="pick-folder-btn" class="file-btn" type="button" style="flex: 0 0 auto;">📁 Browse…</button>
-    </div>
-
+    <div class="section-label">Models</div>
     <div class="models-section">
       <div class="models-row">
         <button id="check-models-btn" class="secondary-btn small" type="button">🔍 Check models</button>
@@ -300,6 +379,7 @@
       <button id="download-diarize-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
     </div>
 
+    <div class="section-label">Voice &amp; language</div>
     <div class="row">
       <div class="field">
         <label for="speaker">Speaker</label>
@@ -331,8 +411,6 @@
           <option value="Spanish">Spanish</option>
         </select>
       </div>
-    </div>
-    <div class="row">
       <div class="field">
         <label for="source_language">Source language</label>
         <select id="source_language">
@@ -369,8 +447,6 @@
           <option value="Vietnamese">Vietnamese</option>
         </select>
       </div>
-    </div>
-    <div class="row">
       <div class="field">
         <label for="translate_model">Translation model</label>
         <select id="translate_model">
@@ -383,17 +459,16 @@
       </div>
     </div>
 
+    <div class="section-label">Output</div>
     <div class="field">
-      <label>
+      <label class="switch-label" for="embed-subtitles">
         <input type="checkbox" id="embed-subtitles" checked> 📝 Embed subtitles into video file
       </label>
     </div>
-
     <div class="field">
       <label for="original_volume">🎚️ Original volume — source audio mixed under the translation
         (<span id="original-volume-value">30</span>%)</label>
       <input type="range" id="original_volume" min="0" max="100" step="1" value="30"
-             style="width: 100%; accent-color: var(--accent);"
              oninput="document.getElementById('original-volume-value').textContent = this.value">
     </div>
 
@@ -437,6 +512,10 @@
         <div class="modal-progress-row">
           <span id="job-progress-text">0%</span>
           <span id="job-progress-detail"></span>
+        </div>
+        <div class="modal-progress-row" id="job-progress-time" style="display:none">
+          <span id="job-progress-elapsed"></span>
+          <span id="job-progress-eta"></span>
         </div>
       </div>
       <div class="log" id="log"></div>
@@ -497,7 +576,8 @@
   const fileBtn = document.getElementById('file-btn');
   const fileInput = document.getElementById('file');
   const fileName = document.getElementById('file-name');
-  const folderInput = document.getElementById('folder');
+  const folderName = document.getElementById('folder-name');
+  let selectedFolder = '';
   const runRow = document.getElementById('run-row');
   const stopBtn = document.getElementById('stop-btn');
   const resumeBtn = document.getElementById('resume-btn');
@@ -532,6 +612,8 @@
     if (!file) return;
     fileName.textContent = file.name;
     fileBtn.classList.add('has-file');
+    // A picked file replaces a folder selection (the two are exclusive).
+    setFolder('');
     // stash the File object on the input for the form submission
     const dt = new DataTransfer();
     dt.items.add(file);
@@ -539,19 +621,26 @@
     updateTranslateBtn();
   }
 
-  // The Translate button is enabled when a file is picked or a folder path typed.
+  // The folder comes from the native dialog only; the span shows the current
+  // selection and selectedFolder carries it to the form submission.
+  function setFolder(path) {
+    selectedFolder = (path || '').trim();
+    folderName.textContent = selectedFolder || 'no folder selected';
+    updateTranslateBtn();
+  }
+
+  // The Translate button is enabled when a file or a folder is picked.
   function updateTranslateBtn() {
     const hasFile = fileInput.files && fileInput.files.length > 0;
-    btn.disabled = !(hasFile || folderInput.value.trim());
+    btn.disabled = !(hasFile || selectedFolder);
   }
 
   // Click on the compact button triggers the hidden file input.
   fileBtn.addEventListener('click', (e) => { e.preventDefault(); fileInput.click(); });
   fileInput.addEventListener('change', (e) => setFile(e.target.files[0]));
-  folderInput.addEventListener('input', updateTranslateBtn);
 
   // The Browse… button asks the server (same machine) to open a native folder
-  // dialog and fills the folder field with the chosen path.
+  // dialog and records the chosen path.
   const pickFolderBtn = document.getElementById('pick-folder-btn');
   pickFolderBtn.addEventListener('click', async () => {
     pickFolderBtn.disabled = true;
@@ -561,14 +650,13 @@
       const res = await fetch('/pick-folder', { method: 'POST' });
       const data = await res.json();
       if (res.ok && data.folder) {
-        folderInput.value = data.folder;
         // A picked folder replaces a file selection (the two are exclusive).
         if (fileInput.files && fileInput.files.length > 0) {
           fileInput.value = '';
           fileName.textContent = 'no file selected';
           fileBtn.classList.remove('has-file');
         }
-        updateTranslateBtn();
+        setFolder(data.folder);
       } else if (data.error && !/cancelled/i.test(data.error)) {
         errorText.textContent = data.error;
         errorText.style.display = 'block';
@@ -1495,6 +1583,38 @@
     detail.title = prog.detail || '';
   }
 
+  // Elapsed / ETA line under the bar. elapsed is the job's wall-clock time
+  // since it was created; the ETA assumes the remaining percent progresses at
+  // the same average rate, so it is rough by design (hence the "~").
+  function formatDuration(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  }
+
+  function renderRunTime(data) {
+    const row = document.getElementById('job-progress-time');
+    const elapsedEl = document.getElementById('job-progress-elapsed');
+    const etaEl = document.getElementById('job-progress-eta');
+    if (!row || !elapsedEl || !etaEl) return;
+    if (!data || (data.status !== 'running' && data.status !== 'queued')) {
+      row.style.display = 'none';
+      return;
+    }
+    row.style.display = 'flex';
+    const elapsed = Number(data.elapsed) || 0;
+    elapsedEl.textContent = '⏱ elapsed ' + formatDuration(elapsed);
+    const pct = data.progress
+      ? Math.max(0, Math.min(100, Number(data.progress.percent) || 0))
+      : 0;
+    etaEl.textContent = (pct > 0 && pct < 100)
+      ? 'ETA ~' + formatDuration(elapsed * (100 - pct) / pct)
+      : 'ETA —';
+  }
+
   async function poll(jobId) {
     if (currentJobId !== jobId) return;
     try {
@@ -1549,7 +1669,9 @@
         btn.disabled = false;
         btn.textContent = 'Translate';
       }
+      renderRunTime(data);
     } catch (err) {
+      renderRunTime(null);
       setStatus('error', 'Connection error');
       errorText.textContent = String(err);
       errorText.style.display = 'block';
@@ -1606,13 +1728,7 @@
 
   btn.addEventListener('click', async () => {
     const file = fileInput.files[0];
-    const folder = folderInput.value.trim();
-    if (file && folder) {
-      setStatus('error', 'Choose a file or a folder');
-      errorText.textContent = 'A file and a folder are both set — clear one of them.';
-      errorText.style.display = 'block';
-      return;
-    }
+    const folder = selectedFolder;
     if (!file && !folder) return;
 
     if (polling) clearTimeout(polling);

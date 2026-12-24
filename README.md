@@ -190,7 +190,7 @@ Speakers are detected with **DiariZen** (BUT Speech@FIT DiariZen toolkit, WavLM 
 
 The page has:
 
-- 📁 A file picker for the MKV video (up to 2 GB) — click or drag a file onto the card — or a **folder path** (typed or chosen with **📁 Browse…**, which opens a native folder dialog on this machine): every video inside is translated in one batch and the results are saved next to the originals on disk (no download links).
+- 📁 A file picker for the MKV video (up to 2 GB) — click or drag a file onto the card — or a folder chosen with **📁 Browse…**, which opens a native folder dialog on this machine: every video inside is translated in one batch and the results are saved next to the originals on disk (no download links).
 - 🔍 **Check models** — verifies all five model snapshots are present (✅ all downloaded / ⚠️ N missing); ⬇️ **Download all models** fetches the missing ones into `models/` with a live status log.
 - 🎛️ Controls: speaker (default `Uncle_Fu`, or **Clone** to copy the voice from the original track), target language (dropdown, default `Russian`), source language (Auto-detect by default, or any of the 30 languages Qwen3-ASR supports), translation model, original-audio volume slider, subtitle embedding, QA / phrase-level toggles. The Demucs and diarization models are fixed (`mdx_extra` / DiariZen) and no longer offered as UI pickers.
 - 📊 **Live progress bar** — stage (Transcribing → Translating → Synthesizing → Mixing), percent and a detail line (current context window, dubbing unit, QA chunk), parsed from the pipeline log and shown above the streaming log.

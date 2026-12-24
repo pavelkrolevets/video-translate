@@ -303,7 +303,7 @@ def test_ui_folder_plumbing() -> None:
         app.subprocess.Popen = old_popen
 
     html = app.app.test_client().get("/").get_data(as_text=True)
-    check("page has the folder input", 'id="folder"' in html)
+    check("page shows the picked folder", 'id="folder-name"' in html and "selectedFolder" in html)
     check("page submits the folder field", "form.append('folder', folder)" in html)
     check("page hides download links for folder jobs", "data.folder" in html)
 

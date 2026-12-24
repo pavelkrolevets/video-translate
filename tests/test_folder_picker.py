@@ -223,10 +223,11 @@ def test_pick_folder_route() -> None:
 def test_page_markup() -> None:
     print("UI page markup:")
     html = app.app.test_client().get("/").get_data(as_text=True)
-    check("Browse button present next to the folder field",
-          'id="pick-folder-btn"' in html and "Browse" in html)
+    check("Browse button present", 'id="pick-folder-btn"' in html and "Browse" in html)
+    check("no folder text input remains", '<input type="text" id="folder"' not in html)
+    check("chosen folder shown in a read-only span", 'id="folder-name"' in html)
     check("handler calls the /pick-folder route", "/pick-folder" in html)
-    check("handler fills the folder input", "folderInput.value = data.folder" in html)
+    check("handler records the chosen folder", "setFolder(data.folder)" in html)
     check("handler re-enables the Translate button",
           html.count("updateTranslateBtn") >= 2)
 

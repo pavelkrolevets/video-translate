@@ -2015,8 +2015,8 @@ def pick_folder():
 
     Browsers cannot hand a web page an absolute folder path, but this UI is
     served on the same machine, so the server opens the picker and the page
-    fills the folder field with the result. The path is only pre-filled here;
-    /translate validates it again when the batch starts.
+    records the result. The path is only stored client-side; /translate
+    validates it again when the batch starts.
     """
     try:
         path = _native_folder_dialog()

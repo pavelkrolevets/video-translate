@@ -183,7 +183,10 @@ def test_index_serves_progress_bar() -> None:
     html = r.get_data(as_text=True)
     for marker in ['id="job-progress"', 'id="job-progress-bar"',
                    'id="job-progress-text"', 'id="job-progress-detail"',
-                   'function renderProgress']:
+                   'function renderProgress', 'id="job-progress-time"',
+                   'id="job-progress-elapsed"', 'id="job-progress-eta"',
+                   'function renderRunTime', 'renderRunTime(data)',
+                   'function formatDuration']:
         check(f"page contains {marker}", marker in html)
     check("poll() feeds renderProgress from /status", "renderProgress(data.status" in html)
     check("done branch forces 100%", "renderProgress({ percent: 100" in html)
