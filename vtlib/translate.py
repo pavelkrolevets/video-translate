@@ -125,6 +125,32 @@ def _generate(trans_model, trans_tok, messages, device, max_new_tokens,
     cleaned = clean_translation(raw)
     return _fix_repeated_words(cleaned)
 
+def _generate_batch(trans_model, trans_tok, messages_list: list[list[dict]], device,
+                    max_new_tokens: int, temperature: float | None = None,
+                    top_p: float | None = None) -> list[str]:
+    """Generate one response per message list in a single batched call.
+
+    Independent generations (glossary back-translations, per-unit re-translations,
+    suspect re-rolls) go over as one left-padded batch instead of one call per
+    item, which keeps the GPU busy through the whole set. Cleaning mirrors
+    _generate; sampling mirrors its temperature/top_p behaviour.
+    """
+    if not messages_list:
+        return []
+    prompts = [trans_tok.apply_chat_template(m, tokenize=False, add_generation_prompt=True,
+                                             enable_thinking=False) for m in messages_list]
+    inputs = trans_tok(prompts, return_tensors="pt", padding=True, padding_side="left").to(device)
+    gen_kwargs = {"max_new_tokens": max_new_tokens, "do_sample": temperature is not None}
+    if temperature is not None:
+        gen_kwargs["temperature"] = temperature
+        if top_p is not None:
+            gen_kwargs["top_p"] = top_p
+    with torch.no_grad():
+        output_ids = trans_model.generate(**inputs, **gen_kwargs)
+    new_ids = output_ids[:, inputs["input_ids"].shape[1]:]
+    raws = trans_tok.batch_decode(new_ids, skip_special_tokens=True)
+    return [_fix_repeated_words(clean_translation(raw)) for raw in raws]
+
 def _backtranslate(trans_model, trans_tok, text: str, source_lang: str, target_lang: str,
                    device, verbose: bool) -> str:
     """Translate the (target-language) translation back to the source language for QA verification."""
@@ -224,6 +250,91 @@ def _qa_gate(trans_model, trans_tok, chunk: str, translation: str, source_lang: 
     log(f"    QA: kept best candidate (score {best_key[0]:.2f})", verbose)
     return best_text, False
 
+def _condense_messages(chunk: str, translation: str, budget_chars: int,
+                       source_lang: str, target_lang: str, brief: str = "") -> list[dict]:
+    """Compression prompt for a unit whose length would force an unplayable speed.
+
+    The dub voice can say at most `budget_chars` characters in this slot at a pace
+    that stays intelligible; the model compresses the existing translation (not a
+    fresh re-translation): core meaning, facts, numbers and names stay, modifiers
+    and redundant clauses go. Established words only - the same anti-coinage rule
+    as the review pass.
+    """
+    system = (
+        f"You are a dubbing editor. The {target_lang} line below must be spoken in a short "
+        f"video slot, and the voice can fit only about {budget_chars} characters into it at "
+        f"a pace that stays intelligible. Compress the line to at most {budget_chars} "
+        f"characters: keep the core meaning and every key fact, number and name; drop "
+        f"modifiers, hedging and redundant clauses. Use only well-established words - "
+        f"never invent one. Output ONLY the compressed {target_lang} line."
+    )
+    if brief:
+        system += (
+            "\n\n---CONTEXT BRIEF (what the whole video is about; go with it, do not lose it)---\n"
+            f"{brief}\n"
+        )
+    user = (
+        f"---SOURCE ({source_lang}):\n{chunk}\n\n"
+        f"---CURRENT {target_lang} LINE ({len(translation)} chars, too long for the slot):\n"
+        f"{translation}\n\n"
+        f"Compress it to at most {budget_chars} characters. Output only the compressed line."
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+def _condense_gate(trans_model, trans_tok, chunk: str, condensed: str, source_lang: str,
+                   target_lang: str, device, verbose: bool) -> tuple[bool, float | None]:
+    """One-shot relaxed meaning check for a condensed candidate (no retries).
+
+    Condensation drops modifiers by design, so it is scored against relaxed floors
+    instead of the normal QA gate: embedding similarity to the source when the
+    embedder is available, otherwise back-translation overlap. A failed candidate
+    never replaces the original - placement then ratchets exactly as before.
+    Returns (passed, score or None).
+    """
+    semantic = _embedding_similarity(chunk, condensed, device)
+    if semantic is not None:
+        return semantic >= CONDENSE_SEMANTIC_FLOOR, semantic
+    back = _backtranslate(trans_model, trans_tok, condensed, source_lang, target_lang,
+                          device, verbose)
+    lexical = _text_similarity(chunk, back)
+    return lexical >= CONDENSE_LEXICAL_FLOOR, lexical
+
+def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
+                    source_lang: str, target_lang: str, brief: str, device, verbose: bool,
+                    idx: int, n: int) -> tuple[str, bool]:
+    """Compress an extreme-overflow unit once; keep the result only if it passes.
+
+    A unit longer than capacity x CONDENSE_OVERFLOW_FACTOR would have to be played
+    back at more than that speed to fit its slot - a speed no time-stretch keeps
+    intelligible. Returns (text, condensed); on any failure the full line stays and
+    placement ratchets exactly as before, so this is never worse than not trying.
+    """
+    if cap <= 0 or len(cand) <= cap * CONDENSE_OVERFLOW_FACTOR:
+        return cand, False
+    budget = max(20, int(cap * CONDENSE_TARGET_FACTOR))
+    log(f"  [{idx+1}/{n}] {len(cand)} chars vs capacity {cap:.0f}: "
+        f"extreme overflow - condensing to <= {budget} chars", verbose)
+    msgs = _condense_messages(chunk, cand, budget, source_lang, target_lang, brief)
+    condensed = _fix_repeated_words(
+        _generate(trans_model, trans_tok, msgs, device, DEFAULT_MAX_NEW_TOKENS_TRANSLATE)
+    ).strip()
+    if not condensed:
+        log("    condensation produced no output: keeping the full line", verbose)
+        return cand, False
+    ok, score = _condense_gate(trans_model, trans_tok, chunk, condensed,
+                               source_lang, target_lang, device, verbose)
+    score_s = f"{score:.2f}" if score is not None else "n/a"
+    if ok:
+        log(f"    condensed {len(cand)} -> {len(condensed)} chars "
+            f"(meaning {score_s}): keeping the compressed line", verbose)
+        return condensed, True
+    log(f"    condensed candidate failed the meaning gate ({score_s}): keeping the full line",
+        verbose)
+    return cand, False
+
 def _parse_term_pairs(raw: str) -> dict[str, str]:
     """Parse a {"term": "translation"} reply, salvaging complete pairs from a truncated one."""
     cleaned = re.sub(r"^```(?:json)?\s*", "", clean_translation(raw))
@@ -255,9 +366,63 @@ def _term_round_trips(term: str, back: str, semantic: float | None = None) -> bo
     return semantic is not None and semantic >= TERM_BACKTRANSLATE_EMBED_THRESHOLD
 
 
+def _term_backtranslate_messages(rendering: str, source_lang: str, target_lang: str) -> list[dict]:
+    """Back-translation prompt for one proposed term rendering (glossary QA)."""
+    return [
+        {"role": "system", "content": f"Translate the user's {target_lang} term into {source_lang}. "
+                                      "Output only the translation."},
+        {"role": "user", "content": rendering},
+    ]
+
+
+def _term_candidates_messages(term: str, failed_rendering: str, failed_back: str, excerpt: str,
+                              source_lang: str, target_lang: str) -> list[dict]:
+    """Best-of-N retry prompt for a term whose first rendering failed the round-trip check.
+
+    Asks for up to GLOSSARY_TERM_CANDIDATES distinct established renderings in one
+    reply (numbered lines) instead of a single alternative: a weak model's second
+    guess is often as wrong as its first, so the retry keeps the best candidate
+    that round-trips rather than betting on one. The failed rendering and its
+    back-translation are named explicitly - showing the model what its previous
+    attempt actually meant gives the retry a direction (the term-level analogue of
+    `_retry_translation`'s feedback block). Without it, a weak model re-proposes
+    the same wrong rendering and the term is dropped - leaving the translator to
+    fill the vacuum with a hallucinated one ("lighthouse" -> "фароль").
+    """
+    n = GLOSSARY_TERM_CANDIDATES
+    feedback = (f" A previous attempt rendered it as \"{failed_rendering}\", which "
+                f"back-translates to \"{failed_back}\" - that is not the term.") if failed_rendering else ""
+    return [
+        {"role": "system", "content": f"Translate the {source_lang} term \"{term}\" into {target_lang} "
+                                      "the way a professional dubbing translator would render it in the "
+                                      "transcript below. Prefer the established equivalent of the term."
+                                      + feedback +
+                                      f" List up to {n} distinct established {target_lang} renderings, "
+                                      "one per line, numbered 1., 2., ... Use only well-established "
+                                      "words - never invent one. Output only the numbered lines."
+                                      "\n\n---TRANSCRIPT EXCERPT---\n" + excerpt},
+        {"role": "user", "content": term},
+    ]
+
+
+_CAND_LINE_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s*")
+
+
+def _parse_candidate_lines(raw: str, limit: int) -> list[str]:
+    """Parse a numbered candidate list ("1. маяк") into clean rendering strings."""
+    out: list[str] = []
+    for line in raw.splitlines():
+        line = _CAND_LINE_RE.sub("", line.strip()).strip().strip("*\"'«» ").strip()
+        if line and line not in out:
+            out.append(line)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def build_glossary(trans_model, trans_tok, source_text: str, target_lang: str,
                    device, verbose: bool, source_lang: str = "English",
-                   user_glossary: dict[str, str] | None = None) -> dict[str, str]:
+                   user_glossary: dict[str, str] | None = None) -> tuple[dict[str, str], list[str]]:
     """Build the term map pinned into every translation prompt.
 
     The model proposes at most GLOSSARY_MAX_TERMS recurring names and key terms with
@@ -265,8 +430,12 @@ def build_glossary(trans_model, trans_tok, source_text: str, target_lang: str,
     its complete pairs). Each rendering is then back-translated on its own and kept
     only if it maps back to the source term: a small model can confidently propose a
     wrong rendering (e.g. "lighthouse" -> "фарфор"/"фонарь"), and pinning it into every
-    prompt would spread the error to the whole video. `user_glossary` entries
-    (--glossary FILE) are trusted as-is and take precedence.
+    prompt would spread the error to the whole video. A failed rendering gets one
+    best-of-N retry (up to GLOSSARY_TERM_CANDIDATES established alternatives, the
+    best round-tripping one kept); a term whose candidates all fail is dropped and
+    reported as risky so the translation stage can review every chunk that mentions
+    it. `user_glossary` entries (--glossary FILE) are trusted as-is and take
+    precedence. Returns (glossary, risky_terms).
     """
     user_glossary = {k: v for k, v in (user_glossary or {}).items() if k.strip() and v.strip()}
     if len(source_text) > GLOSSARY_MAX_SOURCE_CHARS:
@@ -294,45 +463,67 @@ def build_glossary(trans_model, trans_tok, source_text: str, target_lang: str,
 
     verified: dict[str, str] = {}
     rejected: list[str] = []
-    # Short excerpt for the hint retry: gives the model the term's context so a
+    risky: list[str] = []
+    # Short excerpt for the retry prompt: gives the model the term's context so a
     # dropped rendering can be replaced instead of left unpinned.
     excerpt = source_text[:2000]
-    for term, rendering in list(proposed.items())[:GLOSSARY_MAX_TERMS]:
-        if term in user_glossary:
-            continue
-        messages = [
-            {"role": "system", "content": f"Translate the user's {target_lang} term into {source_lang}. "
-                                          "Output only the translation."},
-            {"role": "user", "content": rendering},
-        ]
-        back = _generate(trans_model, trans_tok, messages, device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
-        semantic = _embedding_similarity(term, back, device)
-        if _term_round_trips(term, back, semantic):
-            verified[term] = rendering
-            continue
-        # One retry with context before dropping: ask for a better rendering of the
-        # term, back-translate it, and re-check. A dropped term leaves a vacuum the
-        # model fills with hallucinated ones ("лещинская линза" for "Fresnel lens").
-        hint_messages = [
-            {"role": "system", "content": f"Translate the {source_lang} term \"{term}\" into {target_lang} "
-                                          "the way a professional dubbing translator would render it in the "
-                                          "transcript below. Prefer the established equivalent of the term. "
-                                          "Output only the translation.\n\n---TRANSCRIPT EXCERPT---\n" + excerpt},
-            {"role": "user", "content": term},
-        ]
-        rendering2 = _generate(trans_model, trans_tok, hint_messages, device,
-                               DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
-        back2 = _generate(trans_model, trans_tok,
-                          [{"role": "system", "content": f"Translate the user's {target_lang} term into "
-                                                         f"{source_lang}. Output only the translation."},
-                           {"role": "user", "content": rendering2}],
-                          device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
-        semantic2 = _embedding_similarity(term, back2, device)
-        if rendering2.strip() and rendering2.strip() != rendering and \
-                _term_round_trips(term, back2, semantic2):
-            verified[term] = rendering2
-        else:
-            rejected.append(f"{term} → {rendering} (back: {back!r})")
+    entries = [(t, r) for t, r in list(proposed.items())[:GLOSSARY_MAX_TERMS]
+               if t not in user_glossary]
+    if entries:
+        # Every proposed rendering is back-translated in one batched call (the
+        # checks are independent), then scored against its source term.
+        backs = _generate_batch(trans_model, trans_tok,
+                                [_term_backtranslate_messages(r, source_lang, target_lang)
+                                 for _, r in entries],
+                                device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
+        retry_entries: list[tuple[str, str, str]] = []
+        for (term, rendering), back in zip(entries, backs):
+            semantic = _embedding_similarity(term, back, device)
+            if _term_round_trips(term, back, semantic):
+                verified[term] = rendering
+            else:
+                retry_entries.append((term, rendering, back))
+        # Best-of-N retry before dropping: ask for up to GLOSSARY_TERM_CANDIDATES
+        # established alternatives per failed term (one batched call), back-translate
+        # every candidate (one more batched call) and keep the best candidate that
+        # round-trips. A weak model's second guess is often as wrong as its first, so
+        # the retry keeps the best of several instead of betting on one. A term whose
+        # candidates all fail is dropped and reported as risky: the translation stage
+        # then reviews every chunk that mentions it instead of letting the embedding
+        # fast path wave a coinage through ("лещинская линза" for "Fresnel lens").
+        if retry_entries:
+            cand_raws = _generate_batch(
+                trans_model, trans_tok,
+                [_term_candidates_messages(t, r, b, excerpt, source_lang, target_lang)
+                 for t, r, b in retry_entries],
+                device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_CANDIDATES)
+            # Flatten (failed-term index, candidate) pairs for one batched
+            # back-translation; a candidate repeating the failed rendering is skipped.
+            pairs: list[tuple[int, str]] = []
+            for ei, raw in enumerate(cand_raws):
+                for cand in _parse_candidate_lines(raw, GLOSSARY_TERM_CANDIDATES):
+                    if cand != retry_entries[ei][1].strip():
+                        pairs.append((ei, cand))
+            best: dict[int, tuple[float, str]] = {}  # retry index -> (score, candidate)
+            if pairs:
+                cand_backs = _generate_batch(
+                    trans_model, trans_tok,
+                    [_term_backtranslate_messages(c, source_lang, target_lang) for _, c in pairs],
+                    device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
+                for (ei, cand), back in zip(pairs, cand_backs):
+                    term = retry_entries[ei][0]
+                    semantic = _embedding_similarity(term, back, device)
+                    if not _term_round_trips(term, back, semantic):
+                        continue
+                    score = semantic if semantic is not None else _text_similarity(term, back)
+                    if ei not in best or score > best[ei][0]:
+                        best[ei] = (score, cand)
+            for ei, (term, rendering, back) in enumerate(retry_entries):
+                if ei in best:
+                    verified[term] = best[ei][1]
+                else:
+                    rejected.append(f"{term} → {rendering} (back: {back!r})")
+                    risky.append(term)
 
     glossary = {**user_glossary, **verified}  # user entries first: prompts pin the first 20
     if user_glossary:
@@ -342,7 +533,10 @@ def build_glossary(trans_model, trans_tok, source_text: str, target_lang: str,
     if rejected:
         log(f"  glossary: dropped {len(rejected)} rendering(s) that do not round-trip: "
             + "; ".join(rejected), verbose)
-    return glossary
+    if risky:
+        log(f"  glossary: {len(risky)} term(s) with no verified rendering "
+            f"(chunks mentioning them will be reviewed): {', '.join(risky)}", verbose)
+    return glossary, risky
 
 def _extract_suspicious_terms(translation: str, glossary: dict[str, str], source: str) -> list[str]:
     """Capitalized tokens in a translation that may be hallucinated proper nouns.
@@ -423,22 +617,20 @@ def check_terminology(trans_model, trans_tok, source_chunks: list[str],
         suspects = _extract_suspicious_terms(translation, glossary, source)
         if not suspects:
             continue
-        bad: list[str] = []
         source_words = {w.lower() for w in _words(source)}
-        for term in suspects:
-            if term in legit_cache:
-                legit = legit_cache[term]
-            else:
-                back = _generate(trans_model, trans_tok,
-                                 [{"role": "system", "content":
-                                   f"Translate the user's {target_lang} word into {source_lang}. "
-                                   "Output only the translation."},
-                                  {"role": "user", "content": term}],
-                                 device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
-                legit = bool(_words(back) & source_words)
-                legit_cache[term] = legit
-            if not legit:
-                bad.append(term)
+        pending = [t for t in suspects if t not in legit_cache]
+        if pending:
+            # The term back-translations are independent: one batched call.
+            backs = _generate_batch(
+                trans_model, trans_tok,
+                [[{"role": "system", "content":
+                   f"Translate the user's {target_lang} word into {source_lang}. "
+                   "Output only the translation."},
+                  {"role": "user", "content": t}] for t in pending],
+                device, DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM)
+            for t, back in zip(pending, backs):
+                legit_cache[t] = bool(_words(back) & source_words)
+        bad = [t for t in suspects if not legit_cache[t]]
         if not bad:
             continue
         old_sim = _embedding_similarity(source, translation, device)
@@ -555,8 +747,15 @@ def _translation_messages(chunk: str, prev_chunks: list[str], glossary: dict[str
 
 def _review_messages(chunk: str, translation: str, glossary: dict[str, str],
                      source_lang: str, target_lang: str,
-                     brief: str = "") -> list[dict]:
-    """Build review messages for the review step."""
+                     brief: str = "", risky_terms: list[str] | None = None) -> list[dict]:
+    """Build review messages for the review step.
+
+    `risky_terms` names the source terms the glossary could not verify (every
+    proposed rendering failed the round-trip check). The reviewer is told to
+    render them with an established equivalent, a transliteration or a short
+    periphrasis - never with an invented word - because these are exactly the
+    terms a weak model fills with coinages ("lighthouse" -> "фароль").
+    """
     system = (
         f"You are a dubbing translation reviewer. The source is in {source_lang} and the "
         f"translation below is in {target_lang}. Fix errors (meaning, grammar, wording) and "
@@ -572,10 +771,21 @@ def _review_messages(chunk: str, translation: str, glossary: dict[str, str],
         system += (
             f"\n\nUse these translations for recurring terms:\n{terms}\n"
         )
+    if risky_terms:
+        system += (
+            f"\n\nThese {source_lang} terms have no verified {target_lang} rendering yet: "
+            f"{', '.join(risky_terms)}. Render each with an established equivalent, a "
+            f"transliteration, or a short periphrasis - never with an invented word.\n"
+        )
     rules = (
         "\n\nRules:\n"
         f"- The source text is:\n{chunk}\n"
         "- Keep the meaning correct; do not add anything new and do not delete anything\n"
+        "- Keep who-did-what-to-whom exactly: never swap the agent and the patient of an "
+        "action (the source decides which is which)\n"
+        "- Keep every number, quantity, name and unit from the source exactly; never round, "
+        "convert or invent them\n"
+        "- Use only well-established words of the target language; never invent or coin a word\n"
         f"- Output the corrected text in {target_lang} only\n"
         "- Check grammar carefully: correct gender, number and case agreement, correct "
         "verb forms and word order; fix every agreement error you find\n"
@@ -629,6 +839,38 @@ def _parse_numbered_translation(raw: str, expected: int) -> dict[int, str] | Non
     return {i: parsed[i] for i in sorted(parsed)}
 
 
+def _scan_numbered_translation(raw: str, expected: int) -> tuple[dict[int, str], list[int]]:
+    """Parse "N: translation" output, keeping every segment that parses cleanly.
+
+    Same line logic as _parse_numbered_translation (unnumbered lines continue the
+    previous segment), but a partially broken output is salvaged instead of
+    rejected whole: returns (parsed, missing) where parsed holds the segments
+    with a valid in-range, non-duplicated index and non-empty text, and missing
+    lists the expected indices that did not parse. A duplicated or out-of-range
+    numbered line is dropped and breaks the continuation chain, so the lines
+    after it cannot attach to the wrong segment.
+    """
+    raw_parsed: dict[int, str] = {}
+    last: int | None = None
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = _NUM_PREFIX_RE.match(line)
+        if m:
+            idx = int(m.group(1))
+            if 1 <= idx <= expected and idx not in raw_parsed:
+                raw_parsed[idx] = m.group(2).strip().strip("*").strip()
+                last = idx
+            else:
+                last = None  # garbage line: continuations after it are orphaned
+        elif last is not None:
+            raw_parsed[last] = (raw_parsed[last] + " " + line).strip()
+    parsed = {i: t.strip() for i, t in raw_parsed.items() if t.strip()}
+    missing = [i for i in range(1, expected + 1) if i not in parsed]
+    return parsed, missing
+
+
 def _split_full_context_windows(chunks: list[str]) -> list[tuple[int, int]]:
     """Group consecutive chunk indices into windows of at most FULL_CONTEXT_WINDOW_CHARS.
 
@@ -672,6 +914,9 @@ def _full_context_messages(segments: list[str], tail: list[str], glossary: dict[
         "\n\nRules:\n"
         f"- Write ONLY in {target_lang}; the source language must not appear in the output\n"
         "- Keep the meaning exact; do not add, omit, or invent content\n"
+        "- Keep numbers, quantities, and who-does-what-to-whom exactly as in the source\n"
+        "- Use well-established, commonly used words; never invent a word or use one "
+        "that does not exist in the language\n"
         "- Write it as natural spoken dialogue, not written prose\n"
         "- Output EXACTLY ONE LINE per segment, in the form \"N: translation\", where N is "
         "the segment number from the input\n"
@@ -721,27 +966,54 @@ def translate_full_context(trans_model, trans_tok, chunks: list[str], device, ve
             f"{sum(len(s) for s in segments)} chars) ...", verbose)
         messages = _full_context_messages(segments, tail[-FULL_CONTEXT_TAIL_UNITS:],
                                           glossary, source_lang, target_lang, brief)
-        parsed = _parse_numbered_translation(
-            _generate(trans_model, trans_tok, messages, device, FULL_CONTEXT_MAX_NEW_TOKENS),
-            len(segments))
+        raw = _generate(trans_model, trans_tok, messages, device, FULL_CONTEXT_MAX_NEW_TOKENS)
+        parsed = _parse_numbered_translation(raw, len(segments))
+        raw2 = None
         if parsed is None:
             log("    window output did not parse; retrying with sampling ...", verbose)
-            parsed = _parse_numbered_translation(
-                _generate(trans_model, trans_tok, messages, device, FULL_CONTEXT_MAX_NEW_TOKENS,
-                          temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P),
-                len(segments))
+            raw2 = _generate(trans_model, trans_tok, messages, device, FULL_CONTEXT_MAX_NEW_TOKENS,
+                             temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
+            parsed = _parse_numbered_translation(raw2, len(segments))
         if parsed is not None:
             for j, text in parsed.items():
                 out[a + j - 1] = clean_translation(text) or text
             tail.extend(out[a:b])
             continue
-        log("    retry also failed; translating the window's chunks individually ...", verbose)
-        for idx in range(a, b):
+
+        # Salvage what both attempts produced, re-ask only for the segments still
+        # missing (one targeted window instead of one call per chunk), and fall back
+        # to per-chunk translation only for whatever remains - a window that is
+        # partly broken must not cost the whole transcript its full-context pass.
+        salvaged, missing = _scan_numbered_translation(raw, len(segments))
+        if raw2 is not None:
+            salvaged2, _ = _scan_numbered_translation(raw2, len(segments))
+            for j, text in salvaged2.items():
+                salvaged.setdefault(j, text)
+            missing = [j for j in missing if j not in salvaged]
+        if missing and len(missing) < len(segments):
+            log(f"    salvaged {len(segments) - len(missing)}/{len(segments)} segment(s); "
+                f"re-asking for the {len(missing)} missing one(s) ...", verbose)
+            sub = [chunks[a + j - 1] for j in missing]
+            sub_msgs = _full_context_messages(sub, tail[-FULL_CONTEXT_TAIL_UNITS:],
+                                              glossary, source_lang, target_lang, brief)
+            raw3 = _generate(trans_model, trans_tok, sub_msgs, device, FULL_CONTEXT_MAX_NEW_TOKENS)
+            parsed3, missing3 = _scan_numbered_translation(raw3, len(sub))
+            for j, text in parsed3.items():
+                salvaged[missing[j - 1]] = text
+            missing = [missing[j - 1] for j in missing3]
+        still = sorted(missing)
+        if still:
+            log(f"    {len(still)} segment(s) still missing; translating them individually ...",
+                verbose)
+        for j in salvaged:
+            out[a + j - 1] = clean_translation(salvaged[j]) or salvaged[j]
+        for j in still:
+            idx = a + j - 1
             msgs = _translation_messages(chunks[idx], chunks[max(0, idx - CONTEXT_WINDOW_CHUNKS):idx],
                                          glossary, source_lang, target_lang, brief)
             out[idx] = _generate(trans_model, trans_tok, msgs, device,
                                  DEFAULT_MAX_NEW_TOKENS_TRANSLATE)
-            tail.append(out[idx])
+        tail.extend(out[a:b])
     return out
 
 
@@ -766,10 +1038,13 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
                    capacities: list[float] | None = None,
                    max_tempo_shift: float = TEMPO_MAX_SHIFT,
                    mode: str = "full_context") -> tuple[list[str], str, dict]:
-    """Translation with full-document context; length is never a translation constraint.
+    """Translation with full-document context; length is never a translation constraint
+    except for extreme overflow (a unit that would need more than
+    CONDENSE_OVERFLOW_FACTOR x its slot speed gets one compressed re-translation).
 
     0. Build a one-time context brief (what the content is, who speaks, tone) and a
-       terminology glossary from the full source text
+       terminology glossary from the full source text; terms whose every proposed
+       rendering fails the round-trip check are reported as risky
     1. mode="full_context" (default): translate the whole transcript in windows of at
        most FULL_CONTEXT_WINDOW_CHARS source chars (translate_full_context), one output
        line per dubbing chunk, so every chunk is translated with the full document in
@@ -780,28 +1055,38 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
        it), or "suspect" (beyond the ceiling x ALIGN_OVER_MARGIN: likely window
        bleed, re-translated on its own).
     3. Review pass per chunk, skipped when the chunk already passes the semantic QA
-       gate (one LLM call saved per clean chunk)
+       gate (one LLM call saved per clean chunk) - unless the chunk mentions a risky
+       term, which always goes through review (the prompt names those terms)
     4. QA gate: embedding similarity + back-translation verification, with sampled
        retries that see what their rejected candidate actually meant (skippable).
-       Meaning only - no length pressure anywhere: over-long chunks are sped up at
-       placement, under-long chunks simply pause.
+       Meaning only - no length pressure: over-long chunks are sped up at placement,
+       under-long chunks simply pause. The one exception is extreme overflow (more
+       than CONDENSE_OVERFLOW_FACTOR x the slot speed would be needed): the chunk
+       gets one compressed re-translation, kept only if it survives the relaxed
+       meaning gate (`condensed_indices` records which chunks were compressed).
     5. Terminology consistency: hallucinated proper nouns are flagged and the chunk
        re-translated once with the term named as wrong
 
     Returns (translations, brief, info) where info carries "terminology_flags"
     (per-flag log lines for the sidecar), "qa_failed_indices" (chunks whose QA
-    gate exhausted retries; kept best-effort, flagged for human review) and
-    "mode" (the translation mode used).
+    gate exhausted retries; kept best-effort, flagged for human review),
+    "risky_terms"/"risky_by_chunk" (glossary-unverified terms, globally and per
+    chunk), "embedding_qa" ("available"/"unavailable"/"not_used": whether the
+    semantic QA signal actually ran) and "mode" (the translation mode used).
     """
     log(f"Translating {len(text_chunks)} chunk(s) from {source_lang} to {target_lang} "
         f"({'full context' if mode == 'full_context' else 'per chunk'}"
         f"{', with QA' if not skip_qa else ', without QA'}) ...", verbose)
     source_text = "\n".join(text_chunks)
 
-    # Build context brief and glossary once from all source text.
+    # Build context brief and glossary once from all source text. `risky_terms`
+    # are terms whose every proposed rendering failed the round-trip check: they
+    # get no pinned translation, and every chunk that mentions one is forced
+    # through the review pass (the embedding fast path cannot be trusted on a
+    # term the glossary could not verify).
     brief = build_context_brief(trans_model, trans_tok, source_text, source_lang, target_lang, device, verbose)
-    glossary = build_glossary(trans_model, trans_tok, source_text, target_lang, device, verbose,
-                              source_lang=source_lang, user_glossary=user_glossary)
+    glossary, risky_terms = build_glossary(trans_model, trans_tok, source_text, target_lang, device, verbose,
+                                           source_lang=source_lang, user_glossary=user_glossary)
 
     if mode == "full_context":
         translated = translate_full_context(trans_model, trans_tok, text_chunks, device, verbose,
@@ -818,6 +1103,7 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
     # Slot alignment: re-translate chunks the tempo-match ceiling cannot cover
     # (suspected window bleed). Meaning-focused; never a length demand.
     qa_failed: list[int] = []
+    condensed_indices: list[int] = []
     if capacities and mode == "full_context":
         counts = {"fits": 0, "stretch": 0, "suspect": 0}
         suspects: list[int] = []
@@ -834,31 +1120,52 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
                     f"stretch", verbose)
         log(f"  alignment: {counts['fits']} fit, {counts['stretch']} stretch, "
             f"{counts['suspect']} suspect", verbose)
-        for i in suspects:
-            prev = text_chunks[max(0, i - CONTEXT_WINDOW_CHUNKS):i]
-            messages = _translation_messages(text_chunks[i], prev, glossary, source_lang,
-                                             target_lang, brief)
-            cand = _generate(trans_model, trans_tok, messages, device,
-                             DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
-                             temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
-            if cand.strip():
-                translated[i] = cand.strip()
+        if suspects:
+            # Independent re-rolls (each with its own sliding-window context):
+            # one batched sampled generate instead of one call per chunk.
+            msgs = [_translation_messages(text_chunks[i],
+                                          text_chunks[max(0, i - CONTEXT_WINDOW_CHUNKS):i],
+                                          glossary, source_lang, target_lang, brief)
+                    for i in suspects]
+            cands = _generate_batch(trans_model, trans_tok, msgs, device,
+                                    DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
+                                    temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
+            for i, cand in zip(suspects, cands):
+                if cand.strip():
+                    translated[i] = cand.strip()
 
     final: list[str] = []
+    risky_by_chunk: list[list[str]] = [[] for _ in text_chunks]
     for i, chunk in enumerate(text_chunks):
         draft = translated[i]
+        cap = capacities[i] if capacities and i < len(capacities) else 0.0
+        # Terms the glossary could not verify: a chunk mentioning one never takes
+        # the embedding fast path (sentence-level similarity barely moves on a
+        # wrong key term, which is how coinages like "фароль" survived review),
+        # and the review prompt names them so the reviewer can fix them directly.
+        risky_here = [t for t in risky_terms if t.lower() in chunk.lower()] if risky_terms else []
+        risky_by_chunk[i] = risky_here
         # Fast path: a draft that already passes the semantic QA gate skips the review pass.
-        if not skip_qa:
+        if not skip_qa and not risky_here:
             sem = _embedding_similarity(chunk, draft, device)
             if sem is not None and sem >= SEMANTIC_QA_THRESHOLD:
                 log(f"  [{i+1}/{len(text_chunks)}] passes QA (embedding {sem:.2f}): "
                     "skipping review", verbose)
+                draft, cnd = _maybe_condense(trans_model, trans_tok, chunk, draft, cap,
+                                             source_lang, target_lang, brief, device,
+                                             verbose, i, len(text_chunks))
+                if cnd:
+                    condensed_indices.append(i)
                 final.append(draft)
                 log(f"    -> {draft[:120]!r}", verbose)
                 continue
 
+        if risky_here:
+            log(f"  [{i+1}/{len(text_chunks)}] mentions unverified term(s) "
+                f"{', '.join(risky_here)}: reviewing", verbose)
         log(f"  [{i+1}/{len(text_chunks)}] reviewing translation ...", verbose)
-        messages = _review_messages(chunk, draft, glossary, source_lang, target_lang, brief)
+        messages = _review_messages(chunk, draft, glossary, source_lang, target_lang, brief,
+                                    risky_terms=risky_here)
         reviewed = _generate(trans_model, trans_tok, messages, device, DEFAULT_MAX_NEW_TOKENS_REVIEW)
 
         # Use reviewed if non-empty, else fall back to draft
@@ -874,6 +1181,12 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
             if not passed:
                 qa_failed.append(i)
 
+            cand, cnd = _maybe_condense(trans_model, trans_tok, chunk, cand, cap,
+                                        source_lang, target_lang, brief, device,
+                                        verbose, i, len(text_chunks))
+            if cnd:
+                condensed_indices.append(i)
+
         final.append(cand)
         log(f"    -> {cand[:120]!r}", verbose)
 
@@ -881,7 +1194,16 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
     term_flags = check_terminology(trans_model, trans_tok, text_chunks, final, glossary,
                                    source_lang, target_lang, device, verbose, brief=brief)
 
+    # Embedding-availability flag for the sidecar: when the embedder failed to
+    # load, the semantic QA gate and the fast path silently degrade to
+    # back-translation overlap only, so a reviewer reading the sidecar needs to
+    # know which signal actually decided each chunk.
+    embedding_qa = ("unavailable" if _embed_state["failed"]
+                    else ("available" if _embed_state["model"] is not None else "not_used"))
+
     return final, brief, {"terminology_flags": term_flags, "qa_failed_indices": qa_failed,
+                          "condensed_indices": condensed_indices, "risky_terms": risky_terms,
+                          "risky_by_chunk": risky_by_chunk, "embedding_qa": embedding_qa,
                           "mode": mode}
 
 def _retry_translation_messages(source_text: str, source_lang: str, target_lang: str,

@@ -86,6 +86,7 @@ from vtlib import (
 
 from qwen_asr import Qwen3ASRModel
 from transformers import AutoTokenizer, AutoModelForCausalLM
+from vtlib.asr import _load_asr_model
 from vtlib.translate import _free_embedding_model
 from vtlib.track import place_dub_units, _read_mono
 from vtlib.text import _chars_per_second
@@ -140,6 +141,27 @@ def _free_model():
             torch.mps.empty_cache()
     except Exception:
         pass
+
+
+def _resident_qa_asr_fits() -> bool:
+    """Whether an extra resident ASR model can be kept across the QA stages.
+
+    The QA loops load models one at a time to stay within the memory budget.
+    Keeping the aligner-free ASR model resident across speech QA, track QA and
+    the final-track gate saves two load/free cycles, but raises the peak when a
+    QA retry loads the translation model beside it (~16 GB for the 8B in bf16 +
+    ~3.4 GB for the ASR + activations/headroom). Only opt in when the system
+    clearly has that headroom; otherwise the QA steps load and free the ASR
+    model themselves, exactly as before.
+    """
+    try:
+        import psutil
+        available_gb = psutil.virtual_memory().available / 2**30
+    except Exception:  # noqa: BLE001
+        return False
+    # Translation model (~16 GB) + resident ASR (~3.4 GB) + activation and
+    # system headroom (~4 GB).
+    return available_gb >= 24.0
 
 
 def _resolve_translate_model(args):
@@ -404,6 +426,45 @@ def _resolve_run_paths(args, input_path: Path) -> tuple[Path, Path, Path]:
     return output_path, sidecar_path, cache_dir
 
 
+def _capture_dub_stem(dub_wav: np.ndarray, sr: int, temp_dir: Path, verbose: bool):
+    """Write the dry dub stem (the level-matched dub, no original-voice bed) to a temp wav.
+
+    Returns the path, or None on failure. It is the source of the `<output>.dub.wav`
+    sidecar that tests/test_dubbing_quality.py measures dub fidelity (alignment /
+    coverage / tempo / energy) against, so the ducked original-voice bed does not
+    inflate alignment or mask gaps in the dub.
+    """
+    try:
+        wav = np.asarray(dub_wav, dtype=np.float32)
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        out = temp_dir / "dub_stem.wav"
+        step_write_audio(wav, sr, out, verbose=False, subtype="FLOAT")
+        return out
+    except Exception as e:  # noqa: BLE001
+        log(f"  WARNING: dub-stem source write failed ({e})", verbose)
+        return None
+
+
+def _finalize_dub_stem(stem_path, output_path: Path, target_lufs, sr: int, verbose: bool):
+    """Loudness-match the dub stem to the product and park it beside the output.
+
+    Normalizes to the product's final target loudness so its level matches the source
+    for the energy check, then moves it to `<output>.dub.wav`. Best effort: a failure
+    here must never fail an otherwise good run.
+    """
+    if stem_path is None:
+        return
+    try:
+        if target_lufs is not None:
+            normalize_loudness(stem_path, target_lufs, sr, verbose)
+        dest = output_path.parent / (output_path.stem + ".dub.wav")
+        shutil.move(str(stem_path), str(dest))
+        log(f"Wrote dub-stem sidecar: {dest}", verbose)
+    except Exception as e:  # noqa: BLE001
+        log(f"  WARNING: dub-stem sidecar write failed ({e})", verbose)
+
+
 def run_update(args) -> int:
     """Rebuild a dubbed video from an edited sidecar + dubcache, re-synthesizing only
     the units whose text or voice changed.
@@ -512,6 +573,13 @@ def run_update(args) -> int:
         resynth_subset = [u for u in plan["units"] if u["action"] == RESYNTH]
         use_qa_speech = qa_on and bool(resynth_subset)
 
+        # One ASR model shared by the speech-QA loop and the final-track gate
+        # (two consumers -> one load instead of two), when the system has the
+        # headroom for it; otherwise each step loads and frees its own.
+        qa_asr = None
+        if use_qa_speech and _resident_qa_asr_fits():
+            qa_asr = _load_asr_model(ASR_MODEL_PATH, device, dtype, verbose)
+
         total_duration = max(probe_duration(input_path), plan["units"][-1]["slot"][1])
 
         tts_model = None
@@ -539,7 +607,8 @@ def run_update(args) -> int:
                     brief="", slots=slots_qa, verify=True,
                     phrase_level=not args.no_phrase_level,
                     max_tempo_shift=args.max_tempo_shift if not args.no_tempo_match else 0.0,
-                    unit_speakers=None if is_clone else [u["speaker"] for u in resynth_subset])
+                    unit_speakers=None if is_clone else [u["speaker"] for u in resynth_subset],
+                    asr_model=qa_asr)
                 if len(kept_idx) != len(resynth_subset):
                     raise UpdateError(
                         f"speech QA produced no audio for "
@@ -630,8 +699,15 @@ def run_update(args) -> int:
         if qa_on:
             final_verification = step_verify_final_track(
                 dub_wav, sr, translated, placements,
-                (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose)
+                (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose,
+                asr_model=qa_asr)
 
+        # The shared ASR model has served both QA gates; free it before the tail.
+        if qa_asr is not None:
+            del qa_asr
+            _free_model()
+
+        dub_stem_tmp = _capture_dub_stem(dub_wav, sr, temp_dir, verbose)
         del dub_wav, bed_wav
 
         translated_wav = temp_dir / "translated.wav"
@@ -650,6 +726,8 @@ def run_update(args) -> int:
                 target_lufs = float(measured_mix["input_i"])
         if target_lufs is not None:
             normalize_loudness(translated_wav, target_lufs, sr, verbose)
+
+        _finalize_dub_stem(dub_stem_tmp, output_path, target_lufs, sr, verbose)
 
         final_wav, final_sr = sf.read(str(translated_wav), dtype="float32", always_2d=False)
         quality_metrics = measure_audio_quality(np.asarray(final_wav, dtype=np.float32),
@@ -1067,7 +1145,21 @@ def run_one(args) -> int:
         del trans_model, trans_tok
         _free_embedding_model()
         _free_model()
-        
+
+        # Keep one aligner-free ASR model resident across the QA stages (speech QA,
+        # track QA, final-track gate) instead of loading and freeing it three times,
+        # when the system has the headroom for it: a QA retry can load the translation
+        # model beside it, so residency is guarded by free memory. Without the
+        # headroom the QA steps load and free the ASR model themselves.
+        qa_asr = None
+        if not args.no_qa and _resident_qa_asr_fits():
+            qa_asr = _load_asr_model(ASR_MODEL_PATH, device, dtype, verbose)
+            if qa_asr is not None:
+                log("  Keeping the ASR model resident across the QA stages", verbose)
+            else:
+                log("  WARNING: resident ASR model failed to load; QA steps load their own",
+                    verbose)
+
         # --- Stage 3: TTS synthesis + speech QA ----------------------------------
         log("Stage 3: Synthesizing translated speech ...", verbose)
         ref_audio = str(audio_path) if is_clone else None
@@ -1115,6 +1207,7 @@ def run_one(args) -> int:
             phrase_level=not args.no_phrase_level,
             max_tempo_shift=max_shift,
             unit_speakers=unit_speakers,
+            asr_model=qa_asr,
         )
         # Units that produced no audio are dropped; keep everything else aligned.
         units = [units[i] for i in kept_idx]
@@ -1161,6 +1254,7 @@ def run_one(args) -> int:
                 phrase_level=not args.no_phrase_level,
                 slots=slots, max_tempo_shift=max_shift,
                 unit_speakers=unit_speakers,
+                asr_model=qa_asr,
             )
             if not all_passed:
                 log("  WARNING: track QA could not verify all chunks; using best effort",
@@ -1185,7 +1279,14 @@ def run_one(args) -> int:
         if not args.no_qa:
             final_verification = step_verify_final_track(
                 dub_wav, sr, translated, placements,
-                (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose)
+                (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose,
+                asr_model=qa_asr)
+
+        # The resident ASR model has served every QA gate; free it before the
+        # cache/sidecar/mux tail so the device is quiet for the rest of the run.
+        if qa_asr is not None:
+            del qa_asr
+            _free_model()
 
         # Persist the per-run dubbing cache (per-unit dub audio + vocal/accompaniment
         # stems + a manifest with content hashes over each unit's editable fields) so a
@@ -1215,6 +1316,7 @@ def run_one(args) -> int:
             # Stems for inspection / tests/eval_speech_rate.py --temp-dir (same scale as the mix).
             step_write_audio(dub_wav, sr, temp_dir / "dub.wav", False, subtype="FLOAT")
             step_write_audio(bed_wav, sr, temp_dir / "bed.wav", False, subtype="FLOAT")
+        dub_stem_tmp = _capture_dub_stem(dub_wav, sr, temp_dir, verbose)
         del dub_wav, bed_wav
 
         # Write audio as float: peaks above full scale must survive until the limiter.
@@ -1225,9 +1327,16 @@ def run_one(args) -> int:
         # clamped to a sane range; override with --target-lufs. The limiter inside
         # normalize_loudness keeps peaks below full scale, so it also runs (at the mix's
         # own loudness) when the original cannot be measured.
+        # The target is measured on the input file natively, NOT on the 16 kHz mono
+        # extraction: on stereo sources with uncorrelated channels the mono downmix
+        # measures ~3 LU lower than the stereo mix the listener actually hears, and
+        # normalizing to it leaves the dub audibly quieter than the original dialogue
+        # (the --update path measures input_path for the same reason).
         target_lufs = args.target_lufs
         if target_lufs is None:
-            measured_orig = _measure_loudness(original_audio_path)
+            measured_orig = _measure_loudness(input_path)
+            if not measured_orig or "input_i" not in measured_orig:
+                measured_orig = _measure_loudness(original_audio_path)
             if measured_orig and "input_i" in measured_orig:
                 target_lufs = float(measured_orig["input_i"])
         if target_lufs is None:
@@ -1241,6 +1350,8 @@ def run_one(args) -> int:
                 log(f"  loudness normalization applied", verbose)
         else:
             log("  WARNING: loudness could not be measured; track left unnormalized", verbose)
+
+        _finalize_dub_stem(dub_stem_tmp, output_path, target_lufs, sr, verbose)
 
         # Measure audio quality on the final track (what goes into the MKV) and warn if suspicious.
         final_wav, final_sr = sf.read(str(translated_wav), dtype="float32", always_2d=False)
@@ -1273,6 +1384,8 @@ def run_one(args) -> int:
         # back to their pre-filter positions, so translation-QA failures and terminology
         # flags (indexed before filtering) can be attached per unit for human review.
         qa_failed_set = set(translate_info.get("qa_failed_indices", []))
+        condensed_set = set(translate_info.get("condensed_indices", []))
+        risky_by_chunk = translate_info.get("risky_by_chunk", [])
         term_flags = translate_info.get("terminology_flags", [])
         term_by_chunk: dict[int, list[str]] = {}
         for flag in term_flags:
@@ -1291,11 +1404,20 @@ def run_one(args) -> int:
                 "dub_start": round(p["start"], 3), "dub_end": round(p["end"], 3),
                 "speed": round(p["speed"], 3), "natural_s": round(p["natural"], 3),
                 "drift_s": round(p["drift"], 3), "fast_pace": bool(m and m.get("fast")),
-                "condensed": int(m.get("condensed", 0)) if m else 0,
+                "condensed": 1 if orig_i in condensed_set
+                             else (int(m.get("condensed", 0)) if m else 0),
                 "translation_qa_failed": orig_i in qa_failed_set,
                 "terminology": term_by_chunk.get(orig_i, []),
+                # Source terms the glossary could not verify that this unit mentions
+                # (their renderings are unpinned; the unit went through review).
+                "unverified_terms": risky_by_chunk[orig_i]
+                                    if orig_i < len(risky_by_chunk) else [],
                 "speaker": spk,
                 "translation_mode": translate_info.get("mode", ""),
+                # Which semantic QA signal ran for this translation ("available" /
+                # "unavailable" / "not_used"): an "unavailable" run decided chunks
+                # on back-translation overlap alone.
+                "embedding_qa": translate_info.get("embedding_qa", ""),
                 # Identity block mirroring the dubcache manifest: content hashes over
                 # the editable fields plus (when cached) a pointer at the unit's audio,
                 # so update mode can map an edited sidecar entry back to its cached unit.

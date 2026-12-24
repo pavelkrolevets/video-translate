@@ -19,7 +19,9 @@ Pipeline flow (mirrors pipeline.py, the production path):
   7. Track assembly with place_dub_units (a unit never overwrites another; tempo
      matching stretches overflow instead of pushing later units off their timing)
   8. Mix over the original soundtrack + final ASR verification of the translated
-     track (whole-track coverage gate)
+     track (whole-track coverage gate); a dry dub-stem sidecar (<output>.dub.wav,
+     loudness-matched to the product) is written beside the output so
+     tests/test_dubbing_quality.py can measure dub fidelity without the bed
   9. Subtitle generation (unit-level cues following the dub)
   10. Sidecar JSONs (timestamps + translated text with placement info, as
       production writes them - tests/eval_speech_rate.py scores these)
@@ -50,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,7 +76,10 @@ from vtlib import (
     ORIGINAL_DUCK_DEPTH, BUDGET_SAFETY_FACTOR,
     TEMPO_MAX_SHIFT, PLACEMENT_GAP, SPEECH_QA_MIN_SIMILARITY,
 )
-from vtlib.media import step_extract_audio, probe_duration, probe_audio_stream_count
+from vtlib.media import (
+    step_extract_audio, probe_duration, probe_audio_stream_count,
+    step_write_audio, normalize_loudness,
+)
 from vtlib.separate import separate_vocals
 from vtlib.diarize import (
     start_diarization, finish_diarization, cancel_diarization, diarization_timeout,
@@ -148,6 +154,46 @@ def _probe_audio_quality(wav_path: Path) -> dict:
     }
 
 
+def _capture_dub_stem(dub_wav: np.ndarray, sr: int, temp_dir: Path, verbose: bool):
+    """Write the dry dub stem (the level-matched dub, no original-voice bed) to a temp wav.
+
+    Mirrors pipeline.py's _capture_dub_stem. Returns the path, or None on failure.
+    It is the source of the `<output>.dub.wav` sidecar that tests/test_dubbing_quality.py
+    measures dub fidelity (alignment / coverage / tempo / energy) against, so the
+    ducked original-voice bed does not inflate alignment or mask gaps in the dub.
+    """
+    try:
+        wav = np.asarray(dub_wav, dtype=np.float32)
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        out = temp_dir / "dub_stem.wav"
+        step_write_audio(wav, sr, out, verbose=False, subtype="FLOAT")
+        return out
+    except Exception as e:  # noqa: BLE001
+        log(f"  WARNING: dub-stem source write failed ({e})", verbose)
+        return None
+
+
+def _finalize_dub_stem(stem_path, output_path: Path, target_lufs, sr: int, verbose: bool):
+    """Loudness-match the dub stem to the product and park it beside the output.
+
+    Mirrors pipeline.py's _finalize_dub_stem. Normalizes to the product's final
+    target loudness so its level matches the source for the energy check, then
+    moves it to `<output>.dub.wav`. Best effort: a failure here must never fail
+    an otherwise good run.
+    """
+    if stem_path is None:
+        return
+    try:
+        if target_lufs is not None:
+            normalize_loudness(stem_path, target_lufs, sr, verbose)
+        dest = output_path.parent / (output_path.stem + ".dub.wav")
+        shutil.move(str(stem_path), str(dest))
+        log(f"Wrote dub-stem sidecar: {dest}", verbose)
+    except Exception as e:  # noqa: BLE001
+        log(f"  WARNING: dub-stem sidecar write failed ({e})", verbose)
+
+
 def _clean_previous_outputs(output_path: Path, input_path: Path) -> None:
     """Remove artifacts from any previous run so results reflect only this one.
 
@@ -161,6 +207,7 @@ def _clean_previous_outputs(output_path: Path, input_path: Path) -> None:
                   output_path.with_suffix(".srt"),
                   output_path.parent / (output_path.stem + ".timestamps.json"),
                   output_path.parent / (output_path.stem + ".translated.json"),
+                  output_path.parent / (output_path.stem + ".dub.wav"),
                   output_path.parent / "pipeline_test_results.json",
                   output_path.parent / "pipeline_test_viewer.html"):
         stale.unlink(missing_ok=True)
@@ -527,18 +574,31 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
                 "error": str(e),
                 "duration_s": round(time.time() - t0, 3)
             }
+        # Capture the dry dub stem before the mix buffers are freed (mirrors
+        # pipeline.py): tests/test_dubbing_quality.py measures dub fidelity
+        # against the <output>.dub.wav sidecar built from it.
+        dub_stem_tmp = _capture_dub_stem(dub_wav, sr, temp_dir, verbose)
         del dub_wav, bed_wav
 
         # Write translated audio as float (peaks above full scale survive), then normalize
         # to the original soundtrack's loudness with the peak limiter, as pipeline.py does.
+        # The target is measured on the input file natively, not on the 16 kHz mono
+        # extraction: on stereo sources with uncorrelated channels the mono downmix
+        # measures ~3 LU lower than what the listener hears (pipeline.py mirrors this).
         translated_wav = temp_dir / "translated.wav"
         sf.write(str(translated_wav), full_wav, sr, subtype="FLOAT")
         from vtlib.media import _measure_loudness, normalize_loudness
         from vtlib.config import LOUDNORM_TARGET_RANGE
-        measured = _measure_loudness(temp_dir / "audio.wav") or _measure_loudness(translated_wav)
+        measured = (_measure_loudness(input_path) or _measure_loudness(temp_dir / "audio.wav")
+                    or _measure_loudness(translated_wav))
+        target = None
         if measured and "input_i" in measured:
             target = max(LOUDNORM_TARGET_RANGE[0], min(LOUDNORM_TARGET_RANGE[1], float(measured["input_i"])))
             normalize_loudness(translated_wav, target, sr, verbose)
+
+        # Park the loudness-matched dub stem beside the output so the quality
+        # suite measures dub fidelity on the dry stem (mirrors pipeline.py).
+        _finalize_dub_stem(dub_stem_tmp, output_path, target, sr, verbose)
 
         # Generate subtitles (unit-level cues following the dub, as pipeline.py)
         t0 = time.time()

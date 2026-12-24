@@ -7,16 +7,46 @@ import numpy as np
 import soundfile as sf
 import scipy.signal
 from .config import (ORIGINAL_BLEND_VOLUME, DEFAULT_TTS_SR, TEMPO_TOLERANCE, TEMPO_MAX_SHIFT,
-                     TEMPO_MAX_SLOWDOWN, PLACEMENT_GAP, PLACEMENT_MAX_DRIFT, PLACEMENT_HARD_MAX_SPEEDUP)
+                     TEMPO_MAX_SLOWDOWN, PLACEMENT_GAP, PLACEMENT_MAX_DRIFT, PLACEMENT_HARD_MAX_SPEEDUP,
+                     PLACEMENT_TAIL_MAX_SPEEDUP)
 from .util import log
 
+
+_rb_state: dict = {"warned": False}
+
+def _time_stretch_np(wav: np.ndarray, rate: float, sr: int) -> np.ndarray:
+    """Time-stretch via rubberband when available, else librosa's phase vocoder.
+
+    Rubberband (pyrubberband over the `rubberband` CLI) keeps speech markedly
+    cleaner at the 2-3x rates fast sources need; librosa's pure phase vocoder
+    smears it. A missing package or binary falls back silently (logged once), so
+    the stretch never fails over an optional dependency.
+    """
+    try:
+        import pyrubberband
+        out = pyrubberband.time_stretch(wav, sr, rate)
+        if isinstance(out, tuple):
+            out = out[0]
+        out = np.asarray(out, dtype=np.float32)
+        if out.ndim > 1:
+            out = out.mean(axis=1)
+        if len(out) == 0:
+            raise RuntimeError("rubberband returned no audio")
+        return out
+    except Exception as e:  # noqa: BLE001
+        if not _rb_state["warned"]:
+            _rb_state["warned"] = True
+            log(f"    rubberband time-stretch unavailable ({e}); using librosa phase vocoder")
+        import librosa
+        return np.asarray(librosa.effects.time_stretch(wav, rate=rate), dtype=np.float32)
 
 def _stretch_wav(wav: np.ndarray, sr: int, target_dur: float, verbose: bool = True) -> np.ndarray:
     """Time-stretch (or compress) a mono wav to `target_dur` seconds, preserving pitch.
 
-    Uses librosa's STFT phase vocoder, which changes tempo without changing pitch.
-    (Plain resampling — the old approach — changes both, producing chipmunk/bat
-    voices.) Returns the original (un-stretched) audio if stretching fails.
+    Uses rubberband when available, else librosa's STFT phase vocoder - both change
+    tempo without changing pitch. (Plain resampling — the old approach — changes
+    both, producing chipmunk/bat voices.) Returns the original (un-stretched) audio
+    if stretching fails.
     """
     current_dur = len(wav) / sr if sr > 0 else 0.0
     if current_dur <= 0 or target_dur <= 0:
@@ -27,8 +57,7 @@ def _stretch_wav(wav: np.ndarray, sr: int, target_dur: float, verbose: bool = Tr
         return wav
 
     try:
-        import librosa
-        stretched = librosa.effects.time_stretch(np.asarray(wav, dtype=np.float32), rate=rate)
+        stretched = _time_stretch_np(np.asarray(wav, dtype=np.float32), rate, sr)
         # time_stretch changes the length by 1/rate at the same sample rate; nudge
         # to the exact target length with linear interpolation (a sub-1% change, so
         # the pitch effect is negligible). This used to be a same-rate soxr resample
@@ -132,6 +161,63 @@ def blend_original_track(track: np.ndarray, sr: int, original_wav: Path,
     log(f"  blended original audio underneath at {volume:.0%} volume", verbose)
     return mixed
 
+def _fit_speed(natural: float, avail: float, window: float, cap: float, drift: float,
+               min_speed: float, drift_hard: float, max_drift: float) -> float:
+    """Speed-up (or never, by default, slow-down) factor a unit needs in its slot.
+
+    Shared by the placement plan and the real pass so both compute identical speeds.
+    A unit longer than its available window is sped up, capped at `cap` - or at
+    `drift_hard` (catch-up) once its drift exceeds `max_drift`, so a pushed sequence
+    can recover ground. A unit shorter than its window is never slowed down
+    (TEMPO_MAX_SLOWDOWN = 0): it plays at natural speed and the rest is a pause.
+    """
+    if natural <= 0:
+        return 1.0
+    if natural > avail:
+        c = max(cap, drift_hard) if drift > max_drift else cap
+        return min(natural / avail, c)
+    if window > natural:
+        return max(natural / window, min_speed)
+    return 1.0
+
+
+def _plan_placement(durs: list[float], starts: list[float], ends: list[float],
+                    next_starts: list[float], total_samples: int, sr: int, gap: float,
+                    cap: float | None, drift_hard: float, max_drift: float,
+                    min_speed: float) -> tuple[list[dict], list[int], float]:
+    """Arithmetic-only mirror of the placement loop (no DSP): where each unit lands.
+
+    `cap` None means natural speed only (tempo match off). Returns (plan, dropped,
+    truncated_s): plan[i] = {"start", "placed", "speed", "drift"}, `dropped` lists
+    the unit indices whose start would land past the end of the media, and
+    `truncated_s` the seconds of audio that would run past the end. A dropped unit
+    does not block the next one (prev_end is not advanced), exactly like the real
+    pass. Truncation without a drop can only hit the last unit (an overflowing unit
+    pushes the next one past the end), so the two together mean "content lost".
+    """
+    plan: list[dict] = []
+    dropped: list[int] = []
+    truncated_s = 0.0
+    prev_end: float | None = None
+    for i, natural in enumerate(durs):
+        start = starts[i] if prev_end is None else max(starts[i], prev_end + gap)
+        drift = start - starts[i]
+        if cap is None:
+            speed = 1.0
+        else:
+            speed = _fit_speed(natural, max(0.25, next_starts[i] - gap - start),
+                               ends[i] - start, cap, drift, min_speed, drift_hard, max_drift)
+        placed = natural / speed if speed > 0 else natural
+        plan.append({"start": start, "placed": placed, "speed": speed, "drift": drift})
+        a = int(round(start * sr))
+        if a >= total_samples:
+            dropped.append(i)
+            continue
+        truncated_s += max(0.0, (int(round((start + placed) * sr)) - total_samples) / sr)
+        prev_end = start + placed
+    return plan, dropped, truncated_s
+
+
 def place_dub_units(
     chunk_audios: list[tuple[np.ndarray, int]],
     starts: list[float],
@@ -144,6 +230,7 @@ def place_dub_units(
     gap: float = PLACEMENT_GAP,
     max_drift: float = PLACEMENT_MAX_DRIFT,
     hard_max_speedup: float = PLACEMENT_HARD_MAX_SPEEDUP,
+    tail_max_speedup: float = PLACEMENT_TAIL_MAX_SPEEDUP,
 ) -> tuple[np.ndarray, int, list[dict]]:
     """Place dub units on the timeline without ever overwriting one another.
 
@@ -155,10 +242,18 @@ def place_dub_units(
     `hard_max_speedup` while drift exceeds `max_drift`, so a pushed sequence catches
     up. A unit shorter than its window is never slowed down (TEMPO_MAX_SLOWDOWN = 0):
     it plays at natural speed and the rest of the slot is silence - a pause.
-    Nothing is truncated except audio running past the end of the media.
+
+    No unit is ever dropped for lack of room: when the plain cap would push a unit
+    past the end of the media or truncate its audio there, the tempo cap is ratcheted
+    up in 0.25 steps (to at most `tail_max_speedup`) until every unit plays inside
+    the media - on very fast sources, compressing the units that overflow their slots
+    is the lesser evil compared to silence and seconds of drift. Only audio that
+    still runs past the end of the media at the ratchet ceiling is truncated (with a
+    short fade-out); a unit whose start still lands past the end is dropped, with a
+    warning.
 
     Returns (track, sr, placements): one dict per unit with start/end on the
-    timeline, applied speed, natural duration, and drift.
+    timeline, applied speed, natural duration, drift, and seconds cut at the end.
     """
     if not chunk_audios:
         raise RuntimeError("No audio chunks to assemble.")
@@ -167,47 +262,77 @@ def place_dub_units(
     track = np.zeros(total_samples, dtype=np.float32)
     max_speedup = 1.0 + max(0.0, max_tempo_shift)
     min_speed = 1.0 - min(TEMPO_MAX_SLOWDOWN, max(0.0, max_tempo_shift))
-    placements: list[dict] = []
-    prev_end = None
-    for i, (wav, chunk_sr) in enumerate(chunk_audios):
+
+    wavs: list[np.ndarray] = []
+    for wav, chunk_sr in chunk_audios:
         wav = np.asarray(wav, dtype=np.float32)
         if chunk_sr != sr:
             wav = scipy.signal.resample(wav, int(round(len(wav) * sr / chunk_sr))).astype(np.float32)
-        natural = len(wav) / sr
-        start = starts[i] if prev_end is None else max(starts[i], prev_end + gap)
-        drift = start - starts[i]
-        speed = 1.0
-        if tempo_match and natural > 0:
-            avail = max(0.25, next_starts[i] - gap - start)
-            if natural > avail:
-                cap = hard_max_speedup if drift > max_drift else max_speedup
-                speed = min(natural / avail, max(cap, max_speedup))
-            elif ends[i] - start > natural:
-                speed = max(natural / (ends[i] - start), min_speed)
-            if abs(speed - 1.0) > TEMPO_TOLERANCE:
-                wav = _stretch_wav(wav, sr, natural / speed, verbose=verbose)
-            else:
-                speed = 1.0
+        wavs.append(wav)
+    durs = [len(w) / sr for w in wavs]
+
+    # Pick the tempo cap: the plain cap first; ratchet it up in 0.25 steps only when
+    # that would lose content past the end of the media (a dropped unit or audio
+    # truncated at the end - see the docstring).
+    cap: float | None = max_speedup if tempo_match else None
+    plan, dropped, truncated_s = _plan_placement(durs, starts, ends, next_starts, total_samples,
+                                                 sr, gap, cap, hard_max_speedup, max_drift, min_speed)
+    if (dropped or truncated_s > 0) and tempo_match:
+        tail_cap = max(max_speedup, tail_max_speedup)
+        while (dropped or truncated_s > 0) and cap is not None and cap + 0.25 <= tail_cap + 1e-9:
+            cap = min(cap + 0.25, tail_cap)
+            plan, dropped, truncated_s = _plan_placement(
+                durs, starts, ends, next_starts, total_samples, sr, gap, cap,
+                hard_max_speedup, max_drift, min_speed)
+        if dropped:
+            log(f"    WARNING: {len(dropped)} unit(s) still start after the end of the media "
+                f"even at x{cap:.2f}", verbose)
+        elif truncated_s > 0:
+            log(f"    WARNING: {truncated_s:.2f}s of dub audio still runs past the end of the "
+                f"media even at x{cap:.2f}; it will be truncated", verbose)
+        else:
+            log(f"  placement ratcheted to x{cap:.2f} to keep every unit inside the media "
+                f"(the source is faster than the dub can fill at natural pace)", verbose)
+
+    placements: list[dict] = []
+    n_dropped = 0
+    for i, (wav, p) in enumerate(zip(wavs, plan)):
+        natural = durs[i]
+        speed = p["speed"]
+        start = p["start"]
+        if tempo_match and abs(speed - 1.0) > TEMPO_TOLERANCE:
+            wav = _stretch_wav(wav, sr, natural / speed, verbose=verbose)
+        else:
+            speed = 1.0
         placed = len(wav) / sr
         a = int(round(start * sr))
         if a >= total_samples:
             log(f"    WARNING: unit {i + 1} starts after the end of the media; dropped", verbose)
+            n_dropped += 1
             placements.append({"start": start, "end": start, "speed": speed, "natural": natural,
-                               "drift": drift, "cut": placed})
+                               "drift": p["drift"], "cut": placed})
             continue
         b = min(total_samples, a + len(wav))
-        track[a:b] = wav[: b - a]
+        seg = wav[: b - a].copy()
+        cut = max(0.0, (a + len(wav) - total_samples) / sr)
+        if cut > 0:
+            # Truncated at the end of the media: fade the tail out so the cut does not click.
+            fade = min(int(0.05 * sr), len(seg) // 2)
+            if fade > 0:
+                seg[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        track[a:b] = seg
         placements.append({"start": start, "end": start + placed, "speed": speed, "natural": natural,
-                           "drift": drift, "cut": max(0.0, (a + len(wav) - total_samples) / sr)})
-        if abs(speed - 1.0) > TEMPO_TOLERANCE or drift > 0.01:
+                           "drift": p["drift"], "cut": cut})
+        if abs(speed - 1.0) > TEMPO_TOLERANCE or p["drift"] > 0.01:
             log(f"    unit {i + 1}: {natural:.2f}s -> {placed:.2f}s (x{speed:.2f})"
-                + (f", pushed +{drift:.2f}s" if drift > 0.01 else ""), verbose)
-        prev_end = start + placed
+                + (f", pushed +{p['drift']:.2f}s" if p["drift"] > 0.01 else "")
+                + (f", truncated {cut:.2f}s at the end of the media" if cut > 0 else ""), verbose)
 
     drifts = [p["drift"] for p in placements]
     fast = sum(1 for p in placements if p["speed"] > 1.0 + TEMPO_TOLERANCE)
     log(f"  placed {len(placements)} unit(s): {fast} sped up (max x{max(p['speed'] for p in placements):.2f}), "
-        f"drift mean {np.mean(drifts):.2f}s / max {max(drifts):.2f}s", verbose)
+        f"drift mean {np.mean(drifts):.2f}s / max {max(drifts):.2f}s"
+        + (f", {n_dropped} dropped" if n_dropped else ""), verbose)
     return track, sr, placements
 
 

@@ -146,12 +146,19 @@ def step_write_unit_subtitles(translated: list[str], spans: list[tuple[float, fl
             # earlier rendition, and showing those would put stale words on screen.
             joined = " ".join(" ".join(pt.split()) for pt, _, _ in ph if pt.strip())
             if joined == " ".join(text.split()):
+                # Phrase spans are recorded on the natural (unstretched) synthesis
+                # timebase; scale them onto the unit's placed span so a stretched
+                # unit does not show cues longer than the dub that plays them
+                # (the last phrase then ends exactly at the unit's dub_end).
+                span = end - start
+                natural = max((pe for _, _, pe in ph if pe > 0), default=0.0)
+                scale = span / natural if span > 0 and natural > 0 else 1.0
                 placed = False
                 for ptext, ps, pe in ph:
                     ptext = " ".join(ptext.split())
                     if not ptext or pe <= ps:
                         continue
-                    cs, ce = start + ps, start + pe
+                    cs, ce = start + ps * scale, start + pe * scale
                     if len(ptext) <= max_cue_chars:
                         cues.append((ptext, cs, ce))
                     else:

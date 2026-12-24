@@ -157,8 +157,9 @@ Speech & mix
 --original-volume P  Level (%) of the original voice under the dub (default: 30 ≈ 10 dB
                      under it; 0 removes it). The background always stays at full level
 --no-duck            Do not duck the original voice while the dub plays
---target-lufs LUFS   Target integrated loudness (default: auto-match the original track,
-                     clamped to a safe range)
+--target-lufs LUFS   Target integrated loudness (default: auto-match the original track's
+                     loudness, measured on the input file as-is so stereo sources are not
+                     under-matched; clamped to a safe range)
 --no-subtitles       Do not embed translated subtitles (SRT); embedded by default
 
 Source audio & speakers
@@ -189,7 +190,7 @@ Speakers are detected with **DiariZen** (BUT Speech@FIT DiariZen toolkit, WavLM 
 
 The page has:
 
-- 📁 A file picker for the MKV video (up to 2 GB) — click or drag a file onto the card — or a **folder path**: every video inside is translated in one batch and the results are saved next to the originals on disk (no download links).
+- 📁 A file picker for the MKV video (up to 2 GB) — click or drag a file onto the card — or a **folder path** (typed or chosen with **📁 Browse…**, which opens a native folder dialog on this machine): every video inside is translated in one batch and the results are saved next to the originals on disk (no download links).
 - 🔍 **Check models** — verifies all five model snapshots are present (✅ all downloaded / ⚠️ N missing); ⬇️ **Download all models** fetches the missing ones into `models/` with a live status log.
 - 🎛️ Controls: speaker (default `Uncle_Fu`, or **Clone** to copy the voice from the original track), target language (dropdown, default `Russian`), source language (Auto-detect by default, or any of the 30 languages Qwen3-ASR supports), translation model, original-audio volume slider, subtitle embedding, QA / phrase-level toggles. The Demucs and diarization models are fixed (`mdx_extra` / DiariZen) and no longer offered as UI pickers.
 - 📊 **Live progress bar** — stage (Transcribing → Translating → Synthesizing → Mixing), percent and a detail line (current context window, dubbing unit, QA chunk), parsed from the pipeline log and shown above the streaming log.
@@ -201,13 +202,13 @@ The UI shells out to `pipeline.py` in a background thread and streams its output
 
 ## How it works ⚙️
 
-Models load **one stage at a time** and are explicitly freed (`del` + `gc.collect()` + cache clear) before the next loads, keeping peak memory at one model's worth: extract/separate → ASR → translate → TTS → assemble/mux. For a 30-minute video expect ~45–60 minutes total.
+Models load **one stage at a time** and are explicitly freed (`del` + `gc.collect()` + cache clear) before the next loads, keeping peak memory at one model's worth: extract/separate → ASR → translate → TTS → assemble/mux. The one exception is the QA round-trips: when the system has ≥24 GB free, the (aligner-free) ASR model stays resident across speech QA, track QA and the final-track gate instead of being loaded and freed three times. For a 30-minute video expect ~45–60 minutes total.
 
 1. **Extract & separate** — `ffmpeg` to 16 kHz mono WAV; Demucs splits vocals/accompaniment.
 2. **Transcribe** — Qwen3-ASR with the forced aligner (language auto-detected, word-level timestamps).
 3. **Dubbing units** — the transcript splits into **whole sentences** (long ones at a comma or pause, short fragments merged into a neighbour); each unit's *slot* is the time until the next unit starts.
 4. **Translate** — Qwen3-8B translates the whole transcript **in context windows** (≤2500 source chars each; sequential windows see the previous window's translations for continuity), parsed back into per-unit chunks. An auto-built glossary (≤20 recurring terms, back-translation checked) is pinned into every prompt; a review pass fixes grammar and word choice; an embedding QA gate (pass ≥ 0.80) triggers back-translation retries. `--no-full-context` uses the legacy per-chunk path.
-5. **Synthesize & fit** — Qwen3-TTS renders each unit (several per call; `Clone` mode uses the Base model with the original track as reference audio). Audio needing more than ×1.15 of its slot is re-synthesized at fast pace; whatever still overflows is sped up at placement (≤ `--max-tempo-shift`) and pushed if needed — **text is never rewritten to fit**. Unless `--no-qa`, each unit is transcribed back and re-translated with feedback if misheard.
+5. **Synthesize & fit** — Qwen3-TTS renders each unit (several per call; `Clone` mode uses the Base model with the original track as reference audio). Audio needing more than ×1.15 of its slot is re-synthesized at fast pace; whatever still overflows is sped up at placement (≤ `--max-tempo-shift`) and pushed if needed — **text is never rewritten to fit**. A unit is never dropped for lack of room: when the cap would push it past the end of the media, placement ratchets the tempo cap up automatically (to ≤ 3.6×) so very fast source speech stays complete instead of silent. Unless `--no-qa`, each unit is transcribed back and re-translated with feedback if misheard.
 6. **Assemble & mix** — units are placed at their source start times and never overwrite each other (drift + push); tempo matching follows the source pacing. Subtitles (embedded by default) follow the dub. The track is loudness-normalized to the original with an exact gain plus a peak limiter (≤ −2 dBFS), then a final ASR gate scores the finished dub (word coverage ≥ 0.75, similarity ≥ 0.55) into the quality sidecar (`final_track_verification`).
 7. **Sidecars & mux** — `<stem>.timestamps.json` (word/segment timing) and `<stem>.translated.json` (per unit: `text`, `source`, source timing, `dub_start`/`dub_end`, `speed`, `drift`, fast pace, `translation_mode`, and the stable `id` + content hashes that `--update` diffs). `ffmpeg` muxes the dub as the primary AAC track with the original copied alongside, then atomically moves it to the output path.
 
@@ -237,5 +238,5 @@ make test-quality                               # dubbing-quality metrics on the
 - **Model-free unit tests** (run first, no GPU): `test_translation_fit` (numbered-output parser, windowing, fit classification), `test_dub_cache` (manifest, per-unit audio round-trip, edit→hash diff), `test_update_plan` (the `--update` classifier), `test_update_cli` (flag validation), `test_ui_progress` (progress-bar parser + UI markup).
 - **Full-pipeline test** — `tests/test_full_pipeline.py` runs the bundled 5-minute speech-rate ramp (`tests/test_speech_rate.mkv`) end to end and writes quality controls to `tests/outputs/pipeline_test_results.json`.
 - **Translation-model checks** — `tests/test_translation_models.py` verifies every model under `models/` (discovery: a `config.json` with a `*ForCausalLM` architecture that is not ASR/TTS): *structural* (complete weights + tokenizer) and *functional* (load and translate a short prompt); per-model results in `tests/outputs/<name>/`.
-- **Dubbing quality** — `tests/test_dubbing_quality.py` compares original vs translated tracks: signal (peak/RMS/crest/clipping), loudness (LUFS, true peak, LRA), alignment (envelope correlation, best lag, speech overlap), tempo (pacing ratio, energy deviation). Exits non-zero below thresholds; `--json` writes a machine-readable report.
+- **Dubbing quality** — `tests/test_dubbing_quality.py` compares original vs translated tracks: signal (peak/RMS/crest/clipping), loudness (the dub must match the source's integrated loudness within 1 LU — it replaces the dialogue — with a true-peak ceiling), alignment (envelope correlation, speech coverage), tempo (pacing ratio, energy deviation). Exits non-zero below thresholds; `--json` writes a machine-readable report.
 - **Speech-rate ramp evaluation** — `tests/eval_speech_rate.py` scores a full run against `tests/test_speech_rate.truth.json` tier by tier when the run artifacts exist.

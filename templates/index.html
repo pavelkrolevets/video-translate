@@ -236,9 +236,9 @@
     </div>
 
     <div class="file-row">
-      <span class="file-name" style="flex: 0 0 auto; max-width: none;">📂 or folder:</span>
       <input type="text" id="folder" class="folder-input"
-             placeholder="path to a folder — every video inside is translated; results are saved next to the originals">
+             placeholder="folder path — every video inside is translated; results are saved next to the originals">
+      <button id="pick-folder-btn" class="file-btn" type="button" style="flex: 0 0 auto;">📁 Browse…</button>
     </div>
 
     <div class="models-section">
@@ -549,6 +549,38 @@
   fileBtn.addEventListener('click', (e) => { e.preventDefault(); fileInput.click(); });
   fileInput.addEventListener('change', (e) => setFile(e.target.files[0]));
   folderInput.addEventListener('input', updateTranslateBtn);
+
+  // The Browse… button asks the server (same machine) to open a native folder
+  // dialog and fills the folder field with the chosen path.
+  const pickFolderBtn = document.getElementById('pick-folder-btn');
+  pickFolderBtn.addEventListener('click', async () => {
+    pickFolderBtn.disabled = true;
+    const prev = pickFolderBtn.textContent;
+    pickFolderBtn.textContent = '…';
+    try {
+      const res = await fetch('/pick-folder', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.folder) {
+        folderInput.value = data.folder;
+        // A picked folder replaces a file selection (the two are exclusive).
+        if (fileInput.files && fileInput.files.length > 0) {
+          fileInput.value = '';
+          fileName.textContent = 'no file selected';
+          fileBtn.classList.remove('has-file');
+        }
+        updateTranslateBtn();
+      } else if (data.error && !/cancelled/i.test(data.error)) {
+        errorText.textContent = data.error;
+        errorText.style.display = 'block';
+      }
+    } catch (err) {
+      errorText.textContent = 'Folder picker failed: ' + err;
+      errorText.style.display = 'block';
+    } finally {
+      pickFolderBtn.disabled = false;
+      pickFolderBtn.textContent = prev;
+    }
+  });
 
   // Drag-and-drop onto the card (bonus).
   const card = document.querySelector('.card');

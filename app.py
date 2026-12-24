@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1963,6 +1964,70 @@ def models_verify_status(job_id: str):
             "results": job.get("results", {}),
             "elapsed": time.time() - job["created_at"],
         })
+
+
+def _native_folder_dialog() -> str | None:
+    """Open a native folder picker and return the chosen path, or None.
+
+    The UI runs on the same machine as the server (localhost), so the dialog
+    opens on the user's desktop. macOS uses the native `choose folder` panel
+    via osascript; other platforms fall back to a tkinter dialog. Raises
+    RuntimeError when no picker is available or the user cancels.
+    """
+    if sys.platform == "darwin":
+        script = ('POSIX path of (choose folder with prompt '
+                  '"Choose the folder with videos to translate")')
+        try:
+            result = subprocess.run(["osascript", "-e", script],
+                                    capture_output=True, text=True, timeout=300)
+        except FileNotFoundError as exc:
+            raise RuntimeError("osascript is not available") from exc
+        if result.returncode != 0:
+            # osascript error -23160/-128: the user pressed Cancel.
+            raise RuntimeError("folder selection cancelled"
+                               if "-128" in result.stderr else result.stderr.strip()
+                               or "folder picker failed")
+        path = result.stdout.strip()
+        if not path:
+            raise RuntimeError("folder selection cancelled")
+        return path
+    # Non-macOS: tkinter's directory chooser (needs a display; fine for a
+    # localhost UI).
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError as exc:
+        raise RuntimeError("no native folder picker available on this platform") from exc
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        path = filedialog.askdirectory(title="Choose the folder with videos to translate")
+    finally:
+        root.destroy()
+    if not path:
+        raise RuntimeError("folder selection cancelled")
+    return path
+
+
+@app.route("/pick-folder", methods=["POST"])
+def pick_folder():
+    """Open a native folder dialog server-side and return the chosen path.
+
+    Browsers cannot hand a web page an absolute folder path, but this UI is
+    served on the same machine, so the server opens the picker and the page
+    fills the folder field with the result. The path is only pre-filled here;
+    /translate validates it again when the batch starts.
+    """
+    try:
+        path = _native_folder_dialog()
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"folder picker failed: {exc}"}), 500
+    p = Path(path).expanduser()
+    if not p.is_dir():
+        return jsonify({"error": f"Not a directory: {p}"}), 400
+    return jsonify({"folder": str(p)})
 
 
 @app.route("/cleanup", methods=["POST"])

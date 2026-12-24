@@ -14,9 +14,10 @@ from .config import (SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY, DEFAULT_M
                      FAST_PACE_INSTRUCT, QUESTION_INSTRUCT, FINAL_TRACK_MIN_COVERAGE,
                      FINAL_TRACK_MIN_SIMILARITY)
 from .util import log
-from .translate import (_load_translation_model, _generate, _retry_translation_messages)
+from .translate import (_load_translation_model, _generate_batch,
+                        _retry_translation_messages)
 from .tts import _load_tts_model, synthesize_units
-from .asr import _load_asr_model, _transcribe_audio, _fix_chunk_glue
+from .asr import _load_asr_model, _transcribe_audio, _transcribe_batch, _fix_chunk_glue
 from .text import _text_similarity
 
 
@@ -41,6 +42,7 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                    fast_instruct: str | None = FAST_PACE_INSTRUCT, phrase_level: bool = True,
                    max_tempo_shift: float = TEMPO_MAX_SHIFT,
                    unit_speakers: list[str] | None = None,
+                   asr_model=None,
                    ) -> tuple[list[str], list[tuple[np.ndarray, int]], list[int], list[dict]]:
     """Synthesize each unit, verify it, and fit it into its time slot; retry what fails.
 
@@ -65,7 +67,10 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
     synthesis actually used) are carried in the returned meta as "phrases" for
     subtitle cue alignment.
 
-    Models are loaded one at a time and freed before the next is needed (MPS memory).
+    Models are loaded one at a time and freed before the next is needed (MPS memory)
+    - except the ASR model: `asr_model`, when given, is a model the caller already
+    loaded (shared across the QA stages); it is used for the round-trip and never
+    freed here (the caller owns it). Without it, one is loaded and freed per round.
 
     Returns (texts, audios, kept_indices, meta): units that produced no audio are
     dropped, so kept_indices maps the returned lists back to the input positions;
@@ -163,24 +168,33 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
             del tts_model
             _release()
 
-        # 2) Transcribe the pending units back (ASR model, then free it).
+        # 2) Transcribe the pending units back. The clips go over in batched calls -
+        # one padded generate per batch instead of one model call per unit. A
+        # caller-shared ASR model is used as-is (never freed here); otherwise one is
+        # loaded for the round and freed afterwards.
         sims: dict[int, float] = {}
         if verify:
-            asr_model = _load_asr_model(asr_model_path, device, dtype, verbose)
-            if asr_model is None:
-                log("  WARNING: ASR model failed to load — skipping verification this round", verbose)
-            else:
+            asr = asr_model
+            owned = asr is None
+            if owned:
+                asr = _load_asr_model(asr_model_path, device, dtype, verbose)
+                if asr is None:
+                    log("  WARNING: ASR model failed to load — skipping verification this round", verbose)
+            if asr is not None:
                 try:
-                    for i in todo:
-                        if cur_audio[i] is None:
-                            continue
-                        log(f"  [chunk {i+1}/{n}] transcribing ...", verbose)
-                        heard[i] = _transcribe_audio(asr_model, cur_audio[i][0], cur_audio[i][1],
-                                                     target_lang, verbose)
-                        log(f"    ASR heard: {heard[i][:120]!r}", verbose)
+                    todo_audio = [i for i in todo if cur_audio[i] is not None]
+                    if todo_audio:
+                        log(f"  transcribing {len(todo_audio)} unit(s) back ...", verbose)
+                        heard_texts = _transcribe_batch(asr,
+                                                        [cur_audio[i] for i in todo_audio],
+                                                        target_lang, verbose)
+                        for i, text in zip(todo_audio, heard_texts):
+                            heard[i] = text
+                            log(f"  [chunk {i+1}/{n}] ASR heard: {text[:120]!r}", verbose)
                 finally:
-                    del asr_model
-                    _release()
+                    if owned:
+                        del asr
+                        _release()
                 for i in todo:
                     if cur_audio[i] is not None:
                         sims[i] = _text_similarity(cur_text[i], heard[i]) if heard[i] else 0.0
@@ -227,12 +241,15 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
             break
         todo = []
         try:
-            for i in misheard:
+            # The re-translations are independent (each sees its own heard text),
+            # so they go over in one batched generate instead of one call per unit.
+            messages = [_retry_translation_messages(source_chunks[i], source_lang, target_lang,
+                                                    heard[i], brief) for i in misheard]
+            news = _generate_batch(trans_model, trans_tok, messages, device,
+                                   DEFAULT_MAX_NEW_TOKENS_TRANSLATE)
+            for i, new in zip(misheard, news):
+                new = (new or "").strip()
                 current = cur_text[i]
-                messages = _retry_translation_messages(source_chunks[i], source_lang, target_lang,
-                                                       heard[i], brief)
-                new = (_generate(trans_model, trans_tok, messages, device,
-                                 DEFAULT_MAX_NEW_TOKENS_TRANSLATE) or "").strip()
                 usable = bool(new) and new != current.strip()
                 if usable:
                     log(f"  [chunk {i+1}/{n}] re-translated (misheard): "
@@ -292,6 +309,7 @@ def step_track_qa(
     slots: list[float] | None = None,
     max_tempo_shift: float = TEMPO_MAX_SHIFT,
     unit_speakers: list[str] | None = None,
+    asr_model=None,
 ) -> tuple[np.ndarray, int, list[str], list[dict], bool]:
     """Verify the assembled track with an ASR round-trip; retry units that don't match.
 
@@ -305,7 +323,9 @@ def step_track_qa(
     units are re-translated with feedback, capped at their current length so a retry
     cannot outgrow its slot, re-synthesized at the unit's pace, and the track is
     rebuilt with `assemble(chunk_audios) -> (track, sr, placements)`. Models are
-    loaded one at a time and freed before the next is needed (MPS memory).
+    loaded one at a time and freed before the next is needed (MPS memory) - except
+    the ASR model: `asr_model`, when given, is a caller-loaded model shared across
+    the QA stages; it is used as-is and never freed here (the caller owns it).
 
     Returns (full_wav, sr, translated, placements, all_passed).
     """
@@ -318,13 +338,19 @@ def step_track_qa(
         log(f"Track QA round {attempt}/{FINAL_QA_MAX_ATTEMPTS}: "
             f"transcribing assembled track ({n} unit window(s)) ...", verbose)
 
-        # 1) Transcribe each unit where it plays in the assembled track.
-        asr_model = _load_asr_model(asr_model_path, device, dtype, verbose)
-        if asr_model is None:
-            log("  WARNING: ASR model failed to load — skipping track QA", verbose)
-            break
+        # 1) Transcribe each unit where it plays in the assembled track. A
+        # caller-shared ASR model is used as-is (never freed here); otherwise one
+        # is loaded for the round and freed afterwards.
+        asr = asr_model
+        owned = asr is None
+        if owned:
+            asr = _load_asr_model(asr_model_path, device, dtype, verbose)
+            if asr is None:
+                log("  WARNING: ASR model failed to load — skipping track QA", verbose)
+                break
         heard_text: list[str] = [""] * n
         try:
+            windows: list[tuple[int, np.ndarray]] = []
             for i, (text, p) in enumerate(zip(translated, placements)):
                 if not text.strip():
                     continue
@@ -333,14 +359,20 @@ def step_track_qa(
                 if e <= s:
                     log(f"  [chunk {i+1}/{n}] window is empty, skipping", verbose)
                     continue
-                log(f"  [chunk {i+1}/{n}] transcribing {p['end'] - p['start']:.2f}s window "
-                    f"({p['start']:.2f}s -> {p['end']:.2f}s) ...", verbose)
-                heard_text[i] = _transcribe_audio(
-                    asr_model, np.asarray(full_wav[s:e], dtype=np.float32), sr, target_lang, verbose)
-                log(f"    ASR heard: {heard_text[i][:120]!r}", verbose)
+                windows.append((i, np.asarray(full_wav[s:e], dtype=np.float32)))
+            if windows:
+                # Batched transcription: one padded generate per batch instead of
+                # one model call per unit window.
+                log(f"  transcribing {len(windows)} unit window(s) ...", verbose)
+                heard_windows = _transcribe_batch(asr, [(w, sr) for _, w in windows],
+                                                  target_lang, verbose)
+                for (i, _), text in zip(windows, heard_windows):
+                    heard_text[i] = text
+                    log(f"  [chunk {i+1}/{n}] ASR heard: {text[:120]!r}", verbose)
         finally:
-            del asr_model
-            _release()
+            if owned:
+                del asr
+                _release()
 
         # 2) Score each unit: intended text vs. what was actually heard.
         failed: list[int] = []
@@ -371,11 +403,13 @@ def step_track_qa(
             break
         retry_text: dict[int, str] = {}
         try:
-            for i in failed:
-                messages = _retry_translation_messages(source_chunks[i], source_lang, target_lang,
-                                                       heard_text[i], brief)
-                retry = (_generate(trans_model, trans_tok, messages, device,
-                                   DEFAULT_MAX_NEW_TOKENS_TRANSLATE) or "").strip()
+            # Independent per-unit re-translations: one batched generate.
+            messages = [_retry_translation_messages(source_chunks[i], source_lang, target_lang,
+                                                    heard_text[i], brief) for i in failed]
+            retries = _generate_batch(trans_model, trans_tok, messages, device,
+                                      DEFAULT_MAX_NEW_TOKENS_TRANSLATE)
+            for i, retry in zip(failed, retries):
+                retry = (retry or "").strip()
                 if retry and retry != translated[i].strip() and len(retry) > 1.1 * len(translated[i]):
                     log(f"  [chunk {i+1}/{n}] re-translation is longer than the fitted line "
                         f"({len(retry)} > {len(translated[i])} chars), keeping previous", verbose)
@@ -462,6 +496,7 @@ def step_verify_final_track(
     verbose: bool,
     min_coverage: float = FINAL_TRACK_MIN_COVERAGE,
     min_similarity: float = FINAL_TRACK_MIN_SIMILARITY,
+    asr_model=None,
 ) -> dict:
     """ASR gate over the finished translated track: is the dub actually intact?
 
@@ -485,13 +520,18 @@ def step_verify_final_track(
         report["error"] = "no translated text to verify"
         return report
 
-    asr_model = _load_asr_model(asr_model_path, device, dtype, verbose)
-    if asr_model is None:
-        report["error"] = "ASR model failed to load"
-        return report
+    # A caller-shared ASR model is used as-is (never freed here); otherwise one is
+    # loaded and freed for this gate.
+    asr = asr_model
+    owned = asr is None
+    if owned:
+        asr = _load_asr_model(asr_model_path, device, dtype, verbose)
+        if asr is None:
+            report["error"] = "ASR model failed to load"
+            return report
     try:
         # 1) Whole track in one pass (the ASR library chunks long audio internally).
-        heard_full = _transcribe_audio(asr_model, np.asarray(dub_wav, dtype=np.float32),
+        heard_full = _transcribe_audio(asr, np.asarray(dub_wav, dtype=np.float32),
                                        sr, target_lang, verbose)
         heard_full = _fix_chunk_glue(heard_full)
         report["heard_chars"] = len(heard_full)
@@ -502,7 +542,8 @@ def step_verify_final_track(
 
         ok = report["coverage"] >= min_coverage and report["similarity"] >= min_similarity
         if not ok:
-            # 2) Localize the failure: transcribe each unit where it plays.
+            # 2) Localize the failure: transcribe each unit where it plays (batched).
+            windows: list[tuple[int, np.ndarray]] = []
             for i, (text, p) in enumerate(zip(translated, placements)):
                 if not text.strip():
                     continue
@@ -510,16 +551,21 @@ def step_verify_final_track(
                 e = min(int(round((p["end"] + 0.1) * sr)), len(dub_wav))
                 if e <= s:
                     continue
-                heard = _transcribe_audio(asr_model, np.asarray(dub_wav[s:e], dtype=np.float32),
-                                          sr, target_lang, verbose)
-                sim = _text_similarity(text, heard) if heard else 0.0
-                report["units"].append({"unit": i + 1, "start": round(p["start"], 2),
-                                        "end": round(p["end"], 2), "similarity": round(sim, 4),
-                                        "passed": sim >= SPEECH_QA_MIN_SIMILARITY,
-                                        "heard": heard[:120]})
+                windows.append((i, np.asarray(dub_wav[s:e], dtype=np.float32)))
+            if windows:
+                heard_windows = _transcribe_batch(asr, [(w, sr) for _, w in windows],
+                                                  target_lang, verbose)
+                for (i, _), heard in zip(windows, heard_windows):
+                    p = placements[i]
+                    sim = _text_similarity(translated[i], heard) if heard else 0.0
+                    report["units"].append({"unit": i + 1, "start": round(p["start"], 2),
+                                            "end": round(p["end"], 2), "similarity": round(sim, 4),
+                                            "passed": sim >= SPEECH_QA_MIN_SIMILARITY,
+                                            "heard": heard[:120]})
     finally:
-        del asr_model
-        _release()
+        if owned:
+            del asr
+            _release()
 
     failed = [u["unit"] for u in report["units"] if not u["passed"]]
     report["failed_units"] = failed

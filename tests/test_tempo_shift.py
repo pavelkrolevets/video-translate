@@ -9,9 +9,11 @@ No models and no GPU. Two layers:
      unchanged (TEMPO_MAX_SHIFT = 0.30).
   2. The placement behavior the guard unlocks: place_dub_units really stretches
      a unit past the old x1.30 ceiling when --max-tempo-shift allows it (and
-     still caps at 1 + max_tempo_shift when it does not), and
-     classify_unit_fit widens the "stretch" band with the shift, so fewer
-     units are flagged "suspect" (re-translated) on fast sources.
+     still caps at 1 + max_tempo_shift when it does not), the catch-up cap
+     applies once a pushed unit exceeds the drift budget, the no-drop ratchet
+     keeps every unit inside the media on very fast sources (the benchmark's
+     500 wpm tier), and classify_unit_fit widens the "stretch" band with the
+     shift, so fewer units are flagged "suspect" (re-translated) on fast sources.
 
 Run: .venv/bin/python tests/test_tempo_shift.py
 Exit code is 0 only if every check passed.
@@ -30,7 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pipeline  # noqa: E402  (imports torch/transformers once; no model is loaded)
 
-from vtlib.config import TEMPO_MAX_SHIFT, PLACEMENT_GAP
+from vtlib.config import (TEMPO_MAX_SHIFT, PLACEMENT_GAP, PLACEMENT_MAX_DRIFT,
+                          PLACEMENT_HARD_MAX_SPEEDUP, PLACEMENT_TAIL_MAX_SPEEDUP)
 from vtlib.translate import classify_unit_fit
 from vtlib.track import place_dub_units
 
@@ -136,9 +139,71 @@ def test_classify_widens_with_shift() -> None:
           classify_unit_fit(1000, cap, 3.0))
 
 
+def test_no_drop_ratchet() -> None:
+    print("place_dub_units keeps every unit inside the media (no-drop ratchet):")
+    # Geometry of the speech-rate benchmark's 500 wpm tier (units 13-17 of
+    # tests/test_speech_rate.mkv): five units whose natural dub audio needs
+    # ~x1.9-3.6 to fit the source window, at the default x1.30 cap. The old
+    # placement pushed the last three past the 72.02 s media end and dropped
+    # them (24% of the dub silent, drift up to 9.2 s, final-track coverage 64%).
+    nat = [10.62, 8.03, 7.31, 4.83, 4.18]
+    starts = [59.68, 62.72, 64.97, 68.16, 69.76]
+    ends = [62.64, 64.92, 68.08, 69.60, 71.44]
+    next_starts = [62.72, 64.97, 68.16, 69.76, 72.02]
+    total = 72.02
+    units = [_sine(d) for d in nat]
+    _, _, pl = place_dub_units(units, starts=starts, ends=ends, next_starts=next_starts,
+                               total_duration=total, verbose=False, tempo_match=True)
+    dropped = [i for i, p in enumerate(pl) if p["end"] <= p["start"]]
+    check("no unit is dropped", not dropped, f"dropped={dropped}")
+    check("speeds stay within the tail ceiling",
+          all(p["speed"] <= PLACEMENT_TAIL_MAX_SPEEDUP + 1e-6 for p in pl),
+          f"max speed={max(p['speed'] for p in pl):.2f}")
+    check("drift stays bounded (< 2 s; was up to 9.2 s)",
+          max(p["drift"] for p in pl) < 2.0, f"max drift={max(p['drift'] for p in pl):.2f}s")
+    check("almost nothing is truncated at the end",
+          sum(p["cut"] for p in pl) < 0.5, f"cut={sum(p['cut'] for p in pl):.2f}s")
+    check("every unit plays inside the media",
+          all(p["end"] - p["cut"] <= total + 0.05 for p in pl),
+          f"last end={pl[-1]['end']:.2f}s, media={total}s")
+
+    # The same geometry with tempo matching off must not crash and must place
+    # every unit that starts inside the media (natural speed, truncation allowed).
+    _, _, pl_nat = place_dub_units(units, starts=starts, ends=ends, next_starts=next_starts,
+                                   total_duration=total, verbose=False, tempo_match=False)
+    check("tempo match off: units at natural speed",
+          all(abs(p["speed"] - 1.0) < 1e-9 for p in pl_nat),
+          f"speeds={[p['speed'] for p in pl_nat]}")
+
+
+def test_catchup_after_push() -> None:
+    print("place_dub_units catch-up cap when a pushed unit exceeds the drift budget:")
+    # Unit 1 overflows its slot and pushes unit 2 past PLACEMENT_MAX_DRIFT; unit 2
+    # then needs more than the plain cap, so the catch-up cap (above the plain cap)
+    # applies. The old code capped catch-up at max(hard, plain) with hard < plain,
+    # making the mechanism dead: unit 2 stayed at the plain x1.30.
+    nat = [4.0, 4.5]
+    starts = [0.0, 2.0]
+    ends = [3.0, 5.0]
+    next_starts = [2.0, 6.0]
+    total = 10.0
+    units = [_sine(d) for d in nat]
+    _, _, pl = place_dub_units(units, starts=starts, ends=ends, next_starts=next_starts,
+                               total_duration=total, verbose=False, tempo_match=True)
+    check("overflowing first unit capped at the plain speed",
+          abs(pl[0]["speed"] - (1.0 + TEMPO_MAX_SHIFT)) < 1e-6, f"speed={pl[0]['speed']:.3f}")
+    check("pushed second unit's drift exceeds the budget",
+          pl[1]["drift"] > PLACEMENT_MAX_DRIFT, f"drift={pl[1]['drift']:.2f}s")
+    check("pushed second unit speeds up to the catch-up cap",
+          abs(pl[1]["speed"] - PLACEMENT_HARD_MAX_SPEEDUP) < 1e-6,
+          f"speed={pl[1]['speed']:.3f}, want={PLACEMENT_HARD_MAX_SPEEDUP:.3f}")
+
+
 def main() -> int:
     test_cli_guard()
     test_placement_high_shift()
+    test_no_drop_ratchet()
+    test_catchup_after_push()
     test_classify_widens_with_shift()
     print()
     if FAILURES:

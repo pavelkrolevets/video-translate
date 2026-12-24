@@ -22,8 +22,9 @@
 #   ./run_tests.sh --model Qwen3-8B                     # test only this translation model
 #   ./run_tests.sh --model Qwen3-8B --structural-only   # structural checks only (no model loading)
 #
-# Without --model, a terminal run interactively asks which translation model
-# to test; non-interactive runs (CI, piped stdin) test every model found.
+# The translation models found under models/ are always listed; without
+# --model, a terminal run interactively asks which one to test, and
+# non-interactive runs (CI, piped stdin) test every model found.
 #
 # The full pipeline test runs on the bundled speech-rate ramp (tests/test_speech_rate.mkv
 # end to end); every generated artifact (output video, SRT, sidecars, logs, reports)
@@ -123,54 +124,61 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# --- Interactive translation-model selection -------------------------------
-# When no --model was passed and stdin is a terminal, ask which translation
-# model to test instead of silently testing every model found. The menu is
-# built with the test script's own discovery logic (--list), so it can never
-# drift from what the tests would actually pick up. Non-interactive runs
-# (CI, piped stdin) keep the default: test every model found.
-if [ "$model_selected" -eq 0 ] && [ -f "tests/test_translation_models.py" ]; then
-  if [ -t 0 ]; then
-    translation_models=()
-    while IFS= read -r model_name; do
-      if [ -n "$model_name" ]; then
-        translation_models+=("$model_name")
-      fi
-    done <<EOF
+# --- Translation-model discovery + selection --------------------------------
+# Check which translation models are available under models/ and list them.
+# Discovery uses the test script's own logic (--list), so the menu can never
+# drift from what the tests would actually pick up. Without --model, a terminal
+# run interactively asks which model to test; non-interactive runs (CI, piped
+# stdin) keep the default: test every model found.
+if [ -f "tests/test_translation_models.py" ]; then
+  translation_models=()
+  while IFS= read -r model_name; do
+    # Only accept lines that are real directories under models/: the test
+    # script's import chain can print third-party banners to stdout, and
+    # those must never end up in the menu.
+    if [ -n "$model_name" ] && [ -d "models/$model_name" ]; then
+      translation_models+=("$model_name")
+    fi
+  done <<EOF
 $("$PY" tests/test_translation_models.py --list 2>/dev/null || true)
 EOF
-    if [ "${#translation_models[@]}" -gt 0 ]; then
-      echo "Translation models found under models/:"
-      model_index=1
-      for model_name in "${translation_models[@]}"; do
-        echo "  $model_index) $model_name"
-        model_index=$((model_index + 1))
-      done
-      echo "  a) all models"
-      while true; do
-        printf "Select model to test (1-%d, a=all) [a]: " "${#translation_models[@]}"
-        selection=""
-        read -r selection || { echo; selection="a"; }
-        case "$selection" in
-          ""|a|A|all)
-            echo "Selected: all translation models"
-            break
-            ;;
-          *[!0-9]*)
-            echo "  Invalid selection: '$selection' (enter a number or 'a')." >&2
-            continue
-            ;;
-        esac
-        if [ "$selection" -ge 1 ] && [ "$selection" -le "${#translation_models[@]}" ]; then
-          model_test_args+=(--model "${translation_models[$((selection - 1))]}")
-          echo "Selected: ${translation_models[$((selection - 1))]}"
-          break
-        fi
-        echo "  Invalid selection: '$selection' (enter 1-${#translation_models[@]} or 'a')." >&2
-      done
-    fi
+
+  if [ "${#translation_models[@]}" -eq 0 ]; then
+    echo "WARNING: no translation models found under models/ - the translation-model tests will have nothing to check."
   else
-    echo "NOTE: stdin is not a terminal - testing ALL translation models (pass --model to choose)."
+    echo "Translation models available under models/:"
+    for model_name in "${translation_models[@]}"; do
+      echo "  - $model_name"
+    done
+
+    if [ "$model_selected" -eq 0 ]; then
+      if [ -t 0 ]; then
+        echo "  a) all models"
+        while true; do
+          printf "Select model to test (1-%d, a=all) [a]: " "${#translation_models[@]}"
+          selection=""
+          read -r selection || { echo; selection="a"; }
+          case "$selection" in
+            ""|a|A|all)
+              echo "Selected: all translation models"
+              break
+              ;;
+            *[!0-9]*)
+              echo "  Invalid selection: '$selection' (enter a number or 'a')." >&2
+              continue
+              ;;
+          esac
+          if [ "$selection" -ge 1 ] && [ "$selection" -le "${#translation_models[@]}" ]; then
+            model_test_args+=(--model "${translation_models[$((selection - 1))]}")
+            echo "Selected: ${translation_models[$((selection - 1))]}"
+            break
+          fi
+          echo "  Invalid selection: '$selection' (enter 1-${#translation_models[@]} or 'a')." >&2
+        done
+      else
+        echo "NOTE: stdin is not a terminal - testing ALL translation models (pass --model to choose)."
+      fi
+    fi
   fi
 fi
 
@@ -184,6 +192,19 @@ if [ -f "tests/test_translation_fit.py" ]; then
     echo "Unit tests passed."
   else
     echo "Unit tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
+# --- Batched-QA unit tests (model-free: the batched generation and transcription
+# helpers the QA loops use, against stub models). No GPU.
+if [ -f "tests/test_qa_batch.py" ]; then
+  echo "Running batched-QA unit tests..."
+  if "$PY" tests/test_qa_batch.py; then
+    echo "Batched-QA unit tests passed."
+  else
+    echo "Batched-QA unit tests FAILED." >&2
     overall_status=1
   fi
   echo
@@ -254,6 +275,19 @@ if [ -f "tests/test_source_language.py" ]; then
   echo
 fi
 
+# --- Adaptive-chunking tests (model-free: the language character rates and the
+# time-constrained chunk splitting the translation windows pack against). No GPU.
+if [ -f "tests/test_adaptive_chunking.py" ]; then
+  echo "Running adaptive-chunking tests..."
+  if "$PY" tests/test_adaptive_chunking.py; then
+    echo "Adaptive-chunking tests passed."
+  else
+    echo "Adaptive-chunking tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
 # --- Folder-batch tests (model-free: --folder scanning, CLI guards and the batch
 # loop with a stubbed pipeline, plus the UI folder route). No GPU.
 if [ -f "tests/test_folder_batch.py" ]; then
@@ -262,6 +296,19 @@ if [ -f "tests/test_folder_batch.py" ]; then
     echo "Folder-batch tests passed."
   else
     echo "Folder-batch tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
+# --- Folder-picker tests (model-free: the server-side native folder dialog and the
+# /pick-folder route behind the UI's Browse button, with the dialog stubbed). No GPU.
+if [ -f "tests/test_folder_picker.py" ]; then
+  echo "Running folder-picker tests..."
+  if "$PY" tests/test_folder_picker.py; then
+    echo "Folder-picker tests passed."
+  else
+    echo "Folder-picker tests FAILED." >&2
     overall_status=1
   fi
   echo
@@ -315,6 +362,20 @@ if [ -f "tests/test_gpu_embedding.py" ]; then
     echo "GPU-embedding tests passed."
   else
     echo "GPU-embedding tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
+# --- Demucs separation test (functional: runs the real vocal separation on a
+# short generated tone and checks both stems come out). Loads only the Demucs
+# model - no translation/TTS models - so it runs before the full pipeline.
+if [ -f "tests/test_demucs_fix.py" ]; then
+  echo "Running demucs separation test..."
+  if "$PY" tests/test_demucs_fix.py; then
+    echo "Demucs separation test passed."
+  else
+    echo "Demucs separation test FAILED." >&2
     overall_status=1
   fi
   echo
@@ -472,6 +533,21 @@ if [ -f "tests/test_dubbing_quality.py" ] && [ -f "$OUTPUTS_DIR/test_speech_rate
     echo "Quality checks passed."
   else
     echo "Quality checks FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
+# --- Subtitle embedding test (needs the pipeline artifacts: the translated
+# video must carry an extractable subtitle stream with real cues).
+if [ -f "tests/test_subtitle_embedding.py" ] && [ -f "$OUTPUTS_DIR/test_speech_rate.translated.mkv" ]; then
+  echo "Running subtitle embedding test..."
+  if "$PY" tests/test_subtitle_embedding.py \
+      "$PROJECT_DIR/tests/test_speech_rate.mkv" \
+      "$OUTPUTS_DIR/test_speech_rate.translated.mkv"; then
+    echo "Subtitle embedding test passed."
+  else
+    echo "Subtitle embedding test FAILED." >&2
     overall_status=1
   fi
   echo

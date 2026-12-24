@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from qwen_asr import Qwen3ASRModel
 from qwen_asr.inference.utils import SUPPORTED_LANGUAGES, normalize_language_name
-from .config import ASR_MAX_NEW_TOKENS
+from .config import ASR_MAX_NEW_TOKENS, ASR_VERIFY_BATCH_SIZE
 from .util import log
 
 
@@ -83,6 +83,25 @@ def _transcribe_audio(asr_model, wav: np.ndarray, sr: int, language: str, verbos
     if not results:
         return ""
     return (results[0].text or "").strip()
+
+
+def _transcribe_batch(asr_model, clips: list[tuple[np.ndarray, int]], language: str,
+                      verbose: bool) -> list[str]:
+    """Transcribe several clips with batched ASR calls, one text per clip in order.
+
+    The QA loops verify every dubbing unit with a round-trip transcription; one
+    model call per unit leaves the GPU idle between calls. qwen_asr.transcribe
+    accepts a list of (wav, sr) clips and runs a single padded generate over
+    the whole list, so the clips go over in batches of ASR_VERIFY_BATCH_SIZE
+    instead. Same model, same texts - only the call structure changes.
+    """
+    size = max(1, ASR_VERIFY_BATCH_SIZE)
+    out: list[str] = []
+    for b in range(0, len(clips), size):
+        batch = clips[b:b + size]
+        results = asr_model.transcribe(batch, language=language)
+        out.extend((r.text or "").strip() for r in results)
+    return out
 
 def _load_asr_model(model_path: Path, device: str, dtype, verbose: bool = True):
     """Load the ASR model (no forced aligner — the QA loop only needs text)."""

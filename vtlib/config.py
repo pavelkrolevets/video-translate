@@ -89,7 +89,9 @@ BUDGET_SAFETY_FACTOR = 0.9
 # windows of at most this many source chars - one pass for short transcripts, sequential
 # windows (each seeing the previous window's last translated units) for long ones - and
 # the result is split back into per-unit chunks. Length is never a translation constraint:
-# over-long chunks are sped up at placement, under-long ones simply pause.
+# over-long chunks are sped up at placement, under-long ones simply pause - except at
+# extreme overflow (see CONDENSE_OVERFLOW_FACTOR below), where one compressed
+# re-translation keeps the playback speed intelligible.
 FULL_CONTEXT_WINDOW_CHARS = 2500
 FULL_CONTEXT_MAX_NEW_TOKENS = 4096  # Russian runs ~1.5-2x the source char count
 FULL_CONTEXT_TAIL_UNITS = 2         # previous window's last translated units passed as context
@@ -98,6 +100,19 @@ FULL_CONTEXT_TAIL_UNITS = 2         # previous window's last translated units pa
 # (capacity x (1 + max_tempo_shift)) by more than this extra factor is suspected of
 # window bleed and re-translated on its own (meaning-focused, no length pressure).
 ALIGN_OVER_MARGIN = 1.15
+
+# Condensation - the one place length becomes a translation constraint, for extreme
+# overflow only. A unit longer than capacity x CONDENSE_OVERFLOW_FACTOR would have to
+# be played back at more than that speed to fit its slot, which no time-stretch keeps
+# intelligible; it gets one compressed re-translation targeting capacity x
+# CONDENSE_TARGET_FACTOR chars, kept only if it survives the relaxed meaning gate
+# (condensation drops modifiers by design, so the normal QA floor is too strict).
+# If the compressed candidate fails the gate, the original stays and placement
+# ratchets as before - never worse than the no-condensation path.
+CONDENSE_OVERFLOW_FACTOR = 2.0
+CONDENSE_TARGET_FACTOR = 1.5
+CONDENSE_SEMANTIC_FLOOR = 0.65   # relaxed embedding floor for a condensed candidate
+CONDENSE_LEXICAL_FLOOR = 0.55    # relaxed back-translation floor when no embedder
 
 # QA retries sample instead of decoding greedily: with do_sample=False a retry
 # reproduces the rejected candidate verbatim ("retry produced the same text"),
@@ -118,6 +133,15 @@ SEMANTIC_QA_THRESHOLD = 0.80
 GLOSSARY_MAX_TERMS = 20             # terms proposed by the model (the prompts pin at most 20)
 
 DEFAULT_MAX_NEW_TOKENS_GLOSSARY_TERM = 32   # back-translation of one glossary term
+
+# Best-of-N glossary retry: a term whose first rendering fails the round-trip check
+# gets up to GLOSSARY_TERM_CANDIDATES established alternatives in one prompt; the
+# candidates are back-translated together and the best round-tripping one is kept.
+# A term whose candidates all fail is dropped and reported as risky, so the
+# translation stage reviews every chunk that mentions it instead of letting the
+# embedding fast path wave a coinage through.
+GLOSSARY_TERM_CANDIDATES = 3
+DEFAULT_MAX_NEW_TOKENS_GLOSSARY_CANDIDATES = 96   # numbered candidate lines per term
 
 # Glossary term round-trips: the back-translation and the source term are both in
 # the source language, so a semantic match catches correct renderings whose wording
@@ -219,14 +243,29 @@ TTS_RATE_PROBE_TEXT = ("Проверка скорости речи: это те�
 
 # Placement: units never overwrite each other. A unit still playing pushes the next one
 # (drift); once drift exceeds PLACEMENT_MAX_DRIFT the next units may speed up to
-# PLACEMENT_HARD_MAX_SPEEDUP to catch up. The cap stays at a tempo where the
-# phase-vocoder stretch is still natural-sounding (x1.5 was audible artifact territory).
+# PLACEMENT_HARD_MAX_SPEEDUP to catch up. The catch-up cap must sit ABOVE the plain
+# 1 + TEMPO_MAX_SHIFT cap for that to do anything (it was 1.25 - below 1.30 - which
+# made catch-up dead code); it stays below x1.5, where the phase-vocoder stretch
+# enters audible artifact territory.
 PLACEMENT_GAP = 0.08
 PLACEMENT_MAX_DRIFT = 0.6
-PLACEMENT_HARD_MAX_SPEEDUP = 1.25
+PLACEMENT_HARD_MAX_SPEEDUP = 1.45
+# No-drop ratchet ceiling: when the plain cap would push a unit past the end of the
+# media (it would be dropped - its words never reach the listener), the placement
+# cap is ratcheted up in 0.25 steps to this ceiling so every unit stays inside the
+# media. The speech-rate benchmark's 500 wpm tier needs ~x3.6 to fit; above this a
+# unit is dropped with a warning instead of being crushed past intelligibility.
+PLACEMENT_TAIL_MAX_SPEEDUP = 3.6
 
-TTS_BATCH_SIZE = 4                 # units synthesized per TTS call (batch of 4: ~2x faster)
+TTS_BATCH_SIZE = 8                 # units synthesized per TTS call (batched codec generation;
+                                   # 4 was ~2x faster than one-by-one, 8 scales that further)
 PHRASE_SPLIT_CHARS = 200           # longer units are synthesized phrase by phrase
+
+# QA round-trips: the speech/track QA and the final-track gate transcribe each unit's
+# audio (or its placement window) back with the ASR model. qwen_asr.transcribe accepts
+# a list of clips and runs one padded generate over the whole list, so the QA loops
+# hand units over in batches of this size instead of one model call per unit.
+ASR_VERIFY_BATCH_SIZE = 16
 
 CONTEXT_WINDOW_CHUNKS = 2
 

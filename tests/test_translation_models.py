@@ -19,9 +19,11 @@ Each discovered model is checked at two levels:
               translate a short English prompt into Russian; the decoded
               output must be non-empty. Each tested model's results are
               written to its own subdirectory tests/outputs/<name>/
-              (translated.txt, translated.json, metrics.json and
-              translated.mkv — the test clip translated end to end with that
-              model, with the original audio mixed underneath at 60% volume)
+              (translated.txt, translated.json, metrics.json,
+              pipeline.log — the full pipeline log of the end-to-end run —
+              and translated.mkv: the test clip translated end to end with
+              that model, with the original audio mixed underneath at 60%
+              volume)
               — whether it passes or fails — so output files are always
               distinct per model and every model leaves a record on disk.
               Previous outputs are removed before each run, so the directory
@@ -55,6 +57,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 TESTS_DIR = Path(__file__).resolve().parent
 MODELS_DIR = PROJECT_ROOT / "models"
 TEST_INPUT = TESTS_DIR / "test_speech_rate.mkv"
@@ -71,9 +74,13 @@ OUTPUTS_DIR = TESTS_DIR / "outputs"
 # Volume (%) of the original audio mixed under the translation in the test run.
 TEST_ORIGINAL_VOLUME = 60
 
-# Minimum combined similarity for a translation to pass the functional check.
-# Same threshold as the pipeline's BACKTRANSLATE_SIMILARITY_THRESHOLD.
-MIN_TRANSLATION_SIMILARITY = 0.65
+# The functional check scores the translation the way the pipeline's QA gate
+# does (vtlib.translate._qa_gate): the cross-lingual embedding similarity
+# between source and translation is the primary signal (SEMANTIC_QA_THRESHOLD,
+# from vtlib.config); the back-translation lexical overlap is noisy on short
+# spoken lines (median ~0.42 even for acceptable translations) and only
+# decides when the embedding model is unavailable, with
+# BACKTRANSLATE_SIMILARITY_THRESHOLD.
 
 # Model discovery mirrors the web UI: a directory under models/ counts as a
 # translation model if its config.json declares a *ForCausalLM architecture.
@@ -166,10 +173,21 @@ def _probe_duration(path: Path) -> float:
 def check_functional(d: Path, device: str, dtype: torch.dtype) -> tuple[bool, str, str, dict]:
     """Load the model, translate PROMPT, then back-translate it and score fidelity.
 
+    Scored like the pipeline's QA gate: the cross-lingual embedding similarity
+    between the source and the translation decides (SEMANTIC_QA_THRESHOLD); the
+    back-translation lexical overlap is kept as a diagnostic and as the
+    fallback signal when the embedding model is unavailable
+    (BACKTRANSLATE_SIMILARITY_THRESHOLD).
+
     Returns (ok, translated_text, detail, metrics). A model fails if it
-    produces no output, or if the back-translation similarity drops below
-    MIN_TRANSLATION_SIMILARITY.
+    produces no output, or if the effective score drops below its threshold.
     """
+    # Imported lazily: vtlib's import chain prints a third-party banner to
+    # stdout at import time, which would pollute --list's one-name-per-line
+    # contract (run_tests.sh builds its model menu from that output).
+    from vtlib.config import BACKTRANSLATE_SIMILARITY_THRESHOLD, SEMANTIC_QA_THRESHOLD
+    from vtlib.translate import _embedding_similarity
+
     # Load the model
     load_t0 = time.time()
     print(f"  [{d.name}] loading model ...", flush=True)
@@ -198,6 +216,13 @@ def check_functional(d: Path, device: str, dtype: torch.dtype) -> tuple[bool, st
         if device == "mps":
             torch.mps.empty_cache()
 
+    # Primary signal, as the pipeline's QA gate scores it: the cross-lingual
+    # embedding similarity between the source and the translation. Computed
+    # after the translation model is freed - the embedder is small, but device
+    # memory is not endless.
+    semantic = _embedding_similarity(PROMPT, text, device) if text else None
+    lexical = _similarity(PROMPT, back_text) if text else None
+
     metrics = {
         "load_seconds": round(load_seconds, 2),
         "translate_seconds": round(translate_seconds, 2),
@@ -208,16 +233,27 @@ def check_functional(d: Path, device: str, dtype: torch.dtype) -> tuple[bool, st
         "length_ratio": round(len(text) / len(PROMPT), 2) if PROMPT else 0.0,
         "word_jaccard": round(_jaccard(_words(PROMPT), _words(back_text)), 3) if text else 0.0,
         "char_ngram_dice": round(_dice_on_ngrams(PROMPT, back_text), 3) if text else 0.0,
-        "similarity": round(_similarity(PROMPT, back_text), 3) if text else 0.0,
+        "similarity": round(lexical, 3) if lexical is not None else 0.0,
+        "embedding_similarity": round(semantic, 3) if semantic is not None else None,
     }
 
     if not text:
         return False, "", "model produced empty output", metrics
 
-    score = metrics["similarity"]
-    ok = score >= MIN_TRANSLATION_SIMILARITY
-    detail = (f"translated {PROMPT!r} -> {text[:80]!r} "
-              f"(back: {back_text[:80]!r}, similarity {score:.2f})")
+    if semantic is not None:
+        ok = semantic >= SEMANTIC_QA_THRESHOLD
+        metrics["score"] = round(semantic, 3)
+        metrics["threshold"] = SEMANTIC_QA_THRESHOLD
+        detail = (f"translated {PROMPT!r} -> {text[:80]!r} "
+                  f"(back: {back_text[:80]!r}, embedding {semantic:.2f} vs "
+                  f"{SEMANTIC_QA_THRESHOLD:.2f}, lexical {lexical:.2f})")
+    else:
+        ok = lexical >= BACKTRANSLATE_SIMILARITY_THRESHOLD
+        metrics["score"] = round(lexical, 3)
+        metrics["threshold"] = BACKTRANSLATE_SIMILARITY_THRESHOLD
+        detail = (f"translated {PROMPT!r} -> {text[:80]!r} "
+                  f"(back: {back_text[:80]!r}, similarity {lexical:.2f} vs "
+                  f"{BACKTRANSLATE_SIMILARITY_THRESHOLD:.2f}; embedding model unavailable)")
     return ok, text, detail, metrics
 
 
@@ -354,6 +390,9 @@ def run_pipeline_video(model_dir: Path, video_out: Path) -> tuple[bool, str, dic
     Runs pipeline.py as a subprocess (the same CLI the UI uses), so the
     translated video file is produced by the exact code path under test.
     The original audio is mixed under the translation at TEST_ORIGINAL_VOLUME.
+    The full pipeline log is kept as `video_out.parent/pipeline.log` (the run
+    is NOT quiet: the QA/glossary/alignment lines are what a human reads to
+    diagnose a model's translation behaviour).
     Returns (ok, detail, metrics).
     """
     cmd = [
@@ -362,19 +401,27 @@ def run_pipeline_video(model_dir: Path, video_out: Path) -> tuple[bool, str, dic
         "--translate-model", str(model_dir),
         "--output", str(video_out),
         "--original-volume", str(TEST_ORIGINAL_VOLUME),
-        "--quiet",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     output = (proc.stdout or "") + (proc.stderr or "")
+    # Keep the log even on failure: that is exactly when it is needed.
+    try:
+        (video_out.parent / "pipeline.log").write_text(output, encoding="utf-8")
+    except OSError:
+        pass
     if proc.returncode != 0:
         tail = [line for line in output.splitlines() if line.strip()]
         return False, tail[-1] if tail else f"pipeline exited with code {proc.returncode}", {}
     if not video_out.exists() or video_out.stat().st_size == 0:
         return False, "pipeline produced no output file", {}
     
-    # Parse QA gate scores from the pipeline.
-    qa_scores = [float(m) for m in re.findall(r"similarity: (\d+\.\d+)/1\.00", output)]
-    qa_retries = output.count("retrying translation")
+    # Parse QA gate scores from the pipeline log. The translation QA gate logs
+    # "QA pass/fail (lexical: ..., embedding: X.XX)" per candidate and the fast
+    # path logs "passes QA (embedding X.XX)"; --quiet would suppress every such
+    # line, which is why the harness must not pass it.
+    qa_scores = [float(m) for m in re.findall(r"embedding: (\d+\.\d+)\)", output)]
+    qa_scores += [float(m) for m in re.findall(r"passes QA \(embedding (\d+\.\d+)\)", output)]
+    qa_retries = output.count("retrying ...")
     qa_passes = output.count("QA pass")
     
     metrics = {

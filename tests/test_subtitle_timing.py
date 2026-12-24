@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -36,8 +37,22 @@ def _probe_audio_duration(path: Path) -> float:
 
 
 def _extract_audio_timeline(path: Path, sr: int = 16000) -> tuple[np.ndarray, int]:
-    """Extract audio as numpy array."""
-    wav, orig_sr = sf.read(str(path), dtype="float32")
+    """Extract audio as numpy array.
+
+    Video containers (mkv) are not readable by libsndfile, so the audio is
+    first demuxed and resampled to a temp wav with ffmpeg.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp_wav = Path(tmp.name)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr),
+             "-c:a", "pcm_s16le", str(tmp_wav)],
+            capture_output=True, check=True,
+        )
+        wav, orig_sr = sf.read(str(tmp_wav), dtype="float32")
+    finally:
+        tmp_wav.unlink(missing_ok=True)
     if wav.ndim > 1:
         wav = wav.mean(axis=1)
     if orig_sr != sr:
@@ -74,10 +89,10 @@ def test_subtitle_timing_alignment(input_path: Path, translated_path: Path) -> t
     src_wav, sr = _extract_audio_timeline(input_path, sr=16000)
     trans_wav, _ = _extract_audio_timeline(translated_path, sr=16000)
     
-    # Calculate speech activity for both
+    # Calculate speech activity and RMS envelopes for both
     frame_size = int(0.05 * sr)  # 50ms frames
     hop_size = int(0.025 * sr)  # 25ms hop
-    
+
     def _get_activity(wav: np.ndarray) -> np.ndarray:
         """Get speech activity timeline."""
         activity = []
@@ -86,20 +101,41 @@ def test_subtitle_timing_alignment(input_path: Path, translated_path: Path) -> t
             energy = np.sqrt(np.mean(frame ** 2))
             activity.append(energy > 0.01)  # Threshold for speech
         return np.array(activity)
-    
+
+    def _get_envelope(wav: np.ndarray) -> np.ndarray:
+        """Per-frame RMS envelope (speech's burst structure)."""
+        env = []
+        for i in range(0, len(wav) - frame_size, hop_size):
+            frame = wav[i:i + frame_size]
+            env.append(np.sqrt(np.mean(frame ** 2)))
+        return np.array(env)
+
     src_activity = _get_activity(src_wav)
     trans_activity = _get_activity(trans_wav)
-    
+    src_env = _get_envelope(src_wav)
+    trans_env = _get_envelope(trans_wav)
+
     # Ensure same length
-    n = min(len(src_activity), len(trans_activity))
+    n = min(len(src_activity), len(trans_activity), len(src_env), len(trans_env))
     if n == 0:
         return False, "Audio too short to analyze", metrics
-    
+
     src_activity = src_activity[:n]
     trans_activity = trans_activity[:n]
-    
-    # Calculate correlation
-    corr = float(np.corrcoef(src_activity.astype(float), trans_activity.astype(float))[0, 1])
+    src_env = src_env[:n]
+    trans_env = trans_env[:n]
+
+    # Energy-envelope correlation, same math as tests/test_dubbing_quality.py's
+    # alignment metric: correlate the RMS envelopes, not binarised activity
+    # masks. Masks lose speech's burst structure and correlate near zero even
+    # for a correctly timed dub (a stretched dub fills its slots continuously
+    # while the source is bursty), and the product also mixes the ducked
+    # original voice and background under the dub, which a mask cannot
+    # separate. The calibrated threshold is the suite's ALIGNMENT_CORRELATION_MIN.
+    denom_s = float(np.sqrt((src_env ** 2).sum()))
+    denom_t = float(np.sqrt((trans_env ** 2).sum()))
+    corr = (float((src_env * trans_env).sum() / (denom_s * denom_t))
+            if denom_s > 0 and denom_t > 0 else 0.0)
     metrics["alignment_score"] = round(corr, 4)
     
     # Calculate timing accuracy (how well the activity patterns match)
@@ -175,12 +211,12 @@ def test_subtitle_voice_sync(input_path: Path, srt_path: Path) -> tuple[bool, st
                 if len(times) == 2:
                     start_str, end_str = [t.strip() for t in times]
                     
-                    # Parse timestamp
-                    start_parts = [int(x) for x in start_str.replace(",", ".").split(":")]
-                    end_parts = [int(x) for x in end_str.replace(",", ".").split(":")]
-                    
-                    start_time = start_parts[0]*3600 + start_parts[1]*60 + start_parts[2] + start_parts[3]/1000
-                    end_time = end_parts[0]*3600 + end_parts[1]*60 + end_parts[2] + end_parts[3]/1000
+                    # SRT timestamps are HH:MM:SS,mmm: split on the colons first,
+                    # then read the millisecond field as fractional seconds.
+                    sp = start_str.split(":")
+                    ep = end_str.split(":")
+                    start_time = int(sp[0]) * 3600 + int(sp[1]) * 60 + float(sp[2].replace(",", "."))
+                    end_time = int(ep[0]) * 3600 + int(ep[1]) * 60 + float(ep[2].replace(",", "."))
                     
                     cues.append({"num": cue_num, "start": start_time, "end": end_time})
                     i += 1

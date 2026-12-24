@@ -118,12 +118,12 @@ def test_subtitle_creation(translated_text: list[str], chunk_ranges: list[tuple[
             if len(parts) == 2:
                 start_str, end_str = [p.strip() for p in parts]
                 
-                # Parse timestamp
-                start_parts = [int(x) for x in start_str.replace(",", ".").split(":")]
-                end_parts = [int(x) for x in end_str.replace(",", ".").split(":")]
-                
-                start_time = start_parts[0]*3600 + start_parts[1]*60 + start_parts[2] + start_parts[3]/1000
-                end_time = end_parts[0]*3600 + end_parts[1]*60 + end_parts[2] + end_parts[3]/1000
+                # SRT timestamps are HH:MM:SS,mmm: split on the colons first,
+                # then read the millisecond field as fractional seconds.
+                sp = start_str.split(":")
+                ep = end_str.split(":")
+                start_time = int(sp[0]) * 3600 + int(sp[1]) * 60 + float(sp[2].replace(",", "."))
+                end_time = int(ep[0]) * 3600 + int(ep[1]) * 60 + float(ep[2].replace(",", "."))
                 
                 total_duration += end_time - start_time
     

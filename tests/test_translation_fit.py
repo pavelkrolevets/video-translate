@@ -8,6 +8,10 @@ Covers:
   - _parse_numbered_translation: clean output, bold markers, wrapped
     continuations, missing / duplicated / out-of-range indices, empty
     segments, preamble
+  - _scan_numbered_translation: the salvage parser behind it
+  - translate_full_context: the parse-failure recovery (salvage what parsed,
+    re-ask only for the missing segments, per-chunk fallback only for what
+    remains) against a scripted stub generator
   - _split_full_context_windows: window packing and oversize single chunks
   - classify_unit_fit: fits / stretch / suspect boundaries
   - place_dub_units: a short unit is never slowed down (the silence in the
@@ -27,8 +31,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from vtlib.translate import (_parse_numbered_translation, _split_full_context_windows,
-                             classify_unit_fit)
+from vtlib.translate import (_parse_numbered_translation, _scan_numbered_translation,
+                             _split_full_context_windows, classify_unit_fit)
 from vtlib.track import place_dub_units
 from vtlib.config import (FULL_CONTEXT_WINDOW_CHARS, ALIGN_OVER_MARGIN, TEMPO_MAX_SHIFT,
                           PLACEMENT_GAP)
@@ -61,6 +65,94 @@ def test_parser() -> None:
     check("preamble before the first number is ignored",
           _parse_numbered_translation("Here you go:\n1: a", 1) == {1: "a"})
     check("empty output -> None", _parse_numbered_translation("", 1) is None)
+
+
+def test_scan_parser() -> None:
+    print("_scan_numbered_translation (salvage):")
+    check("clean output -> everything parsed, nothing missing",
+          _scan_numbered_translation("1: Privet\n2: Mir", 2) == ({1: "Privet", 2: "Mir"}, []))
+    parsed, missing = _scan_numbered_translation("1: Privet\n3: Mir", 2)
+    check("missing index -> salvaged + missing list", parsed == {1: "Privet"} and missing == [2],
+          f"{parsed!r} {missing!r}")
+    parsed, missing = _scan_numbered_translation("1: a\n1: b\n2: c", 2)
+    check("duplicated index -> first kept, chain continues after garbage",
+          parsed == {1: "a", 2: "c"} and missing == [], f"{parsed!r} {missing!r}")
+    parsed, missing = _scan_numbered_translation("1: a\n7: c\norphan line", 1)
+    check("out-of-range index dropped, following continuation orphaned",
+          parsed == {1: "a"} and missing == [], f"{parsed!r} {missing!r}")
+    parsed, missing = _scan_numbered_translation("1: a\n2:", 2)
+    check("empty segment -> missing", parsed == {1: "a"} and missing == [2],
+          f"{parsed!r} {missing!r}")
+    parsed, missing = _scan_numbered_translation("1: Privet\ncontinued here", 1)
+    check("wrapped continuation attaches to the last good segment",
+          parsed == {1: "Privet continued here"} and missing == [], f"{parsed!r} {missing!r}")
+    parsed, missing = _scan_numbered_translation("1:\nmore text", 1)
+    check("empty segment filled by its continuation",
+          parsed == {1: "more text"} and missing == [], f"{parsed!r} {missing!r}")
+    check("empty output -> nothing parsed, all missing",
+          _scan_numbered_translation("", 2) == ({}, [1, 2]))
+    # The salvager must never disagree with the strict parser on what is complete.
+    for raw, n in [("1: a\n2: b", 2), ("**1:** a\nb", 1), ("1. a\n2) b", 2),
+                   ("[1]: a\n[2]: b", 2), ("Here you go:\n1: a", 1)]:
+        parsed, missing = _scan_numbered_translation(raw, n)
+        strict = _parse_numbered_translation(raw, n)
+        check(f"agrees with strict parser on {raw!r}",
+              (not missing and strict == parsed) or (strict is None and missing),
+              f"strict={strict!r} scan={parsed!r}/{missing!r}")
+
+
+class _StubTokenizer:
+    """translate_full_context only reaches the tokenizer through _generate,
+    which the salvage tests stub; this is just a safe placeholder."""
+    def apply_chat_template(self, messages, **kwargs):  # noqa: ARG002
+        return " ".join(m["content"] for m in messages)
+
+
+def _run_window(script: list[str]) -> tuple[list[str], int]:
+    """Run translate_full_context on 3 chunks with _generate returning `script`
+    in call order; returns (translations, number of generate calls)."""
+    import vtlib.translate as tmod
+    real_generate = tmod._generate
+    calls = {"n": 0}
+
+    def fake_generate(model, tok, messages, device, max_new_tokens,
+                      temperature=None, top_p=None):  # noqa: ARG001
+        out = script[calls["n"]]
+        calls["n"] += 1
+        return out
+
+    tmod._generate = fake_generate
+    try:
+        out = tmod.translate_full_context(None, _StubTokenizer(),
+                                          ["aaa", "bbb", "ccc"], "cpu", False,
+                                          "English", "Russian")
+    finally:
+        tmod._generate = real_generate
+    return out, calls["n"]
+
+
+def test_window_salvage() -> None:
+    print("translate_full_context recovery:")
+    out, n = _run_window(["1: alpha\n2: beta\n3: gamma"])
+    check("clean window -> one call, all segments",
+          out == ["alpha", "beta", "gamma"] and n == 1, f"{out!r} calls={n}")
+
+    # Both attempts broken but complementary: salvage covers everything, so the
+    # old code's per-chunk fallback (3 extra calls) never runs.
+    out, n = _run_window(["1: alpha\n3: gamma", "2: beta"])
+    check("complementary broken attempts -> salvaged in 2 calls",
+          out == ["alpha", "beta", "gamma"] and n == 2, f"{out!r} calls={n}")
+
+    # One segment stays missing: one targeted window re-ask fills it.
+    out, n = _run_window(["1: alpha\n3: gamma", "1: ALPHA", "1: beta"])
+    check("targeted re-ask fills the gap in 3 calls",
+          out == ["alpha", "beta", "gamma"] and n == 3, f"{out!r} calls={n}")
+
+    # The re-ask fails too: per-chunk fallback runs for the one missing segment
+    # only (the salvaged segments are kept, not re-translated).
+    out, n = _run_window(["1: alpha\n3: gamma", "1: ALPHA", "1:", "BETA-per-chunk"])
+    check("still-missing segment translated individually, others salvaged",
+          out == ["alpha", "BETA-per-chunk", "gamma"] and n == 4, f"{out!r} calls={n}")
 
 
 def test_windows() -> None:
@@ -144,6 +236,8 @@ def test_placement() -> None:
 
 def main() -> int:
     test_parser()
+    test_scan_parser()
+    test_window_salvage()
     test_windows()
     test_classify()
     test_placement()

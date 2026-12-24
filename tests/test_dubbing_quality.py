@@ -6,16 +6,25 @@ measures how *good* the resulting audio is. It evaluates the translated track
 produced by pipeline.py against objective, model-free metrics:
 
   signal     clipping rate, peak/dBFS, RMS, crest factor, silence-in-speech
-  loudness  integrated LUFS, true peak, LRA (EBU R128 / ffmpeg loudnorm)
-  timing    speech-onset alignment vs. the source (energy-envelope correlation,
-           best lag, speech-time overlap, per-onset deviation)
-  coverage  fraction of source speech time that the dub actually covers
-  tempo     how much the dub had to be stretched/compressed vs. natural rate
+  loudness   integrated LUFS, true peak, LRA (EBU R128 / ffmpeg loudnorm)
+  alignment  speech-onset alignment vs. the source (energy-envelope correlation)
+  coverage   fraction of source speech-event time that the dub actually covers
+  tempo      how well the dub's speech onsets track the source's onsets
+  energy     the dub's level on source-speech frames vs. the source's
+
+The signal and loudness checks always run on the *product* (the finished mix that
+goes into the output container). The fidelity checks (alignment / coverage /
+tempo / energy) run on the dry *dub stem* when one is available - pipeline.py
+writes `<output>.dub.wav` next to the product, and this suite auto-detects it (or
+takes it with --dub). Measuring fidelity on the stem keeps the original-voice bed
+(ducked source dialogue + background) out of the comparison: on the product the
+bed is literally the source, so it inflates alignment and masks dub gaps. When no
+stem exists the fidelity checks fall back to the product.
 
 Usage:
-    .venv/bin/python tests/test_dubbing_quality.py <original.wav> <translated.wav>
-    .venv/bin/python tests/test_dubbing_quality.py --from-mkv <input.mkv> <output.mkv>
-    .venv/bin/python tests/test_dubbing_quality.py --report <dir>   # evaluate all pairs in a dir
+    .venv/bin/python tests/test_dubbing_quality.py <original> <translated>
+    .venv/bin/python tests/test_dubbing_quality.py <original> <translated> --dub <stem.wav>
+    .venv/bin/python tests/test_dubbing_quality.py <original> <translated> --json report.json
 
 Exit code is 0 only if every metric passes its threshold.
 """
@@ -35,9 +44,11 @@ import numpy as np
 import soundfile as sf
 
 # --- thresholds (what counts as "good enough" dubbing) -------------------------
-# Loudness: broadcast/dialogue replacement levels.
-LOUDNORM_TARGET_LUFS = -23.0          # EBU R128 dialogue-anchored target
-LOUDNORM_TOLERANCE_LUFS = 1.0       # acceptable deviation from target
+# Loudness: the dub replaces the original dialogue, so its integrated loudness must
+# match the source's (within tolerance). LOUDNORM_TARGET_LUFS (EBU R128
+# dialogue-anchored) is only the fallback when the original cannot be measured.
+LOUDNORM_TARGET_LUFS = -23.0          # EBU R128 fallback target (LUFS)
+LOUDNORM_TOLERANCE_LUFS = 1.0       # acceptable deviation from the source/target
 LOUDNORM_TRUE_PEAK_MAX = -1.5      # true-peak ceiling (dBTP)
 
 # Signal quality.
@@ -45,16 +56,34 @@ CLIPPING_RATE_MAX = 0.1            # fraction of samples at |x| >= 0.999
 PEAK_DBFS_MAX = -1.0              # max peak (dBFS); 0 dBFS = full scale
 
 # Timing / sync.
-ALIGNMENT_CORRELATION_MIN = 0.5  # minimum envelope correlation
+ALIGNMENT_CORRELATION_MIN = 0.5  # minimum energy-envelope correlation
 
-# Coverage: fraction of source speech time that the dub covers.
-COVERAGE_MIN = 0.90              # dub should cover at least 90% of source speech time
+# Coverage: fraction of source speech-event time that the dub covers. A "source
+# event" is a contiguous run of source speech at least COVERAGE_MIN_RUN_S long -
+# shorter bursts are breaths / plosives / noise, not speech worth dubbing. An event
+# counts as covered when the dub is active over at least COVERAGE_DUB_FRACTION of it.
+# The fraction is deliberately lenient: a tempo-matched dub stretches speech and plays
+# it burstily inside each slot, so it is not active on every frame of a source event.
+COVERAGE_MIN = 0.90
+COVERAGE_MIN_RUN_S = 0.4
+COVERAGE_DUB_FRACTION = 0.3
 
-# Tempo: pacing ratio must be close to 1.0 (dub speech time / source speech time).
-TEMPO_RATIO_TOLERANCE = 0.15     # max |pacing_ratio - 1.0| before it's flagged
+# Tempo: the dub's speech onsets must track the source's. Measured as the median
+# absolute deviation between each source speech onset and the dub. A source onset with
+# the dub already playing counts as 0 (no delay); an onset with no dub onset inside the
+# search window is charged the full search width.
+TEMPO_ONSET_DEV_MAX = 0.35       # max median |onset deviation| (seconds)
+TEMPO_ONSET_SEARCH_S = 1.5       # how far to look for a matching dub onset
+TEMPO_ONSET_PRE_S = 0.15         # "dub already playing" look-behind window
 
-# Energy ratio: the dub's total energy should be close to the source's (within this many dB).
+# Energy: the dub's level on source-speech frames must match the source's. Restricting
+# the comparison to source-active frames makes it invariant to the dub's duty cycle - a
+# slot-filling dub is active longer than the source without being louder per frame.
 ENERGY_RATIO_TOLERANCE_DB = 3.0  # max |energy_ratio - 1.0| in dB before it's flagged
+
+# Analysis frame/hop for the energy/timing metrics.
+_FRAME_MS, _HOP_MS = 50.0, 25.0
+_SR = 16000  # analysis rate
 
 
 # --- audio I/O ----------------------------------------------------------------
@@ -136,15 +165,30 @@ def _frame_rms(x: np.ndarray, frame_ms: float, hop_ms: float) -> tuple[np.ndarra
     return times, rms
 
 
-_SR = 16000  # analysis rate for energy/timing metrics
-
-
-def _speech_active_frames(rms: np.ndarray, times: np.ndarray, rms_threshold: float = 0.02) -> np.ndarray:
+def _speech_active_frames(rms: np.ndarray, rms_threshold: float = 0.02) -> np.ndarray:
     """Boolean mask of frames whose RMS energy exceeds a speech threshold."""
     if len(rms) == 0:
         return np.array([], dtype=bool)
     threshold = max(rms_threshold, float(np.percentile(rms, 25)) * 1.5)
     return rms > threshold
+
+
+def _runs_of_true(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Contiguous [start, end) frame indices of the True runs in *mask*."""
+    if not mask.any():
+        return []
+    padded = np.concatenate(([0], mask.view(np.int8), [0]))
+    idx = np.flatnonzero(np.diff(padded))
+    return list(zip(idx[0::2], idx[1::2]))
+
+
+def _rising_edges(mask: np.ndarray, hop_s: float) -> np.ndarray:
+    """Times (s) of the mask's False->True transitions (speech onsets)."""
+    if not mask.any():
+        return np.array([])
+    padded = np.concatenate(([0], mask.view(np.int8)))
+    rising = np.flatnonzero(np.diff(padded) == 1)
+    return rising * hop_s
 
 
 # --- signal quality metrics -------------------------------------------------------
@@ -194,111 +238,161 @@ def measure_loudness(wav_path: Path) -> dict:
         return {"error": "could not parse loudnorm JSON"}
 
 
-# --- timing / alignment metrics ----------------------------------------------------
-def measure_alignment(original_path: Path, translated_path: Path,
-                       sr: int = _SR) -> dict:
-    """Compare the speech-activity timing of the source vs. the dub.
+# --- fidelity metrics (source vs. the dub stem / product) --------------------------
+def _measure_envelope_alignment(o_rms: np.ndarray, f_rms: np.ndarray, hop_s: float) -> dict:
+    """Energy-envelope correlation and best lag between source and fidelity track.
 
-    Returns envelope correlation, best lag, and speech-time overlap.
+    The RMS envelopes themselves are correlated, not binarised activity masks: masks
+    lose speech's burst structure and correlate near zero even for a correctly timed
+    dub (a stretched dub fills slots continuously while the source is bursty).
     """
-    o_wav, o_sr = _read_audio(original_path, sr)
-    t_wav, t_sr = _read_audio(translated_path, sr)
-    if o_sr != sr:
-        o_wav = _resample(o_wav, o_sr, sr)
-    if t_sr != sr:
-        t_wav = _resample(t_wav, t_sr, sr)
-    o_wav = _to_mono(o_wav, sr)
-    t_wav = _to_mono(t_wav, sr)
-
-    F, H = 50.0, 25.0  # frame/hop for activity detection
-    _, o_rms = _frame_rms(o_wav, F, H)
-    _, t_rms = _frame_rms(t_wav, F, H)
-    n = min(len(o_rms), len(t_rms))
-    if n == 0:
-        return {"error": "one of the tracks is empty"}
-    o_rms, t_rms = o_rms[:n], t_rms[:n]
-
-    o_act = _speech_active_frames(o_rms, None)
-    t_act = _speech_active_frames(t_rms, None)
-    if not o_act.any() or not t_act.any():
-        return {"error": "no speech active in one of the tracks"}
-
-    # Correlation between the two activity sequences (dub should track source).
-    corr = float(np.corrcoef(o_act.astype(float), t_act.astype(float))[0, 1])
-
-    energy_ratio = float(np.sum(t_rms[:n]) / max(np.sum(o_rms[:n]), 1e-6))
-
-    # Onset detection via spectral flux on the combined mid-side.
-    def _onsets(x, sr_):
-        """Simple energy-based onset detection returning onset times."""
-        frame, hop = 512, 256
-        idx = np.arange(frame)[None, :] + np.arange(0, len(x) - frame, hop)[:, None]
-        frames = x[idx]
-        energy = np.sqrt((frames ** 2).mean(axis=1))
-        # Onset = energy rising above the running average.
-        avg = np.convolve(energy, np.ones(5) / 5, mode="same")
-        return np.where(energy > 1.5 * avg + 1e-10, True, False)
-
-    # Speech coverage: what fraction of the source's active time does the dub cover?
-    total_o = int(np.sum(o_act))
-    total_t = int(np.sum(t_act))
-    overlap_st = int(np.sum(o_act & t_act))
-    coverage = (overlap_st / max(total_o, 1)) if total_o else 0.0
-
+    n = min(len(o_rms), len(f_rms))
+    o_rms, f_rms = o_rms[:n], f_rms[:n]
+    denom_o = float(np.sqrt((o_rms ** 2).sum()))
+    denom_f = float(np.sqrt((f_rms ** 2).sum()))
+    corr = float((o_rms * f_rms).sum() / (denom_o * denom_f)) if denom_o > 0 and denom_f > 0 else 0.0
+    best_lag, best_corr = 0, corr
+    for lag in range(-20, 21):
+        if lag == 0:
+            continue
+        a = o_rms[max(0, -lag):n - max(0, lag)]
+        b = f_rms[max(0, lag):n - max(0, -lag)]
+        if len(a) < 8:
+            continue
+        da = float(np.sqrt((a ** 2).sum()))
+        db = float(np.sqrt((b ** 2).sum()))
+        if da <= 0 or db <= 0:
+            continue
+        c = float((a * b).sum() / (da * db))
+        if c > best_corr:
+            best_corr, best_lag = c, lag
     return {
         "envelope_correlation": round(corr, 4),
-        "energy_ratio": round(energy_ratio, 4),
-        "speech_coverage": round(coverage, 4),
-        "active_time_s": round(float(np.sum(o_act)) * H / 1000, 3),
-        "dub_time_s": round(float(np.sum(t_act)) * H / 1000, 3),
-        "same_ratio": round(float(np.sum(o_act & t_act)) / max(max(total_o, total_t), 1), 4),
+        "best_lag_s": round(best_lag * hop_s, 3),
     }
 
 
-# --- tempo deviation (dub vs. source pacing) ---------------------------------------
-def measure_tempo_deviation(original_path: Path, translated_path: Path) -> dict:
-    """Estimate how much the dub's pacing deviates from the original.
+def _measure_event_coverage(o_act: np.ndarray, f_act: np.ndarray, hop_s: float) -> dict:
+    """Fraction of source speech-event time the dub covers (see COVERAGE_* docs)."""
+    total = covered = 0.0
+    n_events = kept = 0
+    for a, b in _runs_of_true(o_act):
+        n_events += 1
+        dur_s = (b - a) * hop_s
+        if dur_s < COVERAGE_MIN_RUN_S:
+            continue
+        kept += 1
+        total += dur_s
+        if float(np.mean(f_act[a:b])) >= COVERAGE_DUB_FRACTION:
+            covered += dur_s
+    return {
+        "event_coverage": round(covered / total, 4) if total > 0 else 0.0,
+        "source_events": n_events,
+        "kept_events": kept,
+        "event_time_s": round(total, 3),
+    }
 
-    Calculates the ratio of total active time, and the maximum energy-ratio
-    deviation between aligned frames.
+
+def _measure_onset_tempo(o_act: np.ndarray, f_act: np.ndarray, hop_s: float) -> dict:
+    """Median |source-onset - dub-onset| deviation (see TEMPO_* docs)."""
+    o_on = _rising_edges(o_act, hop_s)
+    f_on = _rising_edges(f_act, hop_s)
+    if len(o_on) == 0:
+        return {"error": "no source speech onsets"}
+    devs = []
+    for s in o_on:
+        lo = max(0, int((s - TEMPO_ONSET_PRE_S) / hop_s))
+        hi = min(len(f_act), int((s + hop_s) / hop_s) + 1)
+        if f_act[lo:hi].any():
+            devs.append(0.0)  # dub already playing at the source onset -> no delay
+            continue
+        if len(f_on) == 0:
+            devs.append(TEMPO_ONSET_SEARCH_S)
+            continue
+        d = np.abs(f_on - s)
+        j = int(np.argmin(d))
+        devs.append(float(d[j]) if d[j] <= TEMPO_ONSET_SEARCH_S else TEMPO_ONSET_SEARCH_S)
+    devs = np.asarray(devs, dtype=np.float64)
+    return {
+        "onset_median_dev_s": round(float(np.median(devs)), 4),
+        "onset_max_dev_s": round(float(np.max(devs)), 4),
+        "source_onsets": int(len(o_on)),
+    }
+
+
+def _measure_source_energy(o_rms: np.ndarray, f_rms: np.ndarray, o_act: np.ndarray) -> dict:
+    """Dub RMS on source-speech frames vs. the source's (duty-cycle invariant)."""
+    if not o_act.any():
+        return {"error": "no source speech frames"}
+    o_e = float(np.sqrt(np.mean(o_rms[o_act] ** 2)))
+    f_e = float(np.sqrt(np.mean(f_rms[o_act] ** 2)))
+    return {"source_frame_energy_ratio": round(f_e / o_e, 4) if o_e > 0 else 0.0}
+
+
+def measure_fidelity(original_path: Path, fidelity_path: Path) -> dict:
+    """Alignment / coverage / tempo / energy between the source and the fidelity track.
+
+    The fidelity track is the dry dub stem when available, else the product. Both are
+    read once and analysed together so the activity masks and frames line up.
     """
     o_wav, o_sr = _read_audio(original_path, _SR)
-    t_wav, t_sr = _read_audio(translated_path, _SR)
+    f_wav, f_sr = _read_audio(fidelity_path, _SR)
     if o_sr != _SR:
         o_wav = _resample(o_wav, o_sr, _SR)
-    if t_sr != _SR:
-        t_wav = _resample(t_wav, t_sr, _SR)
+    if f_sr != _SR:
+        f_wav = _resample(f_wav, f_sr, _SR)
+    o_wav = _to_mono(o_wav, _SR)
+    f_wav = _to_mono(f_wav, _SR)
 
-    F, H = 50.0, 25.0
-    _, o_rms = _frame_rms(_to_mono(o_wav, _SR), F, H)
-    _, t_rms = _frame_rms(_to_mono(t_wav, _SR), F, H)
-
-    # Active-time ratio: the dub's speech time divided by the source's.
-    o_active = np.sum(o_rms > 0.02)
-    t_active = np.sum(t_rms > 0.02)
-    if o_active == 0 or t_active == 0:
-        return {"error": "could not measure tempo"}
-    ratio = t_active / o_active
-
-    # Max per-frame energy ratio (capture max pacing deviation).
-    n = min(len(o_rms), len(t_rms))
+    _, o_rms = _frame_rms(o_wav, _FRAME_MS, _HOP_MS)
+    _, f_rms = _frame_rms(f_wav, _FRAME_MS, _HOP_MS)
+    n = min(len(o_rms), len(f_rms))
     if n == 0:
-        return {"error": "could not measure tempo"}
-    o_frames = o_rms[:n]
-    t_frames = t_rms[:n]
-    diff = np.abs(o_frames - t_frames) / (o_frames + t_frames + 1e-6)
-    worst = float(np.max(diff)) if n else 0.0
+        return {"error": "one of the tracks is empty"}
+    o_rms, f_rms = o_rms[:n], f_rms[:n]
+    hop_s = _HOP_MS / 1000.0
+
+    o_act = _speech_active_frames(o_rms)
+    f_act = _speech_active_frames(f_rms)
 
     return {
-        "pacing_ratio": round(ratio, 4),
-        "max_energy_deviation": round(worst, 4),
+        "alignment": _measure_envelope_alignment(o_rms, f_rms, hop_s),
+        "coverage": _measure_event_coverage(o_act, f_act, hop_s),
+        "tempo": _measure_onset_tempo(o_act, f_act, hop_s),
+        "energy": _measure_source_energy(o_rms, f_rms, o_act),
     }
+
+
+def _detect_dub_stem(translated_path: Path) -> Path | None:
+    """pipeline.py writes the dry dub stem as `<output>.dub.wav` next to the product."""
+    candidate = translated_path.parent / (translated_path.stem + ".dub.wav")
+    return candidate if candidate.exists() else None
 
 
 # --- full evaluation ----------------------------------------------------------------
-def evaluate(original_path: Path, translated_path: Path, language: str = "ru") -> dict:
-    """Run all metrics and return a structured report."""
+def evaluate(original_path: Path, translated_path: Path, dub_path: Path | None = None,
+             language: str = "ru") -> dict:
+    """Run all metrics and return a structured report.
+
+    `dub_path` is the dry dub stem used for the fidelity checks; when it is None the
+    stem is auto-detected next to `translated_path`, and when no stem exists the
+    fidelity checks fall back to the product.
+    """
     t0 = time.time()
+
+    fidelity_path = translated_path
+    fidelity_is_stem = False
+    if dub_path is not None:
+        dp = Path(dub_path)
+        if not dp.exists():
+            return {"error": f"dub stem not found: {dp}"}
+        fidelity_path = dp
+        fidelity_is_stem = True
+    else:
+        detected = _detect_dub_stem(translated_path)
+        if detected is not None:
+            fidelity_path = detected
+            fidelity_is_stem = True
 
     orig_info = _read_audio(original_path)
     trans_info = _read_audio(translated_path)
@@ -306,31 +400,45 @@ def evaluate(original_path: Path, translated_path: Path, language: str = "ru") -
     report = {
         "original": str(original_path),
         "translated": str(translated_path),
+        "fidelity_track": "stem" if fidelity_is_stem else "product",
+        "fidelity_path": str(fidelity_path),
         "original_duration_s": round(_duration(orig_info[0], orig_info[1]), 3),
         "translated_duration_s": round(_duration(trans_info[0], trans_info[1]), 3),
     }
 
-    # Signal quality
+    # Signal quality + loudness: always on the product (what goes into the container).
     report["signal"] = measure_signal_quality(trans_info[0], trans_info[1])
-
-    # Loudness (both tracks for reference)
     report["loudness_original"] = measure_loudness(original_path)
     report["loudness_translated"] = measure_loudness(translated_path)
 
-    # Timing/alignment
-    report["alignment"] = measure_alignment(original_path, translated_path)
-
-    # Tempo
-    report["tempo"] = measure_tempo_deviation(original_path, translated_path)
+    # Fidelity: alignment / coverage / tempo / energy on the stem (or product fallback).
+    fid = measure_fidelity(original_path, fidelity_path)
+    if "error" in fid:
+        report["alignment"] = {"error": fid["error"]}
+        report["coverage"] = {"error": fid["error"]}
+        report["tempo"] = {"error": fid["error"]}
+        report["energy"] = {"error": fid["error"]}
+    else:
+        report["alignment"] = fid["alignment"]
+        report["coverage"] = fid["coverage"]
+        report["tempo"] = fid["tempo"]
+        report["energy"] = fid["energy"]
 
     # Pass/fail for each metric.
-    # Loudness: the translated track's integrated loudness must match the target
-    # (within tolerance), and its true peak must stay under the ceiling.
+    # Loudness: the translated track replaces the original dialogue, so its integrated
+    # loudness must match the source's (within tolerance); the absolute EBU target is
+    # only the fallback when the original cannot be measured. True peak stays under
+    # the ceiling either way.
     loud_trans = report["loudness_translated"]
+    loud_orig = report.get("loudness_original", {})
     passing_loudness = False
     if "input_i" in loud_trans:
+        try:
+            ref = float(loud_orig["input_i"])
+        except (KeyError, TypeError, ValueError):
+            ref = LOUDNORM_TARGET_LUFS
         passing_loudness = (
-            abs(loud_trans.get("input_i", -999) - LOUDNORM_TARGET_LUFS) <= LOUDNORM_TOLERANCE_LUFS
+            abs(loud_trans.get("input_i", -999) - ref) <= LOUDNORM_TOLERANCE_LUFS
             and loud_trans.get("input_tp", -999) <= LOUDNORM_TRUE_PEAK_MAX
         )
 
@@ -338,20 +446,21 @@ def evaluate(original_path: Path, translated_path: Path, language: str = "ru") -
     passing_clipping = bool(report["signal"]["clipping_rate"] <= CLIPPING_RATE_MAX)
     passing_peak = bool(report["signal"]["peak_dbfs"] <= PEAK_DBFS_MAX)
 
-    # Timing: envelope correlation and speech coverage must be high.
-    passing_alignment = bool(report["alignment"].get("envelope_correlation", 0) >= ALIGNMENT_CORRELATION_MIN)
-    passing_coverage = bool(report["alignment"].get("speech_coverage", 0) >= COVERAGE_MIN)
-
-    # Tempo: pacing ratio must be close to 1.0 (dub speech time / source speech time).
-    tempo = report.get("tempo", {})
-    passing_tempo = "error" not in tempo and abs(tempo.get("pacing_ratio", 0) - 1.0) <= TEMPO_RATIO_TOLERANCE
-
-    # Energy ratio: the dub's total energy should be close to the source's.
     align = report.get("alignment", {})
-    passing_energy = "error" not in align and \
-        abs(align.get("energy_ratio", 0) - 1.0) <= ENERGY_RATIO_TOLERANCE_DB / 20.0
+    cov = report.get("coverage", {})
+    tempo = report.get("tempo", {})
+    energy = report.get("energy", {})
 
-    passing_signals = [passing_clipping, passing_peak, passing_loudness, passing_alignment, passing_coverage, passing_tempo, passing_energy]
+    passing_alignment = "error" not in align and \
+        align.get("envelope_correlation", 0) >= ALIGNMENT_CORRELATION_MIN
+    passing_coverage = "error" not in cov and cov.get("event_coverage", 0) >= COVERAGE_MIN
+    passing_tempo = "error" not in tempo and \
+        tempo.get("onset_median_dev_s", 1e9) <= TEMPO_ONSET_DEV_MAX
+    passing_energy = "error" not in energy and \
+        abs(energy.get("source_frame_energy_ratio", 0) - 1.0) <= ENERGY_RATIO_TOLERANCE_DB / 20.0
+
+    passing_signals = [passing_clipping, passing_peak, passing_loudness,
+                       passing_alignment, passing_coverage, passing_tempo, passing_energy]
 
     report["checks"] = {
         "clipping_rate": bool(passing_clipping),
@@ -371,8 +480,11 @@ def evaluate(original_path: Path, translated_path: Path, language: str = "ru") -
 # --- CLI ----------------------------------------------------------------------------
 def main() -> int:
     p = argparse.ArgumentParser(description="Measure dubbing quality of a translated audio track.")
-    p.add_argument("original", type=Path, help="Path to the original audio/wav file")
-    p.add_argument("translated", type=Path, help="Path to the translated audio/wav file")
+    p.add_argument("original", type=Path, help="Path to the original audio/video file")
+    p.add_argument("translated", type=Path, help="Path to the translated (product) audio/video file")
+    p.add_argument("--dub", type=Path, default=None,
+                   help="Dry dub stem for the fidelity checks (default: auto-detect "
+                        "<translated>.dub.wav next to the product)")
     p.add_argument("--language", "-l", default="ru", help="Language code for ASR (default: ru)")
     p.add_argument("--json", "-j", type=Path, default=None, help="Write report to JSON file")
     args = p.parse_args()
@@ -383,18 +495,27 @@ def main() -> int:
     if not args.translated.exists():
         print(f"ERROR: translated file not found: {args.translated}", file=sys.stderr)
         return 2
+    if args.dub is not None and not args.dub.exists():
+        print(f"ERROR: dub stem not found: {args.dub}", file=sys.stderr)
+        return 2
 
-    report = evaluate(args.original, args.translated)
+    report = evaluate(args.original, args.translated, dub_path=args.dub)
+    if "error" in report:
+        print(f"ERROR: {report['error']}", file=sys.stderr)
+        return 2
 
     # Print human-readable summary.
     in_l = report.get("loudness_original", {})
     tr_l = report.get("loudness_translated", {})
     sig = report["signal"]
     align = report["alignment"]
+    cov = report["coverage"]
     tempo = report["tempo"]
+    energy = report["energy"]
 
     print(f"  /original: {report['original_duration_s']:.2f}s")
     print(f"  /translated: {report['translated_duration_s']:.2f}s")
+    print(f"  /fidelity: {report['fidelity_track']} ({report['fidelity_path']})")
     print()
     print(f"  /signal: peak={sig['peak_dbfs']:.2f} dBFS  RMS={sig['rms_dbfs']:.2f} dBFS  "
           f"crest={sig['crest_dbfs']:.2f} dB  clip={sig['clipping_rate']*100:.3f}%")
@@ -402,16 +523,22 @@ def main() -> int:
           f"trans={tr_l.get('input_i', '?')} LUFS  "
           f"true-peak={tr_l.get('input_tp', '?')} dBTP")
     print(f"  /alignment: correlation={align.get('envelope_correlation', 0):.4f}  "
-          f"coverage={align.get('speech_coverage', 0):.4f}  "
-          f"ratio={align.get('energy_ratio', 0):.4f}")
-    print(f"  /tempo: pacing_ratio={tempo.get('pacing_ratio', '?')}  "
-          f"deviation={tempo.get('max_energy_deviation', '?')}")
+          f"lag={align.get('best_lag_s', 0):.3f}s")
+    print(f"  /coverage: event_coverage={cov.get('event_coverage', 0):.4f}  "
+          f"({cov.get('kept_events', 0)}/{cov.get('source_events', 0)} events, "
+          f"{cov.get('event_time_s', 0):.2f}s)")
+    print(f"  /tempo: onset_median_dev={tempo.get('onset_median_dev_s', '?')}s  "
+          f"max={tempo.get('onset_max_dev_s', '?')}s")
+    print(f"  /energy: source_frame_ratio={energy.get('source_frame_energy_ratio', '?')}")
 
     checks = report.get("checks", {})
     n_pass = sum(1 for v in checks.values() if v)
     n_total = len(checks)
     status = "PASS" if report.get("pass") else "FAIL"
     print(f"\n  [{status}] {n_pass}/{n_total} checks passed")
+    if not report.get("pass"):
+        failed = [k for k, v in checks.items() if not v]
+        print(f"  failed: {', '.join(failed)}")
 
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
