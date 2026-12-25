@@ -1428,6 +1428,35 @@ def resume_job(job_id: str):
     return jsonify({"job_id": new_id})
 
 
+@app.route("/open-folder/<job_id>", methods=["POST"])
+def open_folder(job_id: str):
+    """Reveal a folder batch's results directory in the system file manager.
+
+    Folder-batch results are written next to the originals, so the download
+    links stay hidden and this is the only way to reach them from the UI. The
+    path always comes from the job registry - the endpoint takes no path
+    parameter - so it cannot be used to open unrelated directories.
+    """
+    with _JOB_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            abort(404)
+        folder = job.get("folder")
+    if not folder or not Path(folder).is_dir():
+        return jsonify({"error": "This job has no results folder."}), 400
+    if sys.platform == "darwin":
+        opener = "open"
+    elif sys.platform.startswith("linux"):
+        opener = "xdg-open"
+    else:
+        return jsonify({"error": "Opening folders is not supported here."}), 501
+    try:
+        subprocess.Popen([opener, folder])
+    except OSError as exc:
+        return jsonify({"error": f"Could not open the folder: {exc}"}), 500
+    return jsonify({"opened": folder})
+
+
 @app.route("/download/<job_id>")
 def download(job_id: str):
     with _JOB_LOCK:

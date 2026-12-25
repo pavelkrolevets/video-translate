@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Auto-video-dub</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎙️</text></svg>">
 <style>
   :root {
     color-scheme: dark;
@@ -222,8 +223,9 @@
     background: rgba(255, 255, 255, .015); overflow: hidden;
   }
   .advanced-header {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 15px; cursor: pointer; user-select: none;
+    display: flex; align-items: center; justify-content: space-between; width: 100%;
+    padding: 12px 15px; cursor: pointer; user-select: none; text-align: left;
+    border: 0; font-family: inherit; color: inherit;
     background: rgba(255, 255, 255, .02); transition: background .2s;
   }
   .advanced-header:hover { background: rgba(255, 255, 255, .05); }
@@ -308,6 +310,69 @@
   .verify-result ul { margin: 6px 0 0; padding-left: 18px; }
   .verify-result li { margin-top: 2px; }
 
+  /* --- status head extras --- */
+  .status-head .spacer { flex: 1; }
+
+  /* --- stage chips --- */
+  .stage-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+  .stage-chip {
+    padding: 3px 9px; border-radius: 999px; font-size: 10px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: .06em;
+    color: var(--faint); border: 1px solid var(--border-soft);
+    transition: color .2s, border-color .2s, background .2s;
+  }
+  .stage-chip.done { color: var(--accent-2); border-color: rgba(123, 224, 163, .35); }
+  .stage-chip.done::before { content: "✓ "; }
+  .stage-chip.current { color: var(--text); border-color: var(--accent); background: rgba(91, 140, 255, .12); }
+
+  /* --- per-file checklist (folder jobs) --- */
+  .job-files { border-top: 1px solid var(--border-soft); }
+  .job-files-head {
+    display: flex; align-items: center; justify-content: space-between; width: 100%;
+    padding: 9px 15px; border: 0; background: none; cursor: pointer; font-family: inherit;
+    font-size: 11px; font-weight: 700; color: var(--faint);
+    text-transform: uppercase; letter-spacing: .07em;
+  }
+  .job-files-head:hover { color: var(--muted); }
+  .job-files-arrow { font-size: 9px; transition: transform .2s; }
+  .job-files.collapsed .job-files-arrow { transform: rotate(-90deg); }
+  .job-files.collapsed .job-files-list { display: none; }
+  .job-files-list {
+    max-height: 160px; overflow-y: auto; padding: 0 15px 10px;
+    font-family: ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.7;
+  }
+  .job-file-row { color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .job-file-row.done { color: var(--accent-2); }
+  .job-file-row.current { color: var(--text); }
+
+  /* --- log follow pill --- */
+  .log-wrap { position: relative; }
+  .log-latest {
+    position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%);
+    padding: 5px 12px; border-radius: 999px; border: 1px solid var(--accent);
+    background: var(--panel-2); color: var(--text); font-size: 12px; font-weight: 600;
+    font-family: inherit; cursor: pointer; box-shadow: 0 4px 14px rgba(0, 0, 0, .4);
+  }
+  .log-latest:hover { background: #262b36; }
+
+  /* --- cleanup two-step arm state --- */
+  .cleanup-btn.armed { border-color: #6b5230; color: var(--warn); }
+
+  /* --- scrollbars + selection --- */
+  .log, .job-files-list { scrollbar-width: thin; scrollbar-color: var(--panel-3) transparent; }
+  .log::-webkit-scrollbar, .job-files-list::-webkit-scrollbar { width: 10px; }
+  .log::-webkit-scrollbar-thumb, .job-files-list::-webkit-scrollbar-thumb {
+    background: var(--panel-3); border-radius: 999px; border: 2px solid #0a0d12;
+  }
+  ::selection { background: rgba(91, 140, 255, .35); }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: .01ms !important; animation-iteration-count: 1 !important;
+      transition-duration: .01ms !important;
+    }
+  }
+
   @media (max-width: 560px) {
     .card { padding: 22px; }
     .input-grid, .row { grid-template-columns: 1fr; }
@@ -315,7 +380,7 @@
 </style>
 </head>
 <body>
-  <div class="card">
+  <main class="card">
     <h1>🎙️ Auto-video-dub</h1>
     <p class="subtitle">Upload a video to translate its speech into your chosen target language. The translated voice track is added as an additional audio track alongside the original.</p>
 
@@ -498,10 +563,11 @@
     </div>
 
     <div class="advanced-section">
-      <div class="advanced-header" onclick="toggleAdvanced()">
+      <button class="advanced-header" id="advanced-header" type="button"
+              aria-expanded="false" aria-controls="advanced-content" onclick="toggleAdvanced()">
         <span class="advanced-title">⚙️ Advanced settings</span>
         <span class="advanced-toggle" id="advanced-toggle">▶</span>
-      </div>
+      </button>
       <div class="advanced-content" id="advanced-content" style="display:none">
         <div class="row">
           <div class="field">
@@ -528,12 +594,23 @@
               data-tip="Continue a stopped folder batch from its checkpoint, skipping files that are already done.">▶️ Resume</button>
     </div>
 
-    <div class="status" id="status">
+    <div class="status" id="status" role="status" aria-live="polite">
       <div class="status-head">
         <span class="dot" id="dot"></span>
         <span class="status-title" id="status-title">Queued</span>
+        <span class="spacer"></span>
+        <button id="open-folder-btn" class="secondary-btn small" type="button" style="display:none"
+                data-tip="Open the folder with the translated results in your file manager.">📂 Results folder</button>
+        <button id="copy-log-btn" class="secondary-btn small" type="button"
+                data-tip="Copy the full run log to the clipboard.">📋 Copy log</button>
       </div>
       <div class="job-progress" id="job-progress" style="display:none">
+        <div class="stage-chips" id="job-stages" style="display:none">
+          <span class="stage-chip" data-stage="1">Transcribing</span>
+          <span class="stage-chip" data-stage="2">Translating</span>
+          <span class="stage-chip" data-stage="3">Speech</span>
+          <span class="stage-chip" data-stage="4">Mix</span>
+        </div>
         <div class="modal-progress-track">
           <div class="modal-progress-bar" id="job-progress-bar"></div>
         </div>
@@ -546,7 +623,19 @@
           <span id="job-progress-eta"></span>
         </div>
       </div>
-      <div class="log" id="log"></div>
+      <div class="job-files" id="job-files" style="display:none">
+        <button class="job-files-head" id="job-files-toggle" type="button"
+                aria-expanded="true" aria-controls="job-files-list">
+          <span id="job-files-count">Files</span>
+          <span class="job-files-arrow">▼</span>
+        </button>
+        <div class="job-files-list" id="job-files-list"></div>
+      </div>
+      <div class="log-wrap">
+        <div class="log" id="log"></div>
+        <button id="log-latest" class="log-latest" type="button" style="display:none"
+                data-tip="Jump to the newest log line and follow the output again.">↓ latest</button>
+      </div>
       <div class="error-text" id="error-text" style="display:none"></div>
     </div>
 
@@ -562,10 +651,10 @@
       <span id="cleanup-result" class="cleanup-result"></span>
     </div>
     <div class="footer">Runs locally on your machine — nothing is uploaded anywhere.</div>
-  </div>
+  </main>
 
   <div class="modal-overlay" id="download-modal" style="display:none">
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-head">
         <span class="dot" id="modal-dot"></span>
         <span class="modal-title" id="modal-title">Downloading…</span>
@@ -587,7 +676,7 @@
   </div>
 
   <div class="modal-overlay" id="verify-modal" style="display:none">
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="verify-title">
       <div class="modal-head">
         <span class="dot" id="verify-dot"></span>
         <span class="modal-title" id="verify-title">Verifying models…</span>
@@ -612,6 +701,19 @@
   const runRow = document.getElementById('run-row');
   const stopBtn = document.getElementById('stop-btn');
   const resumeBtn = document.getElementById('resume-btn');
+  const copyLogBtn = document.getElementById('copy-log-btn');
+  const openFolderBtn = document.getElementById('open-folder-btn');
+  const logLatestBtn = document.getElementById('log-latest');
+  const jobFilesEl = document.getElementById('job-files');
+  const jobFilesToggle = document.getElementById('job-files-toggle');
+  const jobFilesCount = document.getElementById('job-files-count');
+  const jobFilesList = document.getElementById('job-files-list');
+  const stageChipsEl = document.getElementById('job-stages');
+
+  let logFollow = true;      // auto-scroll the log while the user is at the bottom
+  let activeFolder = '';     // folder of the job currently attached to the page
+  let checklistTick = 0;     // poll counter: refresh the checklist every other tick
+  let lastProgress = null;   // latest progress snapshot (names the current batch file)
 
   function showRunControls(stop, resume) {
     stopBtn.style.display = stop ? 'inline-block' : 'none';
@@ -733,6 +835,47 @@
 
   resumeFolderBtn.addEventListener('click', () => submitRun(true));
 
+  // --- per-file checklist (folder jobs) ---------------------------------------
+  // During a folder run /folder-info reports which files already have an
+  // output next to them; the file in flight comes from progress.batch.name.
+  // Rows: ✓ done, ▶ running, ○ pending.
+  function renderFileChecklist(info, currentName) {
+    if (!info || !info.files || !info.files.length) {
+      jobFilesEl.style.display = 'none';
+      return;
+    }
+    jobFilesEl.style.display = 'block';
+    const doneCount = info.files.filter(f => f.done).length;
+    jobFilesCount.textContent = `Files ${doneCount}/${info.files.length}`;
+    jobFilesList.innerHTML = '';
+    let currentRow = null;
+    info.files.forEach(f => {
+      const isCurrent = !f.done && currentName && f.name === currentName;
+      const row = document.createElement('div');
+      row.className = 'job-file-row' + (f.done ? ' done' : isCurrent ? ' current' : '');
+      row.textContent = (f.done ? '✓ ' : isCurrent ? '▶ ' : '○ ') + f.name;
+      if (isCurrent) currentRow = row;
+      jobFilesList.appendChild(row);
+    });
+    if (currentRow) currentRow.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function refreshChecklist() {
+    if (!activeFolder) return;
+    try {
+      const res = await fetch('/folder-info?path=' + encodeURIComponent(activeFolder));
+      if (!res.ok) return;
+      const data = await res.json();
+      const batch = lastProgress && lastProgress.batch;
+      renderFileChecklist(data, batch ? batch.name : '');
+    } catch (_) { /* transient; the next tick retries */ }
+  }
+
+  jobFilesToggle.addEventListener('click', () => {
+    const collapsed = jobFilesEl.classList.toggle('collapsed');
+    jobFilesToggle.setAttribute('aria-expanded', String(!collapsed));
+  });
+
   // --- floating hover help ---------------------------------------------------
   // One reusable bubble for every [data-tip] element: shown on hover/focus.
   // Fixed positioning keeps it visible even inside overflow:hidden containers;
@@ -800,6 +943,25 @@
 
   // --- model verification (size + checksum) ----------------------------------
 
+  // --- modal focus handling ---------------------------------------------------
+  // Remember what was focused before a modal opened so closing it can put the
+  // caret back where it was.
+  let openModalEl = null;
+  let modalTrigger = null;
+
+  function showModalFocus(modalEl) {
+    openModalEl = modalEl;
+    modalTrigger = document.activeElement;
+    const closeBtn = modalEl.querySelector('.modal-close');
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function hideModalFocus() {
+    if (modalTrigger && typeof modalTrigger.focus === 'function') modalTrigger.focus();
+    openModalEl = null;
+    modalTrigger = null;
+  }
+
   function openVerifyModal() {
     const modal = document.getElementById('verify-modal');
     const result = document.getElementById('verify-result');
@@ -808,12 +970,13 @@
     if (result) { result.style.display = 'none'; result.innerHTML = ''; }
     if (log) log.innerHTML = '';
     if (current) current.textContent = '';
-    if (modal) modal.style.display = 'flex';
+    if (modal) { modal.style.display = 'flex'; showModalFocus(modal); }
   }
 
   function closeVerifyModal() {
     const modal = document.getElementById('verify-modal');
     if (modal) modal.style.display = 'none';
+    hideModalFocus();
   }
 
   function setVerifyDot(kind) {
@@ -1292,9 +1455,11 @@
         opt.textContent = modelOptionText(m);
         sel.appendChild(opt);
       });
-      // Restore the previous selection if that option still exists.
-      if (prevValue && [...sel.options].some((o) => o.value === prevValue)) {
-        sel.value = prevValue;
+      // Restore the previous selection if that option still exists; fall back
+      // to the setting persisted from a previous session.
+      const restore = prevValue || pendingTranslateModel;
+      if (restore && [...sel.options].some((o) => o.value === restore)) {
+        sel.value = restore;
       } else if (sel.value !== '') {
         sel.value = '';
       }
@@ -1391,12 +1556,13 @@
     const log = document.getElementById('modal-log');
     if (log) log.innerHTML = '';
     updateModalProgress(0, '', '');
-    if (modal) modal.style.display = 'flex';
+    if (modal) { modal.style.display = 'flex'; showModalFocus(modal); }
   }
 
   function closeDownloadModal() {
     const modal = document.getElementById('download-modal');
     if (modal) modal.style.display = 'none';
+    hideModalFocus();
   }
 
   function updateModalProgress(percent, sizeStr, speedStr) {
@@ -1617,9 +1783,29 @@
   const cleanupBtn = document.getElementById('cleanup-btn');
   const cleanupResult = document.getElementById('cleanup-result');
 
+  // Two-step confirm: the first click arms the button, the second runs it.
+  // (A confirm() dialog is easy to muscle-memory past; this one forces a
+  // deliberate second look at what the button says before deleting anything.)
+  const CLEANUP_LABEL = '🧹 Clean up temp files';
+  let cleanupArmed = false;
+  let cleanupArmTimer = null;
+
   if (cleanupBtn) cleanupBtn.addEventListener('click', async () => {
-    const ok = window.confirm('Remove all temporary files created by the UI and pipeline?\n\nNote: any output you have not yet downloaded will be lost.');
-    if (!ok) return;
+    if (!cleanupArmed) {
+      cleanupArmed = true;
+      cleanupBtn.classList.add('armed');
+      cleanupBtn.textContent = '⚠️ Sure? Click again';
+      cleanupArmTimer = setTimeout(() => {
+        cleanupArmed = false;
+        cleanupBtn.classList.remove('armed');
+        cleanupBtn.textContent = CLEANUP_LABEL;
+      }, 3000);
+      return;
+    }
+    clearTimeout(cleanupArmTimer);
+    cleanupArmed = false;
+    cleanupBtn.classList.remove('armed');
+    cleanupBtn.textContent = CLEANUP_LABEL;
     cleanupBtn.disabled = true;
     cleanupResult.className = 'cleanup-result';
     cleanupResult.textContent = 'Cleaning up…';
@@ -1663,16 +1849,71 @@
       div.textContent = line;
       logEl.appendChild(div);
     });
-    logEl.scrollTop = logEl.scrollHeight;
+    if (logFollow) {
+      logEl.scrollTop = logEl.scrollHeight;
+      logLatestBtn.style.display = 'none';
+    } else if ((lines || []).length) {
+      // The user scrolled up to read: stop fighting them, offer a way back.
+      logLatestBtn.style.display = 'block';
+    }
   }
+
+  logEl.addEventListener('scroll', () => {
+    const nearBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 24;
+    logFollow = nearBottom;
+    if (nearBottom) logLatestBtn.style.display = 'none';
+  });
+
+  logLatestBtn.addEventListener('click', () => {
+    logFollow = true;
+    logEl.scrollTop = logEl.scrollHeight;
+    logLatestBtn.style.display = 'none';
+  });
+
+  copyLogBtn.addEventListener('click', async () => {
+    const text = Array.from(logEl.querySelectorAll('.line')).map(el => el.textContent).join('\n');
+    if (!text) return;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch (_) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        ta.remove();
+      } catch (__) { ok = false; }
+    }
+    const prev = copyLogBtn.textContent;
+    copyLogBtn.textContent = ok ? 'copied ✓' : 'copy failed';
+    setTimeout(() => { copyLogBtn.textContent = prev; }, 1500);
+  });
 
   // Pipeline progress bar: percent + stage label + detail, parsed server-side
   // from the pipeline log (see _PipelineProgress in app.py). prog == null hides
   // the bar (queued / before the run starts).
+  // Stage chips above the bar: completed stages get a check, the current one
+  // is highlighted. stage == 0 (e.g. between batch files) hides them.
+  function renderStages(stage) {
+    if (!stageChipsEl) return;
+    if (!stage) { stageChipsEl.style.display = 'none'; return; }
+    stageChipsEl.style.display = 'flex';
+    stageChipsEl.querySelectorAll('.stage-chip').forEach(chip => {
+      const n = Number(chip.dataset.stage);
+      chip.className = 'stage-chip' + (n < stage ? ' done' : n === stage ? ' current' : '');
+    });
+  }
+
   function renderProgress(prog) {
     const wrap = document.getElementById('job-progress');
-    if (!prog) { wrap.style.display = 'none'; return; }
+    if (!prog) { wrap.style.display = 'none'; renderStages(0); return; }
     wrap.style.display = 'block';
+    renderStages(prog.stage || 0);
     const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
     document.getElementById('job-progress-bar').style.width = pct + '%';
     const label = prog.label ? prog.label : '';
@@ -1704,12 +1945,23 @@
     const elapsedEl = document.getElementById('job-progress-elapsed');
     const etaEl = document.getElementById('job-progress-eta');
     if (!row || !elapsedEl || !etaEl) return;
-    if (!data || (data.status !== 'running' && data.status !== 'queued')) {
+    if (!data) {
+      row.style.display = 'none';
+      return;
+    }
+    const elapsed = Number(data.elapsed) || 0;
+    if (data.status === 'done' || data.status === 'stopped') {
+      // Keep the total visible after the run instead of hiding it.
+      row.style.display = 'flex';
+      elapsedEl.textContent = '⏱ took ' + formatDuration(elapsed);
+      etaEl.textContent = '';
+      return;
+    }
+    if (data.status !== 'running' && data.status !== 'queued') {
       row.style.display = 'none';
       return;
     }
     row.style.display = 'flex';
-    const elapsed = Number(data.elapsed) || 0;
     elapsedEl.textContent = '⏱ elapsed ' + formatDuration(elapsed);
     const pct = data.progress
       ? Math.max(0, Math.min(100, Number(data.progress.percent) || 0))
@@ -1719,66 +1971,89 @@
       : 'ETA —';
   }
 
+  // Renders one /status payload into the page. Returns true while the job is
+  // still live (running/queued) so the caller knows to keep polling.
+  function applyJobStatus(data) {
+    if (data.status === 'running' || data.status === 'queued') {
+      setStatus('running', data.status === 'queued' ? 'Queued' : 'Translating…');
+      renderLog(data.log);
+      renderProgress(data.status === 'queued' ? null : data.progress);
+      lastProgress = data.progress || null;
+      if (data.folder) {
+        activeFolder = data.folder;
+        checklistTick += 1;
+        if (checklistTick % 2 === 1) refreshChecklist();
+      }
+      return true;
+    } else if (data.status === 'stopped') {
+      setStatus('stopped', data.folder
+        ? 'Stopped — Resume continues from the checkpoint'
+        : 'Stopped');
+      renderLog(data.log);
+      renderProgress(null);
+      errorText.style.display = 'none';
+      linksEl.style.display = 'none';
+      openFolderBtn.style.display = 'none';
+      showRunControls(false, !!data.folder);
+      runActive = false;
+      btn.disabled = false;
+      btn.textContent = 'Translate';
+      clearActiveJob();
+      if (data.folder) { refreshFolderInfo(); refreshChecklist(); }
+      return false;
+    } else if (data.status === 'done') {
+      renderLog(data.log);
+      renderProgress({ percent: 100, detail: 'done' });
+      errorText.style.display = 'none';
+      showRunControls(false, false);
+      openFolderBtn.style.display = data.folder ? 'inline-block' : 'none';
+      if (data.folder) {
+        // Batch job: results were written next to the originals on disk.
+        setStatus('done', 'Done — results saved next to the originals');
+        linksEl.style.display = 'none';
+      } else {
+        setStatus('done', 'Done — download your translated video');
+        linksEl.style.display = 'flex';
+        dlVideo.href = '/download/' + data.job_id;
+        dlTimestamps.href = '/download-timestamps/' + data.job_id;
+        // Show subtitle download if available
+        const dlSubtitles = document.getElementById('dl-subtitles');
+        dlSubtitles.style.display = 'block';
+        dlSubtitles.href = '/download-subtitles/' + data.job_id;
+      }
+      btn.disabled = false;
+      btn.textContent = 'Translate';
+      runActive = false;
+      clearActiveJob();
+      if (data.folder) { refreshFolderInfo(); refreshChecklist(); }
+      return false;
+    } else if (data.status === 'error') {
+      setStatus('error', 'Failed');
+      renderLog(data.log);
+      errorText.textContent = data.error || 'Unknown error';
+      errorText.style.display = 'block';
+      linksEl.style.display = 'none';
+      openFolderBtn.style.display = 'none';
+      showRunControls(false, false);
+      btn.disabled = false;
+      btn.textContent = 'Translate';
+      runActive = false;
+      clearActiveJob();
+      if (data.folder) refreshFolderInfo();
+      return false;
+    }
+    return false;
+  }
+
   async function poll(jobId) {
     if (currentJobId !== jobId) return;
     try {
       const res = await fetch('/status/' + jobId);
       const data = await res.json();
       if (currentJobId !== jobId) return;
-
-      if (data.status === 'running' || data.status === 'queued') {
-        setStatus('running', data.status === 'queued' ? 'Queued' : 'Translating…');
-        renderLog(data.log);
-        renderProgress(data.status === 'queued' ? null : data.progress);
-        polling = setTimeout(() => poll(jobId), 1200);
-      } else if (data.status === 'stopped') {
-        setStatus('stopped', data.folder
-          ? 'Stopped — Resume continues from the checkpoint'
-          : 'Stopped');
-        renderLog(data.log);
-        renderProgress(null);
-        errorText.style.display = 'none';
-        linksEl.style.display = 'none';
-        showRunControls(false, !!data.folder);
-        runActive = false;
-        btn.disabled = false;
-        btn.textContent = 'Translate';
-      } else if (data.status === 'done') {
-        renderLog(data.log);
-        renderProgress({ percent: 100, detail: 'done' });
-        errorText.style.display = 'none';
-        showRunControls(false, false);
-        if (data.folder) {
-          // Batch job: results were written next to the originals on disk.
-          setStatus('done', 'Done — results saved next to the originals');
-          linksEl.style.display = 'none';
-        } else {
-          setStatus('done', 'Done — download your translated video');
-          linksEl.style.display = 'flex';
-          dlVideo.href = '/download/' + jobId;
-          dlTimestamps.href = '/download-timestamps/' + jobId;
-          // Show subtitle download if available
-          const dlSubtitles = document.getElementById('dl-subtitles');
-          dlSubtitles.style.display = 'block';
-          dlSubtitles.href = '/download-subtitles/' + jobId;
-        }
-        btn.disabled = false;
-        btn.textContent = 'Translate';
-        runActive = false;
-        if (data.folder) refreshFolderInfo();
-      } else if (data.status === 'error') {
-        setStatus('error', 'Failed');
-        renderLog(data.log);
-        errorText.textContent = data.error || 'Unknown error';
-        errorText.style.display = 'block';
-        linksEl.style.display = 'none';
-        showRunControls(false, false);
-        btn.disabled = false;
-        btn.textContent = 'Translate';
-        runActive = false;
-        if (data.folder) refreshFolderInfo();
-      }
+      const live = applyJobStatus(data);
       renderRunTime(data);
+      if (live) polling = setTimeout(() => poll(jobId), 1200);
     } catch (err) {
       renderRunTime(null);
       runActive = false;
@@ -1787,6 +2062,41 @@
       errorText.style.display = 'block';
       btn.disabled = false;
       btn.textContent = 'Translate';
+    }
+  }
+
+  // --- re-attach after a page reload -----------------------------------------
+  // The pipeline keeps running server-side; remembering the live job id lets a
+  // reload pick the run back up instead of forgetting about it.
+  const ACTIVE_JOB_KEY = 'vdub.activeJob';
+
+  function saveActiveJob(jobId) {
+    try { localStorage.setItem(ACTIVE_JOB_KEY, jobId); } catch (_) { /* private mode */ }
+  }
+
+  function clearActiveJob() {
+    try { localStorage.removeItem(ACTIVE_JOB_KEY); } catch (_) { /* ignore */ }
+  }
+
+  async function restoreActiveJob() {
+    let jobId = null;
+    try { jobId = localStorage.getItem(ACTIVE_JOB_KEY); } catch (_) { return; }
+    if (!jobId) return;
+    try {
+      const res = await fetch('/status/' + jobId);
+      if (res.status === 404) { clearActiveJob(); return; }
+      const data = await res.json();
+      if (!data || data.job_id !== jobId) { clearActiveJob(); return; }
+      currentJobId = jobId;
+      activeFolder = data.folder || '';
+      const live = applyJobStatus(data);
+      renderRunTime(data);
+      if (live) {
+        showRunControls(true, false);
+        poll(jobId);
+      }
+    } catch (_) {
+      // Server unreachable right now; keep the key so a later reload retries.
     }
   }
 
@@ -1836,6 +2146,22 @@
     }
   });
 
+  // Folder-batch results live on disk; this asks the server (same machine) to
+  // reveal them. The button hides itself if the job registry no longer knows
+  // the job (e.g. after a server restart).
+  openFolderBtn.addEventListener('click', async () => {
+    if (!currentJobId) return;
+    openFolderBtn.disabled = true;
+    try {
+      const res = await fetch('/open-folder/' + currentJobId, { method: 'POST' });
+      if (!res.ok) openFolderBtn.style.display = 'none';
+    } catch (_) {
+      openFolderBtn.style.display = 'none';
+    } finally {
+      openFolderBtn.disabled = false;
+    }
+  });
+
   async function submitRun(resume) {
     const file = fileInput.files[0];
     const folder = selectedFolder;
@@ -1855,6 +2181,13 @@
     showRunControls(true, false);
     runActive = true;
     refreshFolderInfo();
+    // Fresh run: reset the run-scoped view state.
+    activeFolder = folder || '';
+    lastProgress = null;
+    checklistTick = 0;
+    logFollow = true;
+    logLatestBtn.style.display = 'none';
+    jobFilesEl.style.display = 'none';
 
     const form = new FormData();
     if (file) form.append('video', file);
@@ -1888,6 +2221,7 @@
         return;
       }
       currentJobId = data.job_id;
+      saveActiveJob(data.job_id);
       setStatus('running', 'Queued');
       poll(data.job_id);
     } catch (err) {
@@ -1903,16 +2237,93 @@
 
   btn.addEventListener('click', () => submitRun(false));
 
-  function toggleAdvanced() {
+  function toggleAdvanced(forceOpen) {
     const content = document.getElementById('advanced-content');
     const toggle = document.getElementById('advanced-toggle');
+    const header = document.getElementById('advanced-header');
     if (!content || !toggle) return;
-    const isOpen = content.style.display !== 'none';
-    content.style.display = isOpen ? 'none' : 'block';
-    toggle.textContent = isOpen ? '▶' : '▼';
+    const open = typeof forceOpen === 'boolean'
+      ? forceOpen
+      : content.style.display !== 'none';
+    content.style.display = open ? 'block' : 'none';
+    toggle.textContent = open ? '▼' : '▶';
+    if (header) header.setAttribute('aria-expanded', String(open));
+    saveSettings();
   }
 
+  // --- settings persistence ----------------------------------------------------
+  // Remember the last used options so a reload or a new session starts from
+  // them. The source selection is deliberately not persisted (ephemeral machine
+  // state); the translation model is re-applied once its options load.
+  const SETTINGS_KEY = 'vdub.settings.v1';
+  let pendingTranslateModel = '';
+
+  function saveSettings() {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+        speaker: document.getElementById('speaker').value,
+        language: document.getElementById('language').value,
+        source_language: document.getElementById('source_language').value,
+        translate_model: document.getElementById('translate_model').value,
+        embed_subtitles: document.getElementById('embed-subtitles').checked,
+        original_volume: document.getElementById('original_volume').value,
+        no_qa: document.getElementById('no_qa').checked,
+        no_phrase_level: document.getElementById('no_phrase_level').checked,
+        advancedOpen: document.getElementById('advanced-content').style.display !== 'none',
+      }));
+    } catch (_) { /* private mode */ }
+  }
+
+  function loadSettings() {
+    let s = null;
+    try { s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || 'null'); } catch (_) { s = null; }
+    if (!s || typeof s !== 'object') return;
+    const setVal = (id, v) => {
+      const el = document.getElementById(id);
+      if (el && v != null) el.value = v;
+    };
+    const setChecked = (id, v) => {
+      const el = document.getElementById(id);
+      if (el && typeof v === 'boolean') el.checked = v;
+    };
+    setVal('speaker', s.speaker);
+    setVal('language', s.language);
+    setVal('source_language', s.source_language);
+    setChecked('embed_subtitles', s.embed_subtitles);
+    if (s.original_volume != null) {
+      setVal('original_volume', s.original_volume);
+      const volVal = document.getElementById('original-volume-value');
+      if (volVal) volVal.textContent = s.original_volume;
+    }
+    setChecked('no_qa', s.no_qa);
+    setChecked('no_phrase_level', s.no_phrase_level);
+    pendingTranslateModel = s.translate_model || '';
+    if (s.advancedOpen) toggleAdvanced(true);
+  }
+
+  ['speaker', 'language', 'source_language', 'translate_model',
+   'embed-subtitles', 'no_qa', 'no_phrase_level'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', saveSettings);
+  });
+  const volSlider = document.getElementById('original_volume');
+  if (volSlider) volSlider.addEventListener('input', saveSettings);
+
+  // --- keyboard shortcuts -------------------------------------------------------
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && openModalEl) {
+      if (openModalEl.id === 'download-modal') closeDownloadModal();
+      else if (openModalEl.id === 'verify-modal') closeVerifyModal();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !btn.disabled) {
+      e.preventDefault();
+      submitRun(false);
+    }
+  });
+
   // Initialize translation model dropdown on page load.
+  loadSettings();
   loadTranslationModels();
 
   // --- demucs model status --------------------------------------------------
@@ -2034,6 +2445,9 @@
   if (diarizeSel) {
     diarizeSel.addEventListener('change', updateDiarizeStatus);
   }
+
+  // Pick up a run that survived a page reload, if any.
+  restoreActiveJob();
 </script>
 </body>
 </html>

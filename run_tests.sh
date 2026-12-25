@@ -327,6 +327,20 @@ if [ -f "tests/test_stop_resume.py" ]; then
   echo
 fi
 
+# --- UI polish tests (model-free: the polish-round status page markup — checklist,
+# stage chips, ARIA, persistence keys — and the /open-folder route with the file
+# manager stubbed). No GPU.
+if [ -f "tests/test_ui_polish.py" ]; then
+  echo "Running UI-polish tests..."
+  if "$PY" tests/test_ui_polish.py; then
+    echo "UI-polish tests passed."
+  else
+    echo "UI-polish tests FAILED." >&2
+    overall_status=1
+  fi
+  echo
+fi
+
 # --- Auto-update tests (model-free: auto_update_decision guards over a hand-built
 # dub cache, the --full CLI guards, manifest input records and pipeline wiring). No GPU.
 if [ -f "tests/test_auto_update.py" ]; then
