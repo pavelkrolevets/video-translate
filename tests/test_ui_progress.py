@@ -173,6 +173,48 @@ def test_unrecognised_lines_are_ignored() -> None:
     check("state unchanged by noise", p.snapshot() == before, str(p.snapshot()))
 
 
+def test_batch_progress() -> None:
+    print("folder batch progress:")
+    p = app._PipelineProgress()
+    percents: list[float] = []
+    p.feed("[batch 1/2] a.mkv")
+    s = p.snapshot()
+    check("batch marker captured",
+          s.get("batch") == {"index": 1, "total": 2, "name": "a.mkv"}, str(s))
+    percents.append(s["percent"])
+    p.feed("Stage 4: Assembling final track ...")
+    s = p.snapshot()
+    check("stage 4 of file 1/2 -> 45%", near(s["percent"], 45.0), str(s))
+    percents.append(s["percent"])
+    p.feed("Done.")
+    s = p.snapshot()
+    check("done of file 1/2 -> 50%", near(s["percent"], 50.0), str(s))
+    percents.append(s["percent"])
+    p.feed("[batch 2/2] b.mkv")
+    s = p.snapshot()
+    check("batch marker advances",
+          s.get("batch") == {"index": 2, "total": 2, "name": "b.mkv"}, str(s))
+    check("per-file state restarts at the previous file's mark (50%)",
+          near(s["percent"], 50.0), str(s))
+    percents.append(s["percent"])
+    p.feed("Stage 4: Assembling final track ...")
+    s = p.snapshot()
+    check("stage 4 of file 2/2 -> 95%", near(s["percent"], 95.0), str(s))
+    percents.append(s["percent"])
+    p.feed("Done.")
+    s = p.snapshot()
+    check("done of file 2/2 -> 100%", near(s["percent"], 100.0), str(s))
+    percents.append(s["percent"])
+    p.feed("Batch finished: 2/2")
+    s = p.snapshot()
+    check("batch finished clears the batch state", "batch" not in s, str(s))
+    check("batch finished -> 100%, detail 'batch finished'",
+          near(s["percent"], 100.0) and s["detail"] == "batch finished", str(s))
+    percents.append(s["percent"])
+    check("whole-batch percent never decreases",
+          all(b >= a for a, b in zip(percents, percents[1:])), str(percents))
+
+
 # -- UI ----------------------------------------------------------------------
 
 def test_index_serves_progress_bar() -> None:
@@ -186,11 +228,15 @@ def test_index_serves_progress_bar() -> None:
                    'function renderProgress', 'id="job-progress-time"',
                    'id="job-progress-elapsed"', 'id="job-progress-eta"',
                    'function renderRunTime', 'renderRunTime(data)',
-                   'function formatDuration']:
+                   'function formatDuration',
+                   'id="ui-tooltip"', 'function initTooltips']:
         check(f"page contains {marker}", marker in html)
     check("poll() feeds renderProgress from /status", "renderProgress(data.status" in html)
     check("done branch forces 100%", "renderProgress({ percent: 100" in html)
     check("new job resets the bar", "renderProgress(null)" in html)
+    check("renderProgress shows the batch file line", "prog.batch" in html)
+    check("tooltips are attached to data-tip elements",
+          html.count('data-tip="') >= 12, str(html.count('data-tip="')))
 
 
 def main() -> int:
@@ -201,6 +247,7 @@ def main() -> int:
     test_legacy_per_chunk_log()
     test_percent_is_monotonic_across_qa_rounds()
     test_unrecognised_lines_are_ignored()
+    test_batch_progress()
     test_index_serves_progress_bar()
     print()
     if FAILURES:

@@ -173,6 +173,19 @@
   .job-progress .modal-progress-row { margin-top: 6px; }
   #job-progress-detail { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #job-progress-time { color: var(--muted); }
+  .folder-meta {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    margin-top: 10px; flex-wrap: wrap;
+  }
+  .folder-info { font-size: 12px; color: var(--muted); }
+  #ui-tooltip {
+    position: fixed; z-index: 2000; display: none;
+    max-width: 280px; padding: 8px 11px; border-radius: 9px;
+    background: var(--panel-2); border: 1px solid var(--border);
+    color: var(--text); font-size: 12px; line-height: 1.5;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+    pointer-events: none;
+  }
   .log {
     max-height: 220px; overflow-y: auto; padding: 12px 15px;
     font-family: "SF Mono", ui-monospace, Menlo, monospace;
@@ -308,24 +321,34 @@
 
     <div class="section-label">Source</div>
     <div class="input-grid">
-      <label class="tile" id="file-btn" for="file">
+      <label class="tile" id="file-btn" for="file"
+             data-tip="Upload a single video or audio file — or drag and drop one onto the card.">
         <span class="tile-head">🎬 Video file<span class="spacer"></span><span class="tile-cta">Choose…</span></span>
         <span class="tile-value" id="file-name">no file selected</span>
       </label>
-      <div class="tile">
+      <div class="tile"
+           data-tip="Pick a folder on this machine. Every media file inside is translated in one batch; results are saved next to the originals.">
         <span class="tile-head">📁 Video folder<span class="spacer"></span><button id="pick-folder-btn" class="tile-cta" type="button">Browse…</button></span>
         <span class="tile-value" id="folder-name">no folder selected</span>
       </div>
       <input type="file" id="file" accept="video/*,.mkv,.mp4,.mov,.webm">
     </div>
 
+    <div class="folder-meta" id="folder-meta" style="display:none">
+      <span class="folder-info" id="folder-info"
+            data-tip="How many media files the folder holds, how many are already translated, and how many remain."></span>
+      <button id="resume-folder-btn" class="secondary-btn" type="button" style="display:none"
+              data-tip="Continue this folder's batch from its checkpoint, skipping files that are already translated.">▶️ Resume batch</button>
+    </div>
+
     <div class="section-label">Models</div>
     <div class="models-section">
       <div class="models-row">
-        <button id="check-models-btn" class="secondary-btn small" type="button">🔍 Check models</button>
+        <button id="check-models-btn" class="secondary-btn small" type="button"
+                data-tip="Verify that all model snapshots are downloaded and have the correct size and checksum.">🔍 Check models</button>
         <span id="models-status-text" class="models-status">{% if models_present %}✅ All models downloaded{% else %}⚠️ Models missing{% endif %}</span>
       </div>
-      <button id="download-models-btn" class="secondary-btn accent-warning" type="button" {% if models_present %}style="display:none"{% endif %}>⬇️ Download all models</button>
+      <button id="download-models-btn" class="secondary-btn accent-warning" type="button" data-tip="Download the missing models into models/ (about 22 GB) with a live progress log." {% if models_present %}style="display:none"{% endif %}>⬇️ Download all models</button>
     </div>
 
     <div class="field" style="display:none; margin-top: 12px;">
@@ -383,7 +406,7 @@
     <div class="row">
       <div class="field">
         <label for="speaker">Speaker</label>
-        <select id="speaker">
+        <select id="speaker" data-tip="The voice used for the dub. Clone copies the voice tone from the original track.">
           <option value="Uncle_Fu" selected>Uncle_Fu</option>
           <option value="Vivian">Vivian</option>
           <option value="Serena">Serena</option>
@@ -398,7 +421,7 @@
       </div>
       <div class="field">
         <label for="language">Target language</label>
-        <select id="language">
+        <select id="language" data-tip="The language the speech is translated into.">
           <option value="Russian" selected>Russian</option>
           <option value="English">English</option>
           <option value="Chinese">Chinese</option>
@@ -413,7 +436,7 @@
       </div>
       <div class="field">
         <label for="source_language">Source language</label>
-        <select id="source_language">
+        <select id="source_language" data-tip="The language spoken in the video. Auto-detect lets the speech model figure it out.">
           <option value="" selected>Auto-detect</option>
           <option value="Arabic">Arabic</option>
           <option value="Cantonese">Cantonese</option>
@@ -449,7 +472,7 @@
       </div>
       <div class="field">
         <label for="translate_model">Translation model</label>
-        <select id="translate_model">
+        <select id="translate_model" data-tip="The model used for translation. The default (Qwen3-8B) ships with the app.">
           <option value="" selected>Default (Qwen3-8B)</option>
         </select>
         <div id="model-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
@@ -461,12 +484,14 @@
 
     <div class="section-label">Output</div>
     <div class="field">
-      <label class="switch-label" for="embed-subtitles">
+      <label class="switch-label" for="embed-subtitles"
+             data-tip="Add the translated subtitles to the video file as an embedded subtitle track.">
         <input type="checkbox" id="embed-subtitles" checked> 📝 Embed subtitles into video file
       </label>
     </div>
     <div class="field">
-      <label for="original_volume">🎚️ Original volume — source audio mixed under the translation
+      <label for="original_volume"
+             data-tip="How loudly the original audio is mixed under the translated voice (0–100%).">🎚️ Original volume — source audio mixed under the translation
         (<span id="original-volume-value">30</span>%)</label>
       <input type="range" id="original_volume" min="0" max="100" step="1" value="30"
              oninput="document.getElementById('original-volume-value').textContent = this.value">
@@ -480,12 +505,12 @@
       <div class="advanced-content" id="advanced-content" style="display:none">
         <div class="row">
           <div class="field">
-            <label>
+            <label data-tip="Skip the post-translation verification passes — faster, but quality issues go unchecked.">
               <input type="checkbox" id="no_qa"> Skip QA verification (faster)
             </label>
           </div>
           <div class="field">
-            <label>
+            <label data-tip="Synthesize each dubbing unit as a single phrase instead of chunk by chunk.">
               <input type="checkbox" id="no_phrase_level"> Disable phrase-level synthesis
             </label>
           </div>
@@ -493,11 +518,14 @@
       </div>
     </div>
 
-    <button id="translate-btn" disabled>Translate</button>
+    <button id="translate-btn" disabled
+            data-tip="Start the run: translate the picked file or folder and add the dubbed track alongside the original.">Translate</button>
 
     <div class="run-row" id="run-row" style="display:none">
-      <button id="stop-btn" class="secondary-btn accent-warning" type="button" style="display:none">⏹ Stop</button>
-      <button id="resume-btn" class="secondary-btn" type="button" style="display:none">▶️ Resume</button>
+      <button id="stop-btn" class="secondary-btn accent-warning" type="button" style="display:none"
+              data-tip="Kill the running pipeline. Folder batches keep a checkpoint you can resume from.">⏹ Stop</button>
+      <button id="resume-btn" class="secondary-btn" type="button" style="display:none"
+              data-tip="Continue a stopped folder batch from its checkpoint, skipping files that are already done.">▶️ Resume</button>
     </div>
 
     <div class="status" id="status">
@@ -529,7 +557,8 @@
     </div>
 
     <div class="cleanup-row">
-      <button id="cleanup-btn" class="cleanup-btn" type="button">🧹 Clean up temp files</button>
+      <button id="cleanup-btn" class="cleanup-btn" type="button"
+              data-tip="Delete all temporary files created by the UI and pipeline. Results you have not downloaded yet are lost.">🧹 Clean up temp files</button>
       <span id="cleanup-result" class="cleanup-result"></span>
     </div>
     <div class="footer">Runs locally on your machine — nothing is uploaded anywhere.</div>
@@ -571,6 +600,8 @@
       </div>
     </div>
   </div>
+
+  <div id="ui-tooltip" role="tooltip"></div>
 
 <script>
   const fileBtn = document.getElementById('file-btn');
@@ -627,6 +658,7 @@
     selectedFolder = (path || '').trim();
     folderName.textContent = selectedFolder || 'no folder selected';
     updateTranslateBtn();
+    if (!selectedFolder) folderMeta.style.display = 'none';
   }
 
   // The Translate button is enabled when a file or a folder is picked.
@@ -657,6 +689,7 @@
           fileBtn.classList.remove('has-file');
         }
         setFolder(data.folder);
+        refreshFolderInfo();
       } else if (data.error && !/cancelled/i.test(data.error)) {
         errorText.textContent = data.error;
         errorText.style.display = 'block';
@@ -669,6 +702,73 @@
       pickFolderBtn.textContent = prev;
     }
   });
+
+  // --- folder batch info ---------------------------------------------------
+  const folderMeta = document.getElementById('folder-meta');
+  const folderInfo = document.getElementById('folder-info');
+  const resumeFolderBtn = document.getElementById('resume-folder-btn');
+  let runActive = false;
+
+  // Ask the server what the picked folder holds: how many media files, how
+  // many are already translated, and whether a checkpoint allows resuming.
+  async function refreshFolderInfo() {
+    if (!selectedFolder) { folderMeta.style.display = 'none'; return; }
+    try {
+      const res = await fetch('/folder-info?path=' + encodeURIComponent(selectedFolder));
+      const data = await res.json();
+      if (!res.ok || !selectedFolder) { folderMeta.style.display = 'none'; return; }
+      folderMeta.style.display = 'flex';
+      const plural = data.total === 1 ? '' : 's';
+      folderInfo.textContent = data.remaining > 0
+        ? `🎬 ${data.total} video file${plural}` +
+          (data.done ? `, ${data.done} translated` : '') + `, ${data.remaining} remaining`
+        : `🎬 all ${data.total} file${plural} translated ✓`;
+      resumeFolderBtn.style.display =
+        (data.checkpoint && data.checkpoint.valid && data.remaining > 0 && !runActive)
+          ? 'inline-block' : 'none';
+    } catch (_) {
+      folderMeta.style.display = 'none';
+    }
+  }
+
+  resumeFolderBtn.addEventListener('click', () => submitRun(true));
+
+  // --- floating hover help ---------------------------------------------------
+  // One reusable bubble for every [data-tip] element: shown on hover/focus.
+  // Fixed positioning keeps it visible even inside overflow:hidden containers;
+  // it flips below near the viewport top and stays inside the screen edges.
+  const uiTooltip = document.getElementById('ui-tooltip');
+
+  function showTooltip(el) {
+    const text = el.getAttribute('data-tip');
+    if (!uiTooltip || !text) return;
+    uiTooltip.textContent = text;
+    uiTooltip.style.display = 'block';
+    const r = el.getBoundingClientRect();
+    const tw = uiTooltip.offsetWidth;
+    const th = uiTooltip.offsetHeight;
+    const gap = 8;
+    let left = r.left + r.width / 2 - tw / 2;
+    left = Math.max(8, Math.min(left, window.innerWidth - tw - 8));
+    let top = r.top - th - gap;
+    if (top < 8) top = r.bottom + gap;  // flip below near the viewport top
+    uiTooltip.style.left = left + 'px';
+    uiTooltip.style.top = top + 'px';
+  }
+
+  function hideTooltip() {
+    if (uiTooltip) uiTooltip.style.display = 'none';
+  }
+
+  function initTooltips() {
+    document.querySelectorAll('[data-tip]').forEach((el) => {
+      el.addEventListener('mouseenter', () => showTooltip(el));
+      el.addEventListener('mouseleave', hideTooltip);
+      el.addEventListener('focus', () => showTooltip(el));
+      el.addEventListener('blur', hideTooltip);
+    });
+  }
+  initTooltips();
 
   // Drag-and-drop onto the card (bonus).
   const card = document.querySelector('.card');
@@ -1579,8 +1679,12 @@
     document.getElementById('job-progress-text').textContent =
       label ? label + ' — ' + Math.round(pct) + '%' : Math.round(pct) + '%';
     const detail = document.getElementById('job-progress-detail');
-    detail.textContent = prog.detail || '';
-    detail.title = prog.detail || '';
+    const batch = prog.batch;
+    const detailText = batch
+      ? `📄 ${batch.name} (${batch.index}/${batch.total})` + (prog.detail ? ' · ' + prog.detail : '')
+      : (prog.detail || '');
+    detail.textContent = detailText;
+    detail.title = detailText;
   }
 
   // Elapsed / ETA line under the bar. elapsed is the job's wall-clock time
@@ -1636,6 +1740,7 @@
         errorText.style.display = 'none';
         linksEl.style.display = 'none';
         showRunControls(false, !!data.folder);
+        runActive = false;
         btn.disabled = false;
         btn.textContent = 'Translate';
       } else if (data.status === 'done') {
@@ -1659,6 +1764,8 @@
         }
         btn.disabled = false;
         btn.textContent = 'Translate';
+        runActive = false;
+        if (data.folder) refreshFolderInfo();
       } else if (data.status === 'error') {
         setStatus('error', 'Failed');
         renderLog(data.log);
@@ -1668,10 +1775,13 @@
         showRunControls(false, false);
         btn.disabled = false;
         btn.textContent = 'Translate';
+        runActive = false;
+        if (data.folder) refreshFolderInfo();
       }
       renderRunTime(data);
     } catch (err) {
       renderRunTime(null);
+      runActive = false;
       setStatus('error', 'Connection error');
       errorText.textContent = String(err);
       errorText.style.display = 'block';
@@ -1726,10 +1836,11 @@
     }
   });
 
-  btn.addEventListener('click', async () => {
+  async function submitRun(resume) {
     const file = fileInput.files[0];
     const folder = selectedFolder;
     if (!file && !folder) return;
+    if (resume && !folder) return;
 
     if (polling) clearTimeout(polling);
     linksEl.style.display = 'none';
@@ -1742,10 +1853,14 @@
     btn.disabled = true;
     btn.textContent = 'Translating…';
     showRunControls(true, false);
+    runActive = true;
+    refreshFolderInfo();
 
     const form = new FormData();
     if (file) form.append('video', file);
     else form.append('folder', folder);
+    // Folder batches only: continue from the on-disk checkpoint.
+    if (resume) form.append('resume', 'true');
     form.append('speaker', document.getElementById('speaker').value);
     form.append('language', document.getElementById('language').value.trim() || 'Russian');
     form.append('source_language', document.getElementById('source_language').value);
@@ -1768,6 +1883,8 @@
         errorText.style.display = 'block';
         btn.disabled = false;
         btn.textContent = 'Translate';
+        runActive = false;
+        refreshFolderInfo();
         return;
       }
       currentJobId = data.job_id;
@@ -1779,8 +1896,12 @@
       errorText.style.display = 'block';
       btn.disabled = false;
       btn.textContent = 'Translate';
+      runActive = false;
+      refreshFolderInfo();
     }
-  });
+  }
+
+  btn.addEventListener('click', () => submitRun(false));
 
   function toggleAdvanced() {
     const content = document.getElementById('advanced-content');

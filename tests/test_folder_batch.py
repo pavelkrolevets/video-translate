@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import threading
@@ -199,7 +200,7 @@ def test_ui_folder_route() -> None:
         old_runner = app._run_translation
 
         def stub_runner(job_id, input_path, output_path, *rest):
-            captured.append((str(job_id), input_path, output_path, rest[-1]))
+            captured.append((str(job_id), input_path, output_path, rest[-2], rest[-1]))
             done.set()
 
         app._run_translation = stub_runner
@@ -209,10 +210,23 @@ def test_ui_folder_route() -> None:
             job_id = resp.get_json().get("job_id")
             check("job id returned", bool(job_id))
             check("runner called once", done.wait(timeout=5) and len(captured) == 1)
-            jid, inp, out, folder_arg = captured[0]
+            jid, inp, out, folder_arg, resume_arg = captured[0]
             check("runner got folder, no input/output paths",
                   inp is None and out is None and folder_arg == str(folder),
                   f"{inp}, {out}, {folder_arg}")
+            check("fresh run passes resume=False", resume_arg is False, str(resume_arg))
+
+            done.clear()
+            resp = client.post("/translate",
+                               data={"folder": str(folder), "resume": "true"})
+            check("resume POST accepted", resp.status_code == 200, str(resp.status_code))
+            check("resume runner called", done.wait(timeout=5) and len(captured) == 2)
+            jid2, _, _, folder_arg2, resume_arg2 = captured[-1]
+            check("resume flag reaches the runner",
+                  folder_arg2 == str(folder) and resume_arg2 is True,
+                  f"{folder_arg2}, {resume_arg2}")
+            with app._JOB_LOCK:
+                app.JOBS.pop(jid2, None)
             with app._JOB_LOCK:
                 job = dict(app.JOBS.get(jid, {}))
             check("job registered as folder job",
@@ -265,6 +279,73 @@ def test_ui_folder_route() -> None:
             app._run_translation = old_runner
 
 
+def test_folder_info_endpoint() -> None:
+    print("UI /folder-info route:")
+    client = app.app.test_client()
+
+    with tempfile.TemporaryDirectory() as td:
+        folder = Path(td)
+        (folder / "a.mkv").write_bytes(b"x")
+        (folder / "b.mp4").write_bytes(b"x")
+        (folder / "c.wav").write_bytes(b"x")
+        (folder / "notes.txt").write_bytes(b"x")            # not media
+        (folder / "a.translated.mkv").write_bytes(b"x")     # batch output -> excluded
+
+        # a.mkv is done via an output file next to it; c.wav via the checkpoint.
+        ckpt = {"version": 1, "folder": str(folder),
+                "completed": ["c.wav"], "options": {"language": "Russian"}}
+        (folder / ".translate_checkpoint.json").write_text(
+            json.dumps(ckpt), encoding="utf-8")
+
+        resp = client.get("/folder-info", query_string={"path": str(folder)})
+        check("GET /folder-info returns 200", resp.status_code == 200,
+              str(resp.status_code))
+        data = resp.get_json()
+        check("total counts media only", data.get("total") == 3, str(data))
+        check("done counts output file + checkpoint entry",
+              data.get("done") == 2, str(data))
+        check("remaining is total - done", data.get("remaining") == 1, str(data))
+        flags = {f["name"]: f["done"] for f in data.get("files", [])}
+        check("per-file done flags",
+              flags == {"a.mkv": True, "b.mp4": False, "c.wav": True}, str(flags))
+        cp = data.get("checkpoint", {})
+        check("checkpoint reported as valid",
+              cp.get("exists") and cp.get("valid") and cp.get("completed") == 1,
+              str(cp))
+
+        # Corrupt checkpoint: reported as invalid, the call still succeeds.
+        (folder / ".translate_checkpoint.json").write_text("{not json",
+                                                           encoding="utf-8")
+        resp = client.get("/folder-info", query_string={"path": str(folder)})
+        data = resp.get_json()
+        cp = data.get("checkpoint", {})
+        check("corrupt checkpoint -> 200 with invalid flag",
+              resp.status_code == 200 and cp.get("exists") and not cp.get("valid"),
+              str(data))
+        check("corrupt checkpoint contributes no done files",
+              data.get("done") == 1, str(data))
+
+        # A checkpoint written for another folder is invalid.
+        ckpt["folder"] = "/some/other/folder"
+        (folder / ".translate_checkpoint.json").write_text(
+            json.dumps(ckpt), encoding="utf-8")
+        resp = client.get("/folder-info", query_string={"path": str(folder)})
+        data = resp.get_json()
+        check("mismatched checkpoint folder -> invalid",
+              not data.get("checkpoint", {}).get("valid"), str(data))
+
+        resp = client.get("/folder-info",
+                          query_string={"path": str(folder / "missing")})
+        check("missing folder -> 400", resp.status_code == 400
+              and "Folder not found" in resp.get_json().get("error", ""),
+              str(resp.get_json()))
+
+        resp = client.get("/folder-info")
+        check("missing path -> 400", resp.status_code == 400
+              and "No folder path" in resp.get_json().get("error", ""),
+              str(resp.get_json()))
+
+
 def test_ui_folder_plumbing() -> None:
     print("UI folder argv plumbing:")
     import inspect
@@ -297,6 +378,13 @@ def test_ui_folder_plumbing() -> None:
         check("folder argv has no --output", "--output" not in argv, " ".join(argv))
         check("folder argv has no positional input",
               len(argv) == 3 or not argv[2].endswith(".mkv"), " ".join(argv))
+        check("fresh folder run has no --resume", "--resume" not in argv, " ".join(argv))
+
+        app._run_translation("smoke", None, None, "Uncle_Fu", "Russian", None,
+                             True, 30.0, False, False, None, False, None,
+                             "/tmp/folder", True)
+        argv = captured[-1]
+        check("resume=True appends --resume", "--resume" in argv, " ".join(argv))
         with app._JOB_LOCK:
             app.JOBS.pop("smoke", None)
     finally:
@@ -306,6 +394,12 @@ def test_ui_folder_plumbing() -> None:
     check("page shows the picked folder", 'id="folder-name"' in html and "selectedFolder" in html)
     check("page submits the folder field", "form.append('folder', folder)" in html)
     check("page hides download links for folder jobs", "data.folder" in html)
+    check("page has the folder info line",
+          'id="folder-meta"' in html and 'id="folder-info"' in html
+          and "refreshFolderInfo" in html)
+    check("page has the resume-batch button wired to submitRun(true)",
+          'id="resume-folder-btn"' in html and "submitRun(true)" in html)
+    check("page submits the resume flag", "form.append('resume', 'true')" in html)
 
 
 def main() -> int:
@@ -313,6 +407,7 @@ def main() -> int:
     test_cli_folder_guards()
     test_batch_loop()
     test_ui_folder_route()
+    test_folder_info_endpoint()
     test_ui_folder_plumbing()
     print()
     if FAILURES:

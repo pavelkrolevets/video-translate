@@ -916,6 +916,8 @@ _RE_SPLIT_UNITS = re.compile(r"Split into (\d+) dubbing unit")
 _RE_QA_ROUND = re.compile(r"\bQA round (\d+)/(\d+)")
 _RE_TTS_CHUNK = re.compile(r"\[(\d+)/(\d+)\] synthesizing\b")
 _RE_QA_CHUNK = re.compile(r"\[chunk (\d+)/(\d+)\]")
+_RE_BATCH = re.compile(r"\[batch (\d+)/(\d+)\]\s+(.+)")
+_RE_BATCH_DONE = re.compile(r"Batch finished:")
 
 
 class _PipelineProgress:
@@ -934,12 +936,22 @@ class _PipelineProgress:
         self._detail = ""
         self._percent = 0.0
         self._windows_total = 0
+        self._batch = None        # (index, total, name) in --folder batch mode
 
     def snapshot(self) -> dict:
         label, _ = _PIPELINE_STAGES.get(self._stage, ("", 0.0))
-        return {"stage": self._stage, "label": label,
-                "percent": round(min(100.0, max(0.0, self._percent)), 1),
+        percent = min(100.0, max(0.0, self._percent))
+        snap = {"stage": self._stage, "label": label,
+                "percent": round(percent, 1),
                 "detail": self._detail}
+        if self._batch:
+            i, total, name = self._batch
+            # Whole-batch percent: the finished files plus the current file's
+            # per-file progress. Monotonic across files - a finished file sits
+            # at i/total and the next [batch] line restarts from that value.
+            snap["percent"] = round(((i - 1) + percent / 100.0) / total * 100.0, 1)
+            snap["batch"] = {"index": i, "total": total, "name": name}
+        return snap
 
     def feed(self, line: str) -> None:
         """Parse one pipeline output line and update the state."""
@@ -948,6 +960,23 @@ class _PipelineProgress:
         if text == "Done.":
             self._percent = 100.0
             self._detail = "done"
+            return
+
+        m = _RE_BATCH.search(text)
+        if m:
+            self._batch = (int(m.group(1)), int(m.group(2)), m.group(3).strip())
+            # Per-file state restarts for the next file; the whole-batch
+            # percent in snapshot() stays monotonic because the index moved up.
+            self._stage = 0
+            self._frac = 0.0
+            self._detail = ""
+            self._percent = 0.0
+            return
+
+        if _RE_BATCH_DONE.search(text):
+            self._batch = None
+            self._percent = 100.0
+            self._detail = "batch finished"
             return
 
         m = _RE_STAGE.search(text)
@@ -1244,6 +1273,10 @@ def translate():
     no_phrase_level = request.form.get("no_phrase_level") == "true"
     no_diarize = request.form.get("no_diarize") == "true"
     demucs_model = (request.form.get("demucs_model") or "").strip() or None
+    # Folder batches only: continue from the on-disk checkpoint instead of
+    # starting over. The pipeline validates the checkpoint and refuses a
+    # missing or mismatched one with a clear error.
+    resume = request.form.get("resume") == "true"
 
     # If a specific translation model was requested, check that it's downloaded.
     if translate_model:
@@ -1292,7 +1325,7 @@ def translate():
         args=(job_id, input_path, output_path, speaker, language,
               translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level,
               demucs_model, no_diarize, source_language,
-              str(folder) if folder else None),
+              str(folder) if folder else None, resume),
         daemon=True,
     )
     t.start()
@@ -2028,6 +2061,65 @@ def pick_folder():
     if not p.is_dir():
         return jsonify({"error": f"Not a directory: {p}"}), 400
     return jsonify({"folder": str(p)})
+
+
+@app.route("/folder-info")
+def folder_info():
+    """Summarize a folder for the UI: media count, translated count, checkpoint.
+
+    Mirrors the /translate media scan (same extensions, batch outputs
+    excluded) so the counts match what a batch run will process. A file
+    counts as done when its <stem>.translated.mkv exists next to it or it is
+    listed in the batch checkpoint's completed list. The checkpoint read is
+    best-effort: an unreadable or mismatched one is reported as invalid
+    instead of failing the call.
+    """
+    raw = (request.args.get("path") or "").strip()
+    if not raw:
+        return jsonify({"error": "No folder path given."}), 400
+    folder = Path(raw).expanduser()
+    if not folder.is_dir():
+        return jsonify({"error": f"Folder not found: {folder}"}), 400
+
+    media = [p for p in sorted(folder.iterdir())
+             if p.is_file() and p.suffix.lower() in ALLOWED_UPLOAD_EXTENSIONS
+             and not p.name.endswith(".translated.mkv")]
+
+    # pipeline.CHECKPOINT_NAME, hardcoded because pipeline.py pulls in the
+    # whole ML stack and cannot be imported from the web app.
+    ckpt_path = folder / ".translate_checkpoint.json"
+    completed: set[str] = set()
+    ckpt = {"exists": False, "valid": False, "completed": 0, "options": None}
+    if ckpt_path.exists():
+        ckpt["exists"] = True
+        try:
+            data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if (isinstance(data, dict) and data.get("version") == 1
+                and data.get("folder") == str(folder)):
+            ckpt["valid"] = True
+            completed = {str(n) for n in data.get("completed", [])}
+            ckpt["completed"] = len(completed)
+            ckpt["options"] = data.get("options")
+
+    files = []
+    done = 0
+    for p in media:
+        is_done = (p.with_name(p.stem + ".translated.mkv").exists()
+                   or p.name in completed)
+        if is_done:
+            done += 1
+        files.append({"name": p.name, "done": is_done})
+
+    return jsonify({
+        "folder": str(folder),
+        "total": len(media),
+        "done": done,
+        "remaining": len(media) - done,
+        "files": files,
+        "checkpoint": ckpt,
+    })
 
 
 @app.route("/cleanup", methods=["POST"])
