@@ -21,6 +21,27 @@ from .text import (clean_translation, _fix_repeated_words, _words, _text_similar
 _embed_state: dict = {"model": None, "tokenizer": None, "device": None, "failed": False}
 
 
+def _is_oom(exc: BaseException) -> bool:
+    """True for CUDA/MPS out-of-memory errors (MPS raises RuntimeError, not
+    torch.OutOfMemoryError, so the message is checked too)."""
+    if isinstance(exc, torch.OutOfMemoryError):
+        return True
+    return "out of memory" in str(exc).lower()
+
+
+def _clear_device_cache() -> None:
+    """Collect garbage and empty the device cache so a retried allocation can
+    reuse memory freed by a failed (e.g. OOM) attempt."""
+    gc.collect()
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _load_embedding_model(device: str) -> bool:
     """Load the multilingual sentence-embedding model (cached at module level).
 
@@ -37,6 +58,8 @@ def _load_embedding_model(device: str) -> bool:
     # Prefer the requested (GPU) device, then fall back to CPU. dict.fromkeys
     # dedupes while preserving order, so device == "cpu" is only tried once.
     for dev in dict.fromkeys((device, "cpu")):
+        tok = None
+        model = None
         try:
             dtype = torch.float32 if dev == "cpu" else torch.bfloat16
             tok = AutoTokenizer.from_pretrained(EMBEDDING_MODEL_ID)
@@ -46,15 +69,11 @@ def _load_embedding_model(device: str) -> bool:
             return True
         except Exception as e:  # noqa: BLE001
             last_err = e
-            # Release any partially allocated weights before the next attempt.
-            gc.collect()
-            try:
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                elif torch.backends.mps.is_available():
-                    torch.mps.empty_cache()
-            except Exception:  # noqa: BLE001
-                pass
+            # Drop the partially allocated weights before the next attempt:
+            # without this the locals keep them alive while the fallback load
+            # allocates a second copy on top of the first.
+            del tok, model
+            _clear_device_cache()
     _embed_state["failed"] = True
     log(f"  WARNING: could not load embedding model {EMBEDDING_MODEL_ID!r} ({last_err}); "
         "translation QA falls back to back-translation overlap only")
@@ -63,12 +82,7 @@ def _load_embedding_model(device: str) -> bool:
 def _free_embedding_model():
     """Free the embedding model and clear the device cache (MPS memory budget)."""
     _embed_state.update(model=None, tokenizer=None, device=None, failed=False)
-    gc.collect()
-    try:
-        if torch.backends.mps.is_available():
-            torch.mps.empty_cache()
-    except Exception:
-        pass
+    _clear_device_cache()
 
 def _embedding_similarity(a: str, b: str, device: str = "cpu") -> float | None:
     """Cosine similarity between two texts under a multilingual sentence-embedding model.
@@ -96,7 +110,14 @@ def _embedding_similarity(a: str, b: str, device: str = "cpu") -> float | None:
         emb = summed / counts
         emb = torch.nn.functional.normalize(emb, p=2, dim=1)
         return float(torch.dot(emb[0], emb[1]).item())
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        if _is_oom(e):
+            # An OOM is not a low score: returning 0.0 would send every caller
+            # into back-translation/retry generation on top of the memory
+            # pressure that caused it. Signal "unavailable" so callers fall
+            # back to the lexical check instead.
+            _clear_device_cache()
+            return None
         return 0.0
 
 def _generate(trans_model, trans_tok, messages, device, max_new_tokens,
@@ -118,25 +139,26 @@ def _generate(trans_model, trans_tok, messages, device, max_new_tokens,
         gen_kwargs["temperature"] = temperature
         if top_p is not None:
             gen_kwargs["top_p"] = top_p
-    with torch.no_grad():
-        output_ids = trans_model.generate(**inputs, **gen_kwargs)
+    try:
+        with torch.no_grad():
+            output_ids = trans_model.generate(**inputs, **gen_kwargs)
+    except Exception as e:  # noqa: BLE001
+        if not _is_oom(e):
+            raise
+        # A single prompt cannot be split; clear the cache and retry once so
+        # fragmentation from earlier calls does not abort the whole stage.
+        _clear_device_cache()
+        with torch.no_grad():
+            output_ids = trans_model.generate(**inputs, **gen_kwargs)
     new_ids = output_ids[0][inputs["input_ids"].shape[1]:]
     raw = trans_tok.decode(new_ids, skip_special_tokens=True)
     cleaned = clean_translation(raw)
     return _fix_repeated_words(cleaned)
 
-def _generate_batch(trans_model, trans_tok, messages_list: list[list[dict]], device,
-                    max_new_tokens: int, temperature: float | None = None,
-                    top_p: float | None = None) -> list[str]:
-    """Generate one response per message list in a single batched call.
-
-    Independent generations (glossary back-translations, per-unit re-translations,
-    suspect re-rolls) go over as one left-padded batch instead of one call per
-    item, which keeps the GPU busy through the whole set. Cleaning mirrors
-    _generate; sampling mirrors its temperature/top_p behaviour.
-    """
-    if not messages_list:
-        return []
+def _generate_batch_once(trans_model, trans_tok, messages_list: list[list[dict]], device,
+                         max_new_tokens: int, temperature: float | None = None,
+                         top_p: float | None = None) -> list[str]:
+    """One left-padded batched generate() for a bounded sub-batch."""
     prompts = [trans_tok.apply_chat_template(m, tokenize=False, add_generation_prompt=True,
                                              enable_thinking=False) for m in messages_list]
     inputs = trans_tok(prompts, return_tensors="pt", padding=True, padding_side="left").to(device)
@@ -150,6 +172,58 @@ def _generate_batch(trans_model, trans_tok, messages_list: list[list[dict]], dev
     new_ids = output_ids[:, inputs["input_ids"].shape[1]:]
     raws = trans_tok.batch_decode(new_ids, skip_special_tokens=True)
     return [_fix_repeated_words(clean_translation(raw)) for raw in raws]
+
+
+def _generate_batch_resilient(trans_model, trans_tok, messages_list: list[list[dict]], device,
+                              max_new_tokens: int, temperature: float | None = None,
+                              top_p: float | None = None) -> list[str]:
+    """Generate a sub-batch, splitting it in half on OOM down to single prompts.
+
+    KV cache and prefill logits scale with batch x sequence length, so a batch
+    that fits at batch 4 may not fit at batch 8 when prompts are long (or when
+    the embedding model is co-resident). Halving recovers from that instead of
+    aborting the run; a lone prompt gets one cache-cleared retry, then the
+    error propagates.
+    """
+    try:
+        return _generate_batch_once(trans_model, trans_tok, messages_list, device,
+                                    max_new_tokens, temperature, top_p)
+    except Exception as e:  # noqa: BLE001
+        if not _is_oom(e):
+            raise
+        _clear_device_cache()
+        if len(messages_list) == 1:
+            return _generate_batch_once(trans_model, trans_tok, messages_list, device,
+                                        max_new_tokens, temperature, top_p)
+        mid = len(messages_list) // 2
+        return (_generate_batch_resilient(trans_model, trans_tok, messages_list[:mid], device,
+                                          max_new_tokens, temperature, top_p)
+                + _generate_batch_resilient(trans_model, trans_tok, messages_list[mid:], device,
+                                            max_new_tokens, temperature, top_p))
+
+
+def _generate_batch(trans_model, trans_tok, messages_list: list[list[dict]], device,
+                    max_new_tokens: int, temperature: float | None = None,
+                    top_p: float | None = None) -> list[str]:
+    """Generate one response per message list in bounded batched calls.
+
+    Independent generations (glossary back-translations, per-unit re-translations,
+    suspect re-rolls) go over as left-padded batches of TRANSLATE_BATCH_SIZE
+    instead of one call per item, which keeps the GPU busy without handing
+    generate() the whole set at once: callers pass every suspect / misheard /
+    failed unit, and an unbounded batch's KV cache and prefill logits OOM on
+    long videos even when the model itself fits. Cleaning mirrors _generate;
+    sampling mirrors its temperature/top_p behaviour. Order is preserved.
+    """
+    if not messages_list:
+        return []
+    size = max(1, TRANSLATE_BATCH_SIZE)
+    out: list[str] = []
+    for start in range(0, len(messages_list), size):
+        out.extend(_generate_batch_resilient(
+            trans_model, trans_tok, messages_list[start:start + size], device,
+            max_new_tokens, temperature, top_p))
+    return out
 
 def _backtranslate(trans_model, trans_tok, text: str, source_lang: str, target_lang: str,
                    device, verbose: bool) -> str:

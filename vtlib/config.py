@@ -267,6 +267,13 @@ PHRASE_SPLIT_CHARS = 200           # longer units are synthesized phrase by phra
 # hand units over in batches of this size instead of one model call per unit.
 ASR_VERIFY_BATCH_SIZE = 16
 
+# Translation generation (vtlib.translate._generate_batch): prompts go over in
+# sub-batches of this many instead of one generate() for the whole set (suspects,
+# misheard units, glossary candidates). KV cache and prefill logits scale with
+# batch x sequence length, so an unbounded batch OOMs on long videos even when
+# the model itself fits: batch 4 keeps the KV/logits spike to a few GB on MPS.
+TRANSLATE_BATCH_SIZE = 4
+
 CONTEXT_WINDOW_CHUNKS = 2
 
 GLOSSARY_MAX_SOURCE_CHARS = 60000

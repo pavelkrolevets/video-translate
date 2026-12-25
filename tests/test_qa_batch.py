@@ -132,6 +132,68 @@ def test_generate_batch() -> None:
           repr(model.kwargs_seen))
 
 
+class _BatchLimitModel(_StubModel):
+    """Fails with an MPS-style OOM whenever the batch exceeds `limit`."""
+
+    def __init__(self, limit: int):
+        super().__init__()
+        self.limit = limit
+
+    def generate(self, **inputs):
+        if inputs["input_ids"].shape[0] > self.limit:
+            self.calls += 1  # count the failed attempt too
+            raise RuntimeError("MPS backend out of memory")
+        return super().generate(**inputs)
+
+
+class _BoomModel(_StubModel):
+    def generate(self, **inputs):
+        self.calls += 1
+        raise ValueError("not an OOM")
+
+
+def test_generate_batch_bounded_and_oom_split() -> None:
+    print("_generate_batch bounded + OOM split:")
+    import vtlib.translate as tr
+
+    real_size = tr.TRANSLATE_BATCH_SIZE
+    try:
+        # 10 prompts at batch size 4 -> 3 generate calls (4/4/2), never one
+        # unbounded call over the whole set (the suspects/misheard callers
+        # pass every unit; that is what OOMed on long videos).
+        tr.TRANSLATE_BATCH_SIZE = 4
+        model, tok = _StubModel(), _StubTokenizer(["a", "b", "c", "d"])
+        out = _generate_batch(model, tok, _msgs(*[str(i) for i in range(10)]), "cpu", 16)
+        check("oversized set is split into TRANSLATE_BATCH_SIZE sub-batches",
+              model.calls == 3, f"calls={model.calls}")
+        check("chunked batch returns one response per prompt", len(out) == 10, repr(out))
+
+        # A sub-batch that OOMs is halved until it fits, order preserved.
+        tr.TRANSLATE_BATCH_SIZE = 4
+        model, tok = _BatchLimitModel(limit=2), _StubTokenizer(["a", "b"])
+        out = _generate_batch(model, tok, _msgs("a", "b", "c", "d"), "cpu", 16)
+        check("OOM sub-batch splits in half and recovers", len(out) == 4, repr(out))
+        check("OOM recovery made 1 failed + 2 successful calls", model.calls == 3,
+              f"calls={model.calls}")
+
+        # Non-OOM errors propagate immediately, without splitting.
+        tr.TRANSLATE_BATCH_SIZE = 4
+        model, tok = _BoomModel(), _StubTokenizer(["a"])
+        try:
+            _generate_batch(model, tok, _msgs("a", "b", "c"), "cpu", 16)
+            raised = False
+        except ValueError:
+            raised = True
+        check("non-OOM error propagates without splitting", raised and model.calls == 1,
+              f"raised={raised} calls={model.calls}")
+    finally:
+        tr.TRANSLATE_BATCH_SIZE = real_size
+    check("_is_oom recognises MPS and CUDA OOM, not other errors",
+          tr._is_oom(RuntimeError("MPS backend out of memory"))
+          and tr._is_oom(RuntimeError("CUDA out of memory"))
+          and not tr._is_oom(ValueError("nope")))
+
+
 class _StubASR:
     """Records the batch sizes it receives; returns identifiable texts."""
     def __init__(self):
@@ -441,6 +503,7 @@ def test_maybe_condense() -> None:
 
 def main() -> int:
     test_generate_batch()
+    test_generate_batch_bounded_and_oom_split()
     test_transcribe_batch()
     test_resident_asr_guard()
     test_glossary_best_of_n()
