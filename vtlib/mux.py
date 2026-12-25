@@ -96,10 +96,12 @@ def step_mux(input_path: Path, translated_wav: Path, output_path: Path, temp_dir
     Inputs without a video stream (audio-only files such as wav/mp3) produce an
     audio-only output: the video map is optional.
 
-    The translated track is added as the final audio stream (AAC, tagged with its
-    language) and marked as the sole default (primary) track. Every original audio
-    track is kept as-is (stream copy) but marked non-default, so players pick the
-    translated track first. Video streams are copied, not re-encoded.
+    The translated track is added as the FIRST audio stream (AAC, tagged with its
+    language) and marked as the sole default track. Every original audio track is
+    kept as-is (stream copy) but marked non-default. Both matter: a default flag
+    alone is not enough, since many players pick the first audio stream and
+    ignore FlagDefault, which made the original track play despite the flag.
+    Video streams are copied, not re-encoded.
 
     If subtitle_path is provided, the subtitle file is embedded as a soft subtitle track.
 
@@ -130,34 +132,38 @@ def step_mux(input_path: Path, translated_wav: Path, output_path: Path, temp_dir
         "-map", "0:v?",
     ]
     
-    # Map all original audio tracks (copy as-is, non-default, with language tag)
+    # Map translated audio track first (re-encode to AAC, marked as default):
+    # the translated audio is the second input (index 1). It must be output
+    # audio stream 0, not just flagged default - players that pick the first
+    # audio stream and ignore FlagDefault would otherwise play the original.
+    cmd += [
+        "-map", "1:a",
+        "-c:a:0", "aac",
+        "-b:a:0", DEFAULT_AAC_BITRATE,
+        "-metadata:s:a:0", f"language={tgt_iso}",
+        "-disposition:a:0", "default",
+    ]
+
+    # Map all original audio tracks (copy as-is, non-default, with language
+    # tag); output audio indices are shifted by one for the translated track.
     for i in range(n_audio):
+        out_idx = i + 1
         cmd += [
             "-map", "0:a:%d" % i,
-            "-c:a:%d" % i, "copy",
-            "-metadata:s:a:%d" % i, "language=%s" % orig_iso,
-            "-disposition:a:%d" % i, "-default",
+            "-c:a:%d" % out_idx, "copy",
+            "-metadata:s:a:%d" % out_idx, "language=%s" % orig_iso,
+            "-disposition:a:%d" % out_idx, "-default",
         ]
-    
+
     # Map subtitle stream if present
-    subtitle_input_idx = 2 if has_subtitle else None
     if has_subtitle:
         cmd += [
             "-map", "2:0",  # subtitle stream from third input (index 2)
             "-c:s", "srt",
             "-metadata:s:s:0", f"language={tgt_iso}",
         ]
-    
-    # Map translated audio track (re-encode to AAC, marked as default)
-    # The translated audio is the second input (index 1)
-    cmd += [
-        "-map", "1:a",
-        "-c:a:%d" % n_audio, "aac",
-        "-b:a:%d" % n_audio, DEFAULT_AAC_BITRATE,
-        "-metadata:s:a:%d" % n_audio, f"language={tgt_iso}",
-        "-disposition:a:%d" % n_audio, "default",
-        str(temp_output),
-    ]
+
+    cmd += [str(temp_output)]
 
     run_cmd(cmd, verbose)
     # Atomically move the muxed file into place (the input itself when in-place).
