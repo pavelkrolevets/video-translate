@@ -921,19 +921,24 @@ _RE_BATCH_DONE = re.compile(r"Batch finished:")
 
 
 class _PipelineProgress:
-    """Derives a coarse (percent, detail) from the pipeline's log lines.
+    """Derives overall + within-stage progress from the pipeline's log lines.
 
     Stage markers move the bar between stage bands; per-unit lines (translation
-    windows, per-chunk translation/review, TTS synthesis, QA chunks) fill the
-    current stage's band. The percent never moves backwards - sub-phase restarts
-    (e.g. a second QA round) keep their high-water mark, and the detail string
-    says what is actually happening now.
+    windows, per-chunk translation/review, TTS synthesis, QA chunks) and named
+    sub-steps (separation, brief/glossary, track QA, final verification,
+    muxing) fill the current stage's band. The percent never moves backwards -
+    sub-phase restarts (e.g. a second QA round) keep their high-water mark,
+    and the detail/step strings say what is actually happening now.
+
+    snapshot() carries both views the UI renders: `percent` (whole run) and
+    `stage_percent`/`step` (progress and current sub-step within the stage).
     """
 
     def __init__(self) -> None:
         self._stage = 0
         self._frac = 0.0          # progress within the current stage, 0..1
         self._detail = ""
+        self._step = ""           # current sub-step within the stage
         self._percent = 0.0
         self._windows_total = 0
         self._batch = None        # (index, total, name) in --folder batch mode
@@ -943,6 +948,8 @@ class _PipelineProgress:
         percent = min(100.0, max(0.0, self._percent))
         snap = {"stage": self._stage, "label": label,
                 "percent": round(percent, 1),
+                "stage_percent": round(min(100.0, max(0.0, self._frac * 100.0)), 1),
+                "step": self._step,
                 "detail": self._detail}
         if self._batch:
             i, total, name = self._batch
@@ -959,7 +966,9 @@ class _PipelineProgress:
 
         if text == "Done.":
             self._percent = 100.0
+            self._frac = 1.0
             self._detail = "done"
+            self._step = "done"
             return
 
         m = _RE_BATCH.search(text)
@@ -970,13 +979,16 @@ class _PipelineProgress:
             self._stage = 0
             self._frac = 0.0
             self._detail = ""
+            self._step = ""
             self._percent = 0.0
             return
 
         if _RE_BATCH_DONE.search(text):
             self._batch = None
             self._percent = 100.0
+            self._frac = 1.0
             self._detail = "batch finished"
+            self._step = "batch finished"
             return
 
         m = _RE_STAGE.search(text)
@@ -986,6 +998,7 @@ class _PipelineProgress:
                 self._stage = stage
                 self._frac = 0.0
                 self._detail = ""
+                self._step = ""
                 self._recompute()
             return
 
@@ -999,10 +1012,24 @@ class _PipelineProgress:
             self._feed_stage4(text)
 
     # -- internals ---------------------------------------------------------
-    def _set_sub(self, frac: float, detail: str) -> None:
+    def _set_sub(self, frac: float, detail: str, step: str | None = None) -> None:
         self._frac = max(self._frac, min(1.0, max(0.0, frac)))
         self._detail = detail
+        self._step = step if step is not None else detail
         self._recompute()
+
+    def _note(self, detail: str, step: str | None = None, frac: float | None = None) -> None:
+        """Record a named sub-step; advance the stage fraction only if given.
+
+        Named steps without a countable unit (brief, glossary, a QA round)
+        still move the sub-bar via `frac` so it does not sit still during a
+        long model call; without `frac` only the step/detail change.
+        """
+        if frac is not None:
+            self._set_sub(frac, detail, step)
+        else:
+            self._detail = detail
+            self._step = step if step is not None else detail
 
     def _recompute(self) -> None:
         _, weight = _PIPELINE_STAGES.get(self._stage, ("", 0.0))
@@ -1010,20 +1037,28 @@ class _PipelineProgress:
                             _STAGE_BASE.get(self._stage, 0.0) + weight * self._frac)
 
     def _feed_stage1(self, text: str) -> None:
-        # No per-unit progress is logged here; known milestones keep the bar
-        # moving through separation + ASR instead of sitting at 0%.
+        # No per-unit progress is logged here; named sub-steps keep the bar
+        # moving through extraction, separation, diarization and ASR instead
+        # of sitting at 0% while a model loads or generates.
         if "Separating vocals" in text:
             self._set_sub(0.25, "separating vocals")
+        elif "Performing speaker diarization" in text:
+            self._set_sub(0.35, "diarizing speakers")
+        elif "ASR model on" in text:
+            self._set_sub(0.5, "loading ASR model")
         elif "Transcribing audio" in text:
             self._set_sub(0.6, "transcribing")
         elif "Aligned " in text and "token(s)" in text:
             self._set_sub(0.9, "aligning words")
+        elif "Freeing ASR model" in text:
+            self._set_sub(0.95, "freeing ASR model")
 
     def _feed_stage2(self, text: str) -> None:
         m = _RE_WINDOWS_PLAN.search(text)
         if m:
             self._windows_total = int(m.group(1))
-            self._detail = f"{self._windows_total} context window(s)"
+            self._note(f"{self._windows_total} context window(s)",
+                       step="translating windows", frac=0.15)
             return
         m = _RE_WINDOW.search(text)
         if m and self._windows_total:
@@ -1044,22 +1079,34 @@ class _PipelineProgress:
             return
         m = _RE_SPLIT_UNITS.search(text)
         if m:
-            self._detail = f"{m.group(1)} dubbing unit(s)"
+            self._note(f"{m.group(1)} dubbing unit(s)", step="chunking")
             return
-        if "Building terminology glossary" in text:
-            self._detail = "building glossary"
-        elif "Building context brief" in text:
-            self._detail = "building context brief"
+        if "Building context brief" in text:
+            self._note("building context brief", frac=0.05)
+        elif "Building terminology glossary" in text:
+            self._note("building glossary", frac=0.12)
+        elif "Translation model on" in text:
+            self._note("loading translation model", frac=0.02)
         elif "alignment:" in text:
-            self._detail = "slot alignment"
+            self._note("slot alignment", frac=0.6)
+        elif "[terminology]" in text:
+            self._note("checking terminology", frac=1.0)
 
     def _feed_stage3(self, text: str) -> None:
         m = _RE_QA_ROUND.search(text)
         if m:
-            self._detail = f"speech QA round {m.group(1)}/{m.group(2)}"
+            # A new round restarts the verification sub-step, but _set_sub
+            # keeps the stage high-water mark so the bar never moves back.
+            self._note(f"speech QA round {m.group(1)}/{m.group(2)}", frac=0.45)
             return
         if text.startswith("Synthesizing ") and "chunk(s)" in text:
-            self._detail = "synthesizing"
+            self._note("synthesizing", frac=0.05)
+            return
+        if "transcribing " in text and "unit(s) back" in text:
+            self._note("verifying", frac=0.5)
+            return
+        if text.startswith("Speech QA:"):
+            self._note("speech QA", frac=1.0)
             return
         m = _RE_TTS_CHUNK.search(text)
         if m:
@@ -1074,17 +1121,34 @@ class _PipelineProgress:
             self._set_sub(0.45 + 0.55 * i / total, f"verifying {i}/{total}")
 
     def _feed_stage4(self, text: str) -> None:
+        # Sub-steps share the band: placement/mix first, track QA 0..0.6,
+        # final-track verification, loudness, then muxing.
+        if "assembling " in text and "chunk(s)" in text:
+            self._note("assembling", frac=0.05)
+            return
+        if "placed " in text and "unit(s)" in text:
+            self._note("placing units", frac=0.1)
+            return
+        if "mixed the dub over" in text:
+            self._note("mixing", frac=0.2)
+            return
         m = _RE_QA_ROUND.search(text)
         if m:
-            self._detail = f"track QA round {m.group(1)}/{m.group(2)}"
+            self._note(f"track QA round {m.group(1)}/{m.group(2)}", frac=0.25)
             return
         m = _RE_QA_CHUNK.search(text)
         if m:
             i, total = int(m.group(1)), int(m.group(2))
-            self._set_sub(i / total, f"track QA {i}/{total}")
+            self._set_sub(0.6 * i / total, f"track QA {i}/{total}")
             return
         if "Final-track verification" in text:
-            self._detail = "verifying final track"
+            self._note("verifying final track", frac=0.65)
+        elif "Normalizing loudness" in text:
+            self._note("normalizing loudness", frac=0.75)
+        elif "Muxing translated audio track" in text:
+            self._note("muxing", frac=0.85)
+        elif text.startswith("Wrote output"):
+            self._note("muxed", frac=0.95)
 
 
 def _terminate_job_process(proc) -> None:

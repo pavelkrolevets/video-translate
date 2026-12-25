@@ -91,9 +91,9 @@ FULL_CONTEXT_LOG = [
     ("Transcribing audio (Qwen3-ASR + forced aligner) ...", 1, 18.0, "transcribing"),
     ("  Aligned 42 token(s)", 1, 27.0, "aligning words"),
     ("Stage 2: Chunking and translating ...", 2, 30.0, ""),
-    ("Building terminology glossary...", 2, 30.0, "building glossary"),
-    ("Building context brief...", 2, 30.0, "building context brief"),
-    ("  translating 6 chunk(s) in 2 context window(s) ...", 2, 30.0, "2 context window(s)"),
+    ("Building terminology glossary...", 2, 33.0, "building glossary"),
+    ("Building context brief...", 2, 33.0, "building context brief"),
+    ("  translating 6 chunk(s) in 2 context window(s) ...", 2, 33.8, "2 context window(s)"),
     ("  window [1/2] [1-3] (3 segment(s), 120 chars) ...", 2, 37.5, "window 1/2"),
     ("  window [2/2] [4-6] (3 segment(s), 110 chars) ...", 2, 45.0, "window 2/2"),
     ("  [1/6] passes QA (embedding 0.91): skipping review", 2, 46.7, "review 1/6"),
@@ -101,16 +101,19 @@ FULL_CONTEXT_LOG = [
     ("  [6/6] QA check (back-translation)...", 2, 55.0, "review 6/6"),
     ("Split into 6 dubbing unit(s)", 2, 55.0, "6 dubbing unit(s)"),
     ("Stage 3: Synthesizing translated speech ...", 3, 55.0, ""),
-    ("Synthesizing 6 chunk(s) (tempo-match, Qwen3-TTS, custom voice) ...", 3, 55.0, "synthesizing"),
+    ("Synthesizing 6 chunk(s) (tempo-match, Qwen3-TTS, custom voice) ...", 3, 56.8, "synthesizing"),
     ("  [1/6] synthesizing (unit 0, 4.2s) ...", 3, 57.6, "synthesizing 1/6"),
     ("  [6/6] synthesizing (unit 5, 3.1s) ...", 3, 70.8, "synthesizing 6/6"),
     ("Speech QA round 1/2: ...", 3, 70.8, "speech QA round 1/2"),
     ("  [chunk 1/6] transcribing ...", 3, 74.0, "verifying 1/6"),
     ("  [chunk 6/6] round-trip similarity: 0.87", 3, 90.0, "verifying 6/6"),
     ("Stage 4: Assembling final track ...", 4, 90.0, ""),
-    ("Track QA round 1/1: ...", 4, 90.0, "track QA round 1/1"),
-    ("  [chunk 1/2] transcribing ...", 4, 95.0, "track QA 1/2"),
-    ("Final-track verification: ...", 4, 95.0, "verifying final track"),
+    ("  assembling 6 chunk(s) (tempo-match) ...", 4, 90.5, "assembling"),
+    ("  placed 6 unit(s): 0 sped up ...", 4, 91.0, "placing units"),
+    ("Track QA round 1/1: ...", 4, 92.5, "track QA round 1/1"),
+    ("  [chunk 1/2] transcribing ...", 4, 93.0, "track QA 1/2"),
+    ("Final-track verification: ...", 4, 96.5, "verifying final track"),
+    ("Muxing translated audio track into MKV (1 original audio track(s)) ...", 4, 98.5, "muxing"),
     ("Done.", 4, 100.0, "done"),
 ]
 
@@ -128,6 +131,47 @@ def test_full_context_log() -> None:
               str(s))
     check("percent never decreases across the run",
           all(b >= a for a, b in zip(percents, percents[1:])), str(percents))
+
+
+def test_stage_percent_and_step() -> None:
+    print("within-stage progress (stage_percent / step):")
+    p = app._PipelineProgress()
+    s = p.snapshot()
+    check("initial stage_percent is 0 and step empty",
+          s["stage_percent"] == 0.0 and s["step"] == "", str(s))
+    p.feed("Stage 1: Extracting audio and transcribing ...")
+    p.feed("Separating vocals using Demucs (mdx_extra)...")
+    s = p.snapshot()
+    check("separation -> stage_percent 25, step 'separating vocals'",
+          near(s["stage_percent"], 25.0) and s["step"] == "separating vocals", str(s))
+    p.feed("Performing speaker diarization (diarizen) in the background ...")
+    s = p.snapshot()
+    check("diarization -> stage_percent 35, step 'diarizing speakers'",
+          near(s["stage_percent"], 35.0) and s["step"] == "diarizing speakers", str(s))
+    p.feed("Stage 2: Chunking and translating ...")
+    p.feed("Building context brief from source text...")
+    s = p.snapshot()
+    check("stage change resets stage_percent; brief -> 5, step set",
+          near(s["stage_percent"], 5.0) and s["step"] == "building context brief", str(s))
+    p.feed("  translating 6 chunk(s) in 2 context window(s) ...")
+    p.feed("  window [1/2] [1-3] (3 segment(s), 120 chars) ...")
+    s = p.snapshot()
+    check("window 1/2 -> stage_percent 30, step 'window 1/2'",
+          near(s["stage_percent"], 30.0) and s["step"] == "window 1/2", str(s))
+    p.feed("Stage 3: Synthesizing translated speech ...")
+    p.feed("Speech QA round 1/2: synthesizing + verifying 6 unit(s) ...")
+    s = p.snapshot()
+    check("speech QA round -> stage_percent 45, step 'speech QA round 1/2'",
+          near(s["stage_percent"], 45.0) and s["step"] == "speech QA round 1/2", str(s))
+    p.feed("Stage 4: Assembling final track ...")
+    p.feed("Muxing translated audio track into MKV (1 original audio track(s)) ...")
+    s = p.snapshot()
+    check("muxing -> stage_percent 85, step 'muxing'",
+          near(s["stage_percent"], 85.0) and s["step"] == "muxing", str(s))
+    p.feed("Done.")
+    s = p.snapshot()
+    check("done -> stage_percent 100, step 'done'",
+          near(s["stage_percent"], 100.0) and s["step"] == "done", str(s))
 
 
 def test_legacy_per_chunk_log() -> None:
@@ -225,7 +269,11 @@ def test_index_serves_progress_bar() -> None:
     html = r.get_data(as_text=True)
     for marker in ['id="job-progress"', 'id="job-progress-bar"',
                    'id="job-progress-text"', 'id="job-progress-detail"',
-                   'function renderProgress', 'id="job-progress-time"',
+                   'id="job-progress-sub"', 'id="job-progress-stage-bar"',
+                   'id="job-progress-stage-text"', 'id="job-progress-stage-detail"',
+                   'function renderProgress', 'function renderStageProgress',
+                   'renderStageProgress(prog)', 'prog.stage_percent',
+                   'id="job-progress-time"',
                    'id="job-progress-elapsed"', 'id="job-progress-eta"',
                    'function renderRunTime', 'renderRunTime(data)',
                    'function formatDuration',
@@ -243,6 +291,7 @@ def main() -> int:
     test_initial_state()
     test_stage_bands()
     test_stage1_milestones()
+    test_stage_percent_and_step()
     test_full_context_log()
     test_legacy_per_chunk_log()
     test_percent_is_monotonic_across_qa_rounds()

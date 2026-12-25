@@ -172,6 +172,10 @@
   .status-title { font-size: 14px; font-weight: 600; }
   .job-progress { padding: 12px 15px 6px; background: rgba(255, 255, 255, .03); }
   .job-progress .modal-progress-row { margin-top: 6px; }
+  .job-progress-sub .modal-progress-track { height: 6px; margin-top: 8px; }
+  #job-progress-stage-bar { background: var(--accent-2); animation: none; }
+  #job-progress-stage-text { color: var(--muted); }
+  #job-progress-stage-detail { color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #job-progress-detail { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #job-progress-time { color: var(--muted); }
   .folder-meta {
@@ -617,6 +621,15 @@
         <div class="modal-progress-row">
           <span id="job-progress-text">0%</span>
           <span id="job-progress-detail"></span>
+        </div>
+        <div class="job-progress-sub" id="job-progress-sub" style="display:none">
+          <div class="modal-progress-track">
+            <div class="modal-progress-bar" id="job-progress-stage-bar"></div>
+          </div>
+          <div class="modal-progress-row">
+            <span id="job-progress-stage-text"></span>
+            <span id="job-progress-stage-detail"></span>
+          </div>
         </div>
         <div class="modal-progress-row" id="job-progress-time" style="display:none">
           <span id="job-progress-elapsed"></span>
@@ -1911,7 +1924,7 @@
 
   function renderProgress(prog) {
     const wrap = document.getElementById('job-progress');
-    if (!prog) { wrap.style.display = 'none'; renderStages(0); return; }
+    if (!prog) { wrap.style.display = 'none'; renderStages(0); renderStageProgress(null); return; }
     wrap.style.display = 'block';
     renderStages(prog.stage || 0);
     const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
@@ -1926,6 +1939,28 @@
       : (prog.detail || '');
     detail.textContent = detailText;
     detail.title = detailText;
+    renderStageProgress(prog);
+  }
+
+  // Within-stage sub-bar under the overall bar: stage_percent + current
+  // sub-step (e.g. "Translating · 42% · window 2/3"). Hidden between stages
+  // (stage 0) and when the payload has no stage, e.g. the forced 100% done.
+  function renderStageProgress(prog) {
+    const sub = document.getElementById('job-progress-sub');
+    if (!sub) return;
+    if (!prog || !prog.stage || typeof prog.stage_percent !== 'number') {
+      sub.style.display = 'none';
+      return;
+    }
+    sub.style.display = 'block';
+    const stagePct = Math.max(0, Math.min(100, prog.stage_percent));
+    document.getElementById('job-progress-stage-bar').style.width = stagePct + '%';
+    document.getElementById('job-progress-stage-text').textContent =
+      (prog.label ? prog.label + ' · ' : '') + Math.round(stagePct) + '%';
+    const step = prog.step || prog.detail || '';
+    const stepEl = document.getElementById('job-progress-stage-detail');
+    stepEl.textContent = step;
+    stepEl.title = step;
   }
 
   // Elapsed / ETA line under the bar. elapsed is the job's wall-clock time
