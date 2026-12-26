@@ -46,12 +46,17 @@ def test_markup_markers() -> None:
                    'id="job-files-count"',
                    'id="open-folder-btn"', 'id="copy-log-btn"', 'id="log-latest"',
                    'id="job-stages"', 'class="stage-chip"',
-                   'role="status"', 'aria-live="polite"',
+                   'id="announce"', 'aria-live="polite"',
+                   'role="progressbar"', 'aria-valuenow',
                    'aria-expanded', 'aria-modal="true"', 'role="dialog"',
                    'prefers-reduced-motion', 'rel="icon"',
                    'vdub.activeJob', 'vdub.settings.v1',
-                   'restoreActiveJob', 'renderFileChecklist', 'renderStages',
-                   'refreshChecklist', 'Sure? Click again', '<main'):
+                   'restoreActiveJob', 'attachJob', 'renderFileChecklist', 'renderStages',
+                   'refreshChecklist', 'Sure? Click again', '<main',
+                   'function pollUntil', 'function renderLines', 'function openModal',
+                   'function refreshModelsStatus', 'function renderRecentJobs',
+                   'id="source-hint"', 'id="translate-warning"', 'id="recent-runs"',
+                   'MAX_UPLOAD_BYTES', 'safe center', 'flex-wrap: wrap'):
         check(f"page contains {marker}", marker in html)
     check("cleanup no longer uses window.confirm", "window.confirm" not in html)
 
@@ -59,8 +64,14 @@ def test_markup_markers() -> None:
 def test_keyboard_and_a11y_wiring() -> None:
     print("keyboard + a11y wiring:")
     html = page_html()
-    check("Esc closes the open modal", "'Escape'" in html
-          and "closeDownloadModal()" in html and "closeVerifyModal()" in html)
+    check("Esc closes the open modal", "'Escape'" in html and "closeModal(openModalEl)" in html)
+    check("Tab is trapped inside an open modal", "e.key === 'Tab'" in html)
+    check("no inline event handlers remain", 'onclick=' not in html and 'oninput=' not in html)
+    check("dead Demucs/diarization fields are gone",
+          'id="demucs_model"' not in html and 'id="diarize_model"' not in html
+          and 'form.append(\'demucs_model\'' not in html)
+    check("model change re-enables via updateTranslateBtn",
+          "updateTranslateBtn();\n        updateSelectedModelActions();" in html)
     check("Cmd/Ctrl+Enter submits the run", "submitRun(false)" in html
           and "(e.metaKey || e.ctrlKey)" in html)
     check("advanced header is a labelled button",
@@ -127,10 +138,36 @@ def test_open_folder_route() -> None:
         app.subprocess.Popen = old_popen
 
 
+def test_cleanup_skips_active_jobs() -> None:
+    print("/cleanup skips active job dirs:")
+    client = app.app.test_client()
+    with tempfile.TemporaryDirectory() as td:
+        import shutil
+        from pathlib import Path as _P
+        import tempfile as _tf
+        # Build a temp dir named like a UI job dir inside the system temp root.
+        active = _P(_tf.mkdtemp(prefix="qwen3_ui_active_"))
+        try:
+            with app._JOB_LOCK:
+                app.JOBS["activejob"] = {"status": "running", "job_dir": str(active)}
+            resp = client.post("/cleanup")
+            check("cleanup succeeds", resp.status_code == 200, str(resp.status_code))
+            check("running job's dir survives cleanup", active.exists(), str(active))
+            with app._JOB_LOCK:
+                app.JOBS["activejob"]["status"] = "done"
+            resp = client.post("/cleanup")
+            check("finished job's dir is cleaned", not active.exists())
+            with app._JOB_LOCK:
+                app.JOBS.pop("activejob", None)
+        finally:
+            shutil.rmtree(active, ignore_errors=True)
+
+
 def main() -> int:
     test_markup_markers()
     test_keyboard_and_a11y_wiring()
     test_open_folder_route()
+    test_cleanup_skips_active_jobs()
     print()
     if FAILURES:
         print(f"{len(FAILURES)} check(s) FAILED: {FAILURES}")

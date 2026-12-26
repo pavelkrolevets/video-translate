@@ -224,7 +224,7 @@ def test_batch_progress() -> None:
     p.feed("[batch 1/2] a.mkv")
     s = p.snapshot()
     check("batch marker captured",
-          s.get("batch") == {"index": 1, "total": 2, "name": "a.mkv"}, str(s))
+          s.get("batch") == {"index": 1, "total": 2, "name": "a.mkv", "done": False}, str(s))
     percents.append(s["percent"])
     p.feed("Stage 4: Assembling final track ...")
     s = p.snapshot()
@@ -237,7 +237,7 @@ def test_batch_progress() -> None:
     p.feed("[batch 2/2] b.mkv")
     s = p.snapshot()
     check("batch marker advances",
-          s.get("batch") == {"index": 2, "total": 2, "name": "b.mkv"}, str(s))
+          s.get("batch") == {"index": 2, "total": 2, "name": "b.mkv", "done": False}, str(s))
     check("per-file state restarts at the previous file's mark (50%)",
           near(s["percent"], 50.0), str(s))
     percents.append(s["percent"])
@@ -259,7 +259,120 @@ def test_batch_progress() -> None:
           all(b >= a for a, b in zip(percents, percents[1:])), str(percents))
 
 
+def test_batch_file_failed() -> None:
+    print("batch file-failed marker:")
+    p = app._PipelineProgress()
+    p.feed("[batch 1/2] a.mkv")
+    p.feed("[batch failed 1/2] a.mkv")
+    s = p.snapshot()
+    check("batch-failed records the file and sits at 1/2",
+          s.get("failures") == ["a.mkv"] and near(s["percent"], 50.0), str(s))
+    p.feed("[batch 2/2] b.mkv")
+    p.feed("[batch done 2/2] b.mkv")
+    s = p.snapshot()
+    check("failures survive to the end of the batch",
+          s.get("failures") == ["a.mkv"] and near(s["percent"], 100.0), str(s))
+    p.feed("[batch failed 2/2] b.mkv")
+    s = p.snapshot()
+    check("duplicate failure is not double-counted",
+          s.get("failures") == ["a.mkv", "b.mkv"], str(s))
+
+
+def test_batch_file_done() -> None:
+    print("batch file-done marker:")
+    p = app._PipelineProgress()
+    p.feed("[batch 2/3] b.mkv")  # a.mkv already translated before this run
+    s = p.snapshot()
+    check("first file of a partial run starts at its global mark (33.3%)",
+          near(s["percent"], 33.3) and s["batch"]["done"] is False, str(s))
+    p.feed("[batch done 2/3] b.mkv")
+    s = p.snapshot()
+    check("batch-done flags the file done at 2/3",
+          s.get("batch") == {"index": 2, "total": 3, "name": "b.mkv", "done": True}
+          and near(s["percent"], 66.7), str(s))
+    p.feed("[batch 3/3] c.mkv")
+    s = p.snapshot()
+    check("next [batch] clears the done flag",
+          s.get("batch", {}).get("done") is False and near(s["percent"], 66.7), str(s))
+
+
 # -- UI ----------------------------------------------------------------------
+
+def test_speed_flags_argv() -> None:
+    print("speed-flag argv (--no-qa / --no-separate-vocals / --no-diarize):")
+    captured: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, argv, **kwargs):
+            captured.append(argv)
+            self.stdout = None  # _run_translation bails right after recording argv
+
+    old_popen = app.subprocess.Popen
+    app.subprocess.Popen = _FakePopen
+    try:
+        # _run_translation acquires _JOB_LOCK itself, so only the JOBS
+        # setup/cleanup happen under the lock - never the calls.
+        with app._JOB_LOCK:
+            app.JOBS["flags"] = {"status": "queued", "log": [], "last_line": "",
+                                 "progress": {}, "created_at": 0.0,
+                                 "input_path": None, "output_path": None,
+                                 "job_dir": None, "folder": "/tmp/folder",
+                                 "stop_requested": False, "proc": None,
+                                 "error": None, "argv": []}
+        app._run_translation("flags", None, None, "Uncle_Fu", "Russian", None,
+                             True, 30.0, True, False, None, True, None,
+                             "/tmp/folder", False, True)
+        argv = captured[-1]
+        check("no_qa -> --no-qa", "--no-qa" in argv, " ".join(argv))
+        check("no_diarize -> --no-diarize", "--no-diarize" in argv, " ".join(argv))
+        check("no_separate_vocals -> --no-separate-vocals",
+              "--no-separate-vocals" in argv, " ".join(argv))
+        app._run_translation("flags", None, None, "Uncle_Fu", "Russian", None,
+                             True, 30.0, False, False, None, False, None,
+                             "/tmp/folder", False, False)
+        argv = captured[-1]
+        check("defaults add no speed flags",
+              "--no-qa" not in argv and "--no-diarize" not in argv
+              and "--no-separate-vocals" not in argv, " ".join(argv))
+        with app._JOB_LOCK:
+            app.JOBS.pop("flags", None)
+    finally:
+        app.subprocess.Popen = old_popen
+
+
+def test_local_file_argv() -> None:
+    print("local-file argv (no --output: result lands next to the source):")
+    captured: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, argv, **kwargs):
+            captured.append(argv)
+            self.stdout = None
+
+    old_popen = app.subprocess.Popen
+    app.subprocess.Popen = _FakePopen
+    try:
+        with app._JOB_LOCK:
+            app.JOBS["local"] = {"status": "queued", "log": [], "last_line": "",
+                                 "progress": {}, "created_at": 0.0,
+                                 "input_path": "/videos/clip.mkv",
+                                 "output_path": "/videos/clip.translated.mkv",
+                                 "job_dir": None, "folder": None,
+                                 "local_file": "/videos/clip.mkv",
+                                 "stop_requested": False, "proc": None,
+                                 "error": None, "argv": []}
+        app._run_translation("local", Path("/videos/clip.mkv"),
+                             Path("/videos/clip.translated.mkv"),
+                             "Uncle_Fu", "Russian", None, True, 30.0,
+                             False, False, None, False, None, None, False, False, True)
+        argv = captured[-1]
+        check("local file passed as the input", "/videos/clip.mkv" in argv, " ".join(argv))
+        check("no --output for a local file", "--output" not in argv, " ".join(argv))
+        with app._JOB_LOCK:
+            app.JOBS.pop("local", None)
+    finally:
+        app.subprocess.Popen = old_popen
+
 
 def test_index_serves_progress_bar() -> None:
     print("status page markup:")
@@ -280,9 +393,34 @@ def test_index_serves_progress_bar() -> None:
                    'id="ui-tooltip"', 'function initTooltips']:
         check(f"page contains {marker}", marker in html)
     check("poll() feeds renderProgress from /status", "renderProgress(data.status" in html)
+    for marker in ['id="no_qa"', 'id="no_separate_vocals"', 'id="no_diarize"',
+                   "form.append('no_separate_vocals'",
+                   "form.append('no_diarize'"]:
+        check(f"page has speed flag {marker}", marker in html)
+    # Regression: toggleAdvanced must flip to the opposite state. Using
+    # `!== 'none'` re-applied the current state, so clicks never opened it.
+    check("toggleAdvanced flips to the opposite display state",
+          "content.style.display === 'none'" in html)
     check("done branch forces 100%", "renderProgress({ percent: 100" in html)
     check("new job resets the bar", "renderProgress(null)" in html)
     check("renderProgress shows the batch file line", "prog.batch" in html)
+    for marker in ['id="pick-file-btn"', "'/pick-file'", "form.append('local_file'",
+                   "data.local_file", "saved next to the original"]:
+        check(f"page has local-file pick {marker}", marker in html)
+    # One pick control for the file tile: the old Choose…/Browse-on-disk
+    # pair must not come back.
+    check("file tile has a single Browse… button",
+          html.count('id="pick-file-btn"') == 1 and 'Browse…</button>' in html)
+    check("no duplicate Choose… control", 'Choose…' not in html
+          and 'Browse on disk' not in html)
+    check("native-picker failure falls back to the browser upload",
+          'res.status === 500' in html and 'fileInput.click()' in html)
+    for marker in ['function pollUntil', 'function renderLines',
+                   'function renderProgressBar', 'role="progressbar"',
+                   'id="announce"', 'function refreshModelsStatus',
+                   'started_elapsed', 'waiting for GPU',
+                   'batch.done ? \'✓\'']:
+        check(f"page has improvement {marker}", marker in html)
     check("tooltips are attached to data-tip elements",
           html.count('data-tip="') >= 12, str(html.count('data-tip="')))
 
@@ -297,6 +435,10 @@ def main() -> int:
     test_percent_is_monotonic_across_qa_rounds()
     test_unrecognised_lines_are_ignored()
     test_batch_progress()
+    test_batch_file_failed()
+    test_batch_file_done()
+    test_speed_flags_argv()
+    test_local_file_argv()
     test_index_serves_progress_bar()
     print()
     if FAILURES:

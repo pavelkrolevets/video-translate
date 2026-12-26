@@ -200,7 +200,10 @@ def test_ui_folder_route() -> None:
         old_runner = app._run_translation
 
         def stub_runner(job_id, input_path, output_path, *rest):
-            captured.append((str(job_id), input_path, output_path, rest[-2], rest[-1]))
+            # rest: speaker, language, translate_model, embed_subtitles,
+            # original_volume, no_qa, no_phrase_level, demucs_model,
+            # no_diarize, source_language, folder, resume, ...
+            captured.append((str(job_id), input_path, output_path, rest[10], rest[11]))
             done.set()
 
         app._run_translation = stub_runner
@@ -352,7 +355,7 @@ def test_ui_folder_plumbing() -> None:
 
     params = list(inspect.signature(app._run_translation).parameters)
     check("_run_translation takes folder before resume",
-          params[-2:] == ["folder", "resume"], str(params))
+          params.index("folder") < params.index("resume"), str(params))
 
     captured: list[list[str]] = []
 

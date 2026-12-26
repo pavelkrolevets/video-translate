@@ -30,8 +30,12 @@
       radial-gradient(1000px 700px at 12% -12%, rgba(91, 140, 255, .11), transparent 60%),
       radial-gradient(900px 650px at 108% 12%, rgba(123, 224, 163, .05), transparent 55%),
       var(--bg);
-    color: var(--text); min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    color: var(--text); min-height: 100vh; display: flex; align-items: safe center; justify-content: center;
     padding: 24px; -webkit-font-smoothing: antialiased;
+  }
+  .visually-hidden {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); white-space: nowrap;
   }
   .card {
     width: 100%; max-width: 680px; background: linear-gradient(180deg, var(--panel) 0%, #11141b 100%);
@@ -60,14 +64,17 @@
     background: rgba(255, 255, 255, .015);
     transition: border-color .2s, background .2s;
   }
-  .tile-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+  .tile-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; font-weight: 600; }
+  .source-hint { margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .source-hint:empty { display: none; }
+  .translate-warning { margin-top: 8px; font-size: 12px; color: var(--warn); }
   .tile-head .spacer { flex: 1; }
   .tile-value {
     font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, monospace;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  label.tile { cursor: pointer; }
-  label.tile:hover { border-color: var(--accent); background: rgba(91, 140, 255, .06); }
+  label.tile, #file-btn { cursor: pointer; }
+  label.tile:hover, #file-btn:hover { border-color: var(--accent); background: rgba(91, 140, 255, .06); }
   .tile.has-file { border-style: solid; border-color: var(--accent-2); background: rgba(123, 224, 163, .07); }
   .tile.has-file .tile-value { color: var(--accent-2); }
   .tile-cta {
@@ -348,6 +355,17 @@
   .job-file-row { color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .job-file-row.done { color: var(--accent-2); }
   .job-file-row.current { color: var(--text); }
+  .job-file-row.failed { color: var(--danger); }
+
+  /* --- recent runs --- */
+  .recent-runs { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .recent-runs:empty { display: none; }
+  .recent-runs-label { font-size: 11px; font-weight: 700; color: var(--faint); text-transform: uppercase; letter-spacing: .07em; }
+  .recent-run { padding: 5px 10px; font-size: 12px; font-family: ui-monospace, Menlo, monospace; border: 1px solid var(--border); border-radius: 999px; background: var(--panel-2); color: var(--muted); cursor: pointer; }
+  .recent-run:hover { border-color: var(--accent); color: var(--text); }
+  .recent-run.done { color: var(--accent-2); }
+  .recent-run.error { color: var(--danger); }
+  .recent-run.stopped { color: var(--warn); }
 
   /* --- log follow pill --- */
   .log-wrap { position: relative; }
@@ -390,18 +408,19 @@
 
     <div class="section-label">Source</div>
     <div class="input-grid">
-      <label class="tile" id="file-btn" for="file"
-             data-tip="Upload a single video or audio file — or drag and drop one onto the card.">
-        <span class="tile-head">🎬 Video file<span class="spacer"></span><span class="tile-cta">Choose…</span></span>
+      <div class="tile" id="file-btn"
+           data-tip="Pick a single video or audio file from disk — or drag and drop one onto the card. The result is saved next to the original.">
+        <span class="tile-head">🎬 Video file<span class="spacer"></span><button id="pick-file-btn" class="tile-cta" type="button">Browse…</button></span>
         <span class="tile-value" id="file-name">no file selected</span>
-      </label>
+      </div>
       <div class="tile"
            data-tip="Pick a folder on this machine. Every media file inside is translated in one batch; results are saved next to the originals.">
         <span class="tile-head">📁 Video folder<span class="spacer"></span><button id="pick-folder-btn" class="tile-cta" type="button">Browse…</button></span>
         <span class="tile-value" id="folder-name">no folder selected</span>
       </div>
-      <input type="file" id="file" accept="video/*,.mkv,.mp4,.mov,.webm">
+      <input type="file" id="file" accept="video/*,audio/*,.mkv,.mp4,.mov,.avi,.webm,.ts,.mts,.m2ts,.wmv,.flv,.m4a,.mka,.wav,.mp3,.flac,.ogg,.oga,.opus,.wma,.aac,.mpg,.mpeg,.3gp">
     </div>
+    <div class="source-hint" id="source-hint"></div>
 
     <div class="folder-meta" id="folder-meta" style="display:none">
       <span class="folder-info" id="folder-info"
@@ -420,58 +439,7 @@
       <button id="download-models-btn" class="secondary-btn accent-warning" type="button" data-tip="Download the missing models into models/ (about 22 GB) with a live progress log." {% if models_present %}style="display:none"{% endif %}>⬇️ Download all models</button>
     </div>
 
-    <div class="field" style="display:none; margin-top: 12px;">
-      <label for="demucs_model">🎤 Vocal separation model</label>
-      <select id="demucs_model">
-        <option value="mdx_extra" selected>MDX Extra (default)</option>
-        <option value="htdemucs">Hybrid Transformer Demucs</option>
-        <option value="htdemucs_ft">Fine-tuned Hybrid Transformer</option>
-        <option value="htdemucs_6s">6-stem Hybrid Transformer</option>
-        <option value="mdx">MDX</option>
-      </select>
-      <div id="demucs-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
-        <span id="demucs-status-txt">Model: not downloaded</span>
-        <div id="demucs-hf-warning" class="hf-warning" style="display:none;"></div>
-      </div>
-      <div id="demucs-progress" style="display:none; margin-top: 8px;">
-        <div class="modal-progress-track">
-          <div class="modal-progress-bar" id="demucs-progress-bar"></div>
-        </div>
-        <div class="modal-progress-row">
-          <span id="demucs-progress-text">0%</span>
-          <span id="demucs-progress-speed"></span>
-        </div>
-        <div class="modal-size" id="demucs-progress-size"></div>
-        <div class="error-text" id="demucs-progress-error" style="display:none; margin-top: 6px;"></div>
-      </div>
-      <button id="download-demucs-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
-    </div>
 
-    <div class="field" style="display:none; margin-top: 12px;">
-      <label for="diarize_model">🗣️ Speaker diarization model</label>
-      <select id="diarize_model">
-        <option value="BUT-FIT/diarizen-wavlm-large-s80-md" selected>DiariZen WavLM Large (default)</option>
-        <option value="">Disabled (single-speaker output)</option>
-      </select>
-      <div id="diarize-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
-        <span id="diarize-status-txt">Model: not downloaded</span>
-        <div id="diarize-hf-warning" class="hf-warning" style="display:none;"></div>
-      </div>
-      <div id="diarize-progress" style="display:none; margin-top: 8px;">
-        <div class="modal-progress-track">
-          <div class="modal-progress-bar" id="diarize-progress-bar"></div>
-        </div>
-        <div class="modal-progress-row">
-          <span id="diarize-progress-text">0%</span>
-          <span id="diarize-progress-speed"></span>
-        </div>
-        <div class="modal-size" id="diarize-progress-size"></div>
-        <div class="error-text" id="diarize-progress-error" style="display:none; margin-top: 6px;"></div>
-      </div>
-      <button id="download-diarize-btn" class="secondary-btn accent-warning small" type="button" style="display:none; margin-top: 8px;">⬇ Download model</button>
-    </div>
-
-    <div class="section-label">Voice &amp; language</div>
     <div class="row">
       <div class="field">
         <label for="speaker">Speaker</label>
@@ -562,13 +530,12 @@
       <label for="original_volume"
              data-tip="How loudly the original audio is mixed under the translated voice (0–100%).">🎚️ Original volume — source audio mixed under the translation
         (<span id="original-volume-value">30</span>%)</label>
-      <input type="range" id="original_volume" min="0" max="100" step="1" value="30"
-             oninput="document.getElementById('original-volume-value').textContent = this.value">
+      <input type="range" id="original_volume" min="0" max="100" step="1" value="30">
     </div>
 
     <div class="advanced-section">
       <button class="advanced-header" id="advanced-header" type="button"
-              aria-expanded="false" aria-controls="advanced-content" onclick="toggleAdvanced()">
+              aria-expanded="false" aria-controls="advanced-content">
         <span class="advanced-title">⚙️ Advanced settings</span>
         <span class="advanced-toggle" id="advanced-toggle">▶</span>
       </button>
@@ -584,12 +551,23 @@
               <input type="checkbox" id="no_phrase_level"> Disable phrase-level synthesis
             </label>
           </div>
+          <div class="field">
+            <label data-tip="Skip Demucs vocal separation and transcribe the mixed audio directly — faster, but background music/noise may hurt transcription.">
+              <input type="checkbox" id="no_separate_vocals"> Skip vocal separation (faster)
+            </label>
+          </div>
+          <div class="field">
+            <label data-tip="Skip DiariZen speaker diarization — faster, and the output is single-speaker.">
+              <input type="checkbox" id="no_diarize"> Disable speaker diarization
+            </label>
+          </div>
         </div>
       </div>
     </div>
 
     <button id="translate-btn" disabled
             data-tip="Start the run: translate the picked file or folder and add the dubbed track alongside the original.">Translate</button>
+    <div class="translate-warning" id="translate-warning" style="display:none"></div>
 
     <div class="run-row" id="run-row" style="display:none">
       <button id="stop-btn" class="secondary-btn accent-warning" type="button" style="display:none"
@@ -598,7 +576,8 @@
               data-tip="Continue a stopped folder batch from its checkpoint, skipping files that are already done.">▶️ Resume</button>
     </div>
 
-    <div class="status" id="status" role="status" aria-live="polite">
+    <div class="visually-hidden" id="announce" aria-live="polite"></div>
+    <div class="status" id="status">
       <div class="status-head">
         <span class="dot" id="dot"></span>
         <span class="status-title" id="status-title">Queued</span>
@@ -615,7 +594,8 @@
           <span class="stage-chip" data-stage="3">Speech</span>
           <span class="stage-chip" data-stage="4">Mix</span>
         </div>
-        <div class="modal-progress-track">
+        <div class="modal-progress-track" role="progressbar" aria-label="Overall progress"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="job-progress-track">
           <div class="modal-progress-bar" id="job-progress-bar"></div>
         </div>
         <div class="modal-progress-row">
@@ -623,7 +603,8 @@
           <span id="job-progress-detail"></span>
         </div>
         <div class="job-progress-sub" id="job-progress-sub" style="display:none">
-          <div class="modal-progress-track">
+          <div class="modal-progress-track" role="progressbar" aria-label="Stage progress"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="job-progress-stage-track">
             <div class="modal-progress-bar" id="job-progress-stage-bar"></div>
           </div>
           <div class="modal-progress-row">
@@ -645,7 +626,7 @@
         <div class="job-files-list" id="job-files-list"></div>
       </div>
       <div class="log-wrap">
-        <div class="log" id="log"></div>
+        <div class="log" id="log" aria-label="Run log" aria-live="off"></div>
         <button id="log-latest" class="log-latest" type="button" style="display:none"
                 data-tip="Jump to the newest log line and follow the output again.">↓ latest</button>
       </div>
@@ -657,6 +638,8 @@
       <a id="dl-timestamps" href="#" download>📄 Download timestamps</a>
       <a id="dl-subtitles" href="#" download style="display:none">📝 Download subtitles</a>
     </div>
+
+    <div class="recent-runs" id="recent-runs"></div>
 
     <div class="cleanup-row">
       <button id="cleanup-btn" class="cleanup-btn" type="button"
@@ -706,11 +689,85 @@
   <div id="ui-tooltip" role="tooltip"></div>
 
 <script>
+  // --- shared helpers ---------------------------------------------------------
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+  // Announce status transitions to screen readers only (the log itself is
+  // aria-live="off" so polling does not re-read it).
+  function announce(text) {
+    const el = document.getElementById('announce');
+    if (el) el.textContent = text;
+  }
+
+  // Poll `fetchFn` until `onData` returns false (terminal) or the fetch
+  // fails `maxRetries` times in a row (then `onError` runs). Returns a
+  // handle so callers can cancel (new job, modal closed, page gone).
+  function pollUntil(fetchFn, onData, opts = {}) {
+    const interval = opts.interval ?? 1500;
+    const maxRetries = opts.maxRetries ?? 3;
+    const state = { cancelled: false };
+    (async () => {
+      let retries = 0;
+      while (!state.cancelled) {
+        try {
+          const data = await fetchFn();
+          retries = 0;
+          if (!onData(data) || state.cancelled) return;
+        } catch (err) {
+          if (state.cancelled) return;
+          if (++retries > maxRetries) { opts.onError?.(err); return; }
+          await sleep(Math.min(1000 * 2 ** (retries - 1), 5000));
+          continue;
+        }
+        await sleep(interval);
+      }
+    })();
+    return { cancel: () => { state.cancelled = true; } };
+  }
+
+  // Set a progress bar's fill + aria-valuenow (track element is its parent).
+  function renderProgressBar(barEl, pct) {
+    if (!barEl) return;
+    const v = Math.max(0, Math.min(100, Number(pct) || 0));
+    barEl.style.width = v + '%';
+    const track = barEl.parentElement;
+    if (track && track.getAttribute('role') === 'progressbar') {
+      track.setAttribute('aria-valuenow', String(Math.round(v)));
+    }
+  }
+
+  // Render log lines incrementally: append only the new suffix when the
+  // previous render is a prefix of the new one; rebuild otherwise.
+  const _logCache = new WeakMap();
+  function renderLines(el, lines) {
+    if (!el) return;
+    lines = lines || [];
+    const prev = _logCache.get(el);
+    if (prev && prev.length <= lines.length && prev.every((l, i) => lines[i] === l)) {
+      for (let i = prev.length; i < lines.length; i++) {
+        const div = document.createElement('div');
+        div.className = 'line';
+        div.textContent = lines[i];
+        el.appendChild(div);
+      }
+    } else {
+      el.innerHTML = '';
+      for (const line of lines) {
+        const div = document.createElement('div');
+        div.className = 'line';
+        div.textContent = line;
+        el.appendChild(div);
+      }
+    }
+    _logCache.set(el, lines.slice());
+  }
+
   const fileBtn = document.getElementById('file-btn');
   const fileInput = document.getElementById('file');
   const fileName = document.getElementById('file-name');
   const folderName = document.getElementById('folder-name');
   let selectedFolder = '';
+  let selectedLocalFile = '';   // absolute path from the native file picker
   const runRow = document.getElementById('run-row');
   const stopBtn = document.getElementById('stop-btn');
   const resumeBtn = document.getElementById('resume-btn');
@@ -754,17 +811,58 @@
   let downloadPolling = null;
   let downloadJobId = null;
 
+  // Media extensions the server accepts (mirrors ALLOWED_UPLOAD_EXTENSIONS
+  // in app.py) and the upload ceiling (MAX_UPLOAD_BYTES in app.py).
+  const ACCEPTED_EXTS = new Set(['.mkv', '.mp4', '.mov', '.avi', '.webm', '.ts',
+    '.mts', '.m2ts', '.wmv', '.flv', '.m4a', '.mka', '.wav', '.mp3', '.flac',
+    '.ogg', '.oga', '.opus', '.wma', '.aac', '.mpg', '.mpeg', '.3gp']);
+  const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
+
+  function sourceHint() {
+    const el = document.getElementById('source-hint');
+    if (!el) return;
+    if (selectedLocalFile) {
+      const base = selectedLocalFile.split('/').pop().replace(/\.[^.]+$/, '');
+      el.textContent = `→ ${base}.translated.mkv, saved next to the original`;
+    } else if (fileInput.files && fileInput.files.length > 0) {
+      el.textContent = 'Uploaded to this machine; download the result after the run.';
+    } else if (selectedFolder) {
+      el.textContent = 'Results are saved next to each original in the folder.';
+    } else {
+      el.textContent = '';
+    }
+  }
+
+  function rejectSourceFile(file, reason) {
+    errorText.textContent = reason;
+    errorText.style.display = 'block';
+    fileInput.value = '';
+  }
+
   function setFile(file) {
     if (!file) return;
+    const ext = '.' + (file.name.split('.').pop() || '').toLowerCase();
+    if (!ACCEPTED_EXTS.has(ext)) {
+      rejectSourceFile(file, `Unsupported file type '${ext || '(none)'}'. ` +
+        'Pick a video or audio file (mkv, mp4, mov, wav, ...).');
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      rejectSourceFile(file, `File is too large (${(file.size / 1024 ** 3).toFixed(1)} GB). ` +
+        'Uploads are limited to 2 GB — use Browse… (file on disk) for larger files.');
+      return;
+    }
     fileName.textContent = file.name;
     fileBtn.classList.add('has-file');
-    // A picked file replaces a folder selection (the two are exclusive).
+    // A picked file replaces a folder or on-disk selection (all exclusive).
+    selectedLocalFile = '';
     setFolder('');
     // stash the File object on the input for the form submission
     const dt = new DataTransfer();
     dt.items.add(file);
     fileInput.files = dt.files;
     updateTranslateBtn();
+    sourceHint();
   }
 
   // The folder comes from the native dialog only; the span shows the current
@@ -773,18 +871,64 @@
     selectedFolder = (path || '').trim();
     folderName.textContent = selectedFolder || 'no folder selected';
     updateTranslateBtn();
+    sourceHint();
     if (!selectedFolder) folderMeta.style.display = 'none';
+  }
+
+  // A file picked from disk via the native dialog: no upload, the pipeline
+  // dubs it in place and the result lands next to the original.
+  function setLocalFile(path) {
+    selectedLocalFile = (path || '').trim();
+    if (!selectedLocalFile) return;
+    fileName.textContent = selectedLocalFile.split('/').pop();
+    fileBtn.classList.add('has-file');
+    if (fileInput.files && fileInput.files.length > 0) {
+      fileInput.value = '';
+    }
+    setFolder('');
+    updateTranslateBtn();
+    sourceHint();
   }
 
   // The Translate button is enabled when a file or a folder is picked.
   function updateTranslateBtn() {
     const hasFile = fileInput.files && fileInput.files.length > 0;
-    btn.disabled = !(hasFile || selectedFolder);
+    btn.disabled = !(hasFile || selectedFolder || selectedLocalFile);
   }
 
-  // Click on the compact button triggers the hidden file input.
-  fileBtn.addEventListener('click', (e) => { e.preventDefault(); fileInput.click(); });
   fileInput.addEventListener('change', (e) => setFile(e.target.files[0]));
+
+  // One entry point for picking a file: the native dialog (result saved
+  // next to the original). Falls back to the browser file input only when
+  // no native picker is available (server 500 / network error); a cancel
+  // or a validation error (unsupported type, already-translated result)
+  // is final and never falls back.
+  const pickFileBtn = document.getElementById('pick-file-btn');
+  async function pickFile() {
+    pickFileBtn.disabled = true;
+    const prev = pickFileBtn.textContent;
+    pickFileBtn.textContent = '…';
+    try {
+      const res = await fetch('/pick-file', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.file) {
+        setLocalFile(data.file);
+      } else if (res.status === 500) {
+        fileInput.click();
+      } else if (data.error && !/cancelled/i.test(data.error)) {
+        errorText.textContent = data.error;
+        errorText.style.display = 'block';
+      }
+    } catch (_) {
+      fileInput.click();
+    } finally {
+      pickFileBtn.disabled = false;
+      pickFileBtn.textContent = prev;
+    }
+  }
+  pickFileBtn.addEventListener('click', (e) => { e.stopPropagation(); pickFile(); });
+  // Clicking anywhere else on the tile picks the same way.
+  fileBtn.addEventListener('click', (e) => { e.preventDefault(); pickFile(); });
 
   // The Browse… button asks the server (same machine) to open a native folder
   // dialog and records the chosen path.
@@ -803,6 +947,7 @@
           fileName.textContent = 'no file selected';
           fileBtn.classList.remove('has-file');
         }
+        selectedLocalFile = '';
         setFolder(data.folder);
         refreshFolderInfo();
       } else if (data.error && !/cancelled/i.test(data.error)) {
@@ -852,23 +997,26 @@
   // During a folder run /folder-info reports which files already have an
   // output next to them; the file in flight comes from progress.batch.name.
   // Rows: ✓ done, ▶ running, ○ pending.
-  function renderFileChecklist(info, currentName) {
+  function renderFileChecklist(info, currentName, failures) {
     if (!info || !info.files || !info.files.length) {
       jobFilesEl.style.display = 'none';
       return;
     }
+    const failed = new Set(failures || []);
     jobFilesEl.style.display = 'block';
     const doneCount = info.files.filter(f => f.done).length;
-    jobFilesCount.textContent = `Files ${doneCount}/${info.files.length}`;
+    jobFilesCount.textContent = `Files ${doneCount}/${info.files.length}`
+      + (failed.size ? ` · ${failed.size} failed` : '');
     jobFilesList.innerHTML = '';
     let currentRow = null;
     info.files.forEach(f => {
-      const isCurrent = !f.done && currentName && f.name === currentName;
+      const isFailed = failed.has(f.name);
+      const isCurrent = !f.done && !isFailed && currentName && f.name === currentName;
       const row = document.createElement('div');
-      row.className = 'job-file-row' + (f.done ? ' done' : isCurrent ? ' current' : '');
-      row.textContent = (f.done ? '✓ ' : isCurrent ? '▶ ' : '○ ') + f.name;
+      row.className = 'job-file-row'
+        + (f.done ? ' done' : isFailed ? ' failed' : isCurrent ? ' current' : '');
+      row.textContent = (f.done ? '✓ ' : isFailed ? '✗ ' : isCurrent ? '▶ ' : '○ ') + f.name;
       if (isCurrent) currentRow = row;
-      jobFilesList.appendChild(row);
     });
     if (currentRow) currentRow.scrollIntoView({ block: 'nearest' });
   }
@@ -880,7 +1028,9 @@
       if (!res.ok) return;
       const data = await res.json();
       const batch = lastProgress && lastProgress.batch;
-      renderFileChecklist(data, batch ? batch.name : '');
+      // A finished file is shown by /folder-info's done flag, not as current.
+      renderFileChecklist(data, batch && !batch.done ? batch.name : '',
+        lastProgress ? lastProgress.failures : undefined);
     } catch (_) { /* transient; the next tick retries */ }
   }
 
@@ -975,21 +1125,33 @@
     modalTrigger = null;
   }
 
+  // Only one modal at a time: opening one closes whichever is open.
+  function openModal(modal) {
+    if (!modal) return;
+    if (openModalEl && openModalEl !== modal) openModalEl.style.display = 'none';
+    modal.style.display = 'flex';
+    showModalFocus(modal);
+  }
+
+  function closeModal(modal) {
+    if (modal) modal.style.display = 'none';
+    if (openModalEl === modal) hideModalFocus();
+    else if (!modal) hideModalFocus();
+  }
+
   function openVerifyModal() {
     const modal = document.getElementById('verify-modal');
     const result = document.getElementById('verify-result');
     const log = document.getElementById('verify-log');
     const current = document.getElementById('verify-current');
     if (result) { result.style.display = 'none'; result.innerHTML = ''; }
-    if (log) log.innerHTML = '';
+    if (log) { log.innerHTML = ''; _logCache.delete(log); }
     if (current) current.textContent = '';
-    if (modal) { modal.style.display = 'flex'; showModalFocus(modal); }
+    openModal(modal);
   }
 
   function closeVerifyModal() {
-    const modal = document.getElementById('verify-modal');
-    if (modal) modal.style.display = 'none';
-    hideModalFocus();
+    closeModal(document.getElementById('verify-modal'));
   }
 
   function setVerifyDot(kind) {
@@ -1005,13 +1167,7 @@
   function renderVerifyLog(lines) {
     const log = document.getElementById('verify-log');
     if (!log) return;
-    log.innerHTML = '';
-    (lines || []).forEach(line => {
-      const div = document.createElement('div');
-      div.className = 'line';
-      div.textContent = line;
-      log.appendChild(div);
-    });
+    renderLines(log, lines);
     log.scrollTop = log.scrollHeight;
   }
 
@@ -1049,72 +1205,56 @@
     result.innerHTML = html;
   }
 
-  // Poll a verification job's status.
-  async function pollVerify(jobId) {
-    try {
-      const res = await fetch('/models/verify/status/' + jobId);
-      const data = await res.json();
-      if (data.status === 'queued' || data.status === 'running') {
-        const lines = data.log || [];
-        renderVerifyLog(lines);
-        let current = '';
-        for (const line of lines) {
-          if (line.startsWith('[verify] ')) current = line.replace('[verify] ', '');
-        }
-        const cur = document.getElementById('verify-current');
-        if (cur) cur.textContent = current ? `Verifying ${current}…` : 'Verifying…';
-        verifyPolling = setTimeout(() => pollVerify(jobId), 1500);
-      } else if (data.status === 'done') {
-        renderVerifyLog(data.log || []);
-        const cur = document.getElementById('verify-current');
-        if (cur) cur.textContent = 'Verification complete';
-        setVerifyDot('done');
-        setVerifyTitle('Verification complete');
-        showVerifySummary(data.results || {});
-        checkBtn.disabled = false;
-        checkBtn.textContent = '🔍 Check models';
-      } else if (data.status === 'error') {
-        renderVerifyLog(data.log || []);
-        const cur = document.getElementById('verify-current');
-        if (cur) cur.textContent = 'Verification failed';
-        setVerifyDot('error');
-        setVerifyTitle('Verification failed');
-        const result = document.getElementById('verify-result');
-        if (result) {
-          result.className = 'verify-result bad';
-          result.style.display = 'block';
-          result.textContent = data.error || 'Verification failed';
-        }
-        checkBtn.disabled = false;
-        checkBtn.textContent = '🔍 Check models';
-      }
-    } catch (err) {
-      const cur = document.getElementById('verify-current');
-      if (cur) cur.textContent = 'Connection error';
-      setVerifyDot('error');
-      setVerifyTitle('Connection error');
-    }
-  }
-
+  // Poll a verification job's status (retries transient fetch errors).
   let verifyPolling = null;
-
-  function renderAudioModelsSection(container) {
-    // Fetch and render the audio models (Demucs + diarization) status
-    fetch('/audio-models/status').then((res) => res.json()).then((audioData) => {
-      const demucs = audioData.demucs || {};
-      const diarization = audioData.diarization || {};
-      const html = `
-        <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
-          <div style="font-weight: 600; margin-bottom: 6px;">Audio models</div>
-          <div>Vocal separation: ${demucs.downloaded
-            ? '<span style="color: var(--accent-2);">downloaded</span>'
-            : '<span style="color: #ffd28a;">not downloaded</span>'}</div>
-          <div>Speaker diarization: ${diarization.downloaded
-            ? '<span style="color: var(--accent-2);">downloaded</span>'
-            : '<span style="color: #ffd28a;">not downloaded</span>'}</div>
-        </div>`;
-      container.insertAdjacentHTML('beforeend', html);
-    }).catch(() => {});
+  function pollVerify(jobId) {
+    if (verifyPolling) verifyPolling.cancel();
+    verifyPolling = pollUntil(
+      async () => (await fetch('/models/verify/status/' + jobId)).json(),
+      (data) => {
+        if (data.status === 'queued' || data.status === 'running') {
+          const lines = data.log || [];
+          renderVerifyLog(lines);
+          let current = '';
+          for (const line of lines) {
+            if (line.startsWith('[verify] ')) current = line.replace('[verify] ', '');
+          }
+          const cur = document.getElementById('verify-current');
+          if (cur) cur.textContent = current ? `Verifying ${current}…` : 'Verifying…';
+          return true;
+        }
+        renderVerifyLog(data.log || []);
+        const cur = document.getElementById('verify-current');
+        if (data.status === 'done') {
+          if (cur) cur.textContent = 'Verification complete';
+          setVerifyDot('done');
+          setVerifyTitle('Verification complete');
+          showVerifySummary(data.results || {});
+        } else {
+          if (cur) cur.textContent = 'Verification failed';
+          setVerifyDot('error');
+          setVerifyTitle('Verification failed');
+          const result = document.getElementById('verify-result');
+          if (result) {
+            result.className = 'verify-result bad';
+            result.style.display = 'block';
+            result.textContent = data.error || 'Verification failed';
+          }
+        }
+        checkBtn.disabled = false;
+        checkBtn.textContent = '🔍 Check models';
+        return false;
+      },
+      {
+        onError: () => {
+          const cur = document.getElementById('verify-current');
+          if (cur) cur.textContent = 'Connection error';
+          setVerifyDot('error');
+          setVerifyTitle('Connection error');
+          checkBtn.disabled = false;
+          checkBtn.textContent = '🔍 Check models';
+        },
+      });
   }
 
   function showVerifySummary(results) {
@@ -1159,187 +1299,7 @@
     result.className = 'verify-result ' + cls;
     result.style.display = 'block';
     result.innerHTML = html;
-    renderAudioModelsSection(result);
   }
-
-  function _setAudioHfWarning(kind, message) {
-    const p = kind === 'demucs' ? 'demucs' : 'diarize';
-    const el = document.getElementById(p + '-hf-warning');
-    if (!el) return;
-    if (message) {
-      el.innerHTML = message;
-      el.style.display = 'block';
-    } else {
-      el.style.display = 'none';
-      el.innerHTML = '';
-    }
-  }
-
-  function updateAudioModelStatus(audioData) {
-    // Warn when not logged in to HuggingFace (needed for gated models).
-    const hf = audioData.hf || {};
-    const loginWarn = hf.logged_in
-      ? ''
-      : 'You are not logged in to HuggingFace. <a href="https://huggingface.co/login" target="_blank" rel="noopener">Log in</a> to download gated models.';
-    _setAudioHfWarning('demucs', loginWarn);
-    _setAudioHfWarning('diarization', loginWarn);
-
-    const demucsStatus = audioData.demucs || {};
-    const demucsTxt = document.getElementById('demucs-status-txt');
-    const demucsBtn = document.getElementById('download-demucs-btn');
-    if (demucsTxt) {
-      demucsTxt.textContent = demucsStatus.downloaded
-        ? `Model: ${audioData.demucs.model} (downloaded)`
-        : `Model: ${audioData.demucs.model} (not downloaded)`;
-    }
-    if (demucsBtn) {
-      demucsBtn.style.display = demucsStatus.downloaded ? 'none' : 'inline-block';
-      demucsBtn.onclick = () => startAudioModelDownload('demucs', audioData.demucs.model);
-    }
-    const diarizeStatus = audioData.diarization || {};
-    const diarizeTxt = document.getElementById('diarize-status-txt');
-    const diarizeBtn = document.getElementById('download-diarize-btn');
-    if (diarizeTxt) {
-      diarizeTxt.textContent = diarizeStatus.downloaded
-        ? `Model: ${audioData.diarization.model} (downloaded)`
-        : `Model: ${audioData.diarization.model} (not downloaded)`;
-    }
-    if (diarizeBtn) {
-      diarizeBtn.style.display = diarizeStatus.downloaded ? 'none' : 'inline-block';
-      diarizeBtn.onclick = () => startAudioModelDownload('diarization', audioData.diarization.model);
-    }
-  }
-
-  let audioDownloadPolling = null;
-  // Tracks per-kind download state so we can compute speed between polls.
-  const _audioProgressState = { demucs: null, diarization: null };
-
-  function _audioProgressIds(kind) {
-    const p = kind === 'demucs' ? 'demucs' : 'diarize';
-    return {
-      wrap: document.getElementById(p + '-progress'),
-      bar: document.getElementById(p + '-progress-bar'),
-      text: document.getElementById(p + '-progress-text'),
-      speed: document.getElementById(p + '-progress-speed'),
-      size: document.getElementById(p + '-progress-size'),
-      error: document.getElementById(p + '-progress-error'),
-    };
-  }
-
-  function updateAudioProgress(kind, data) {
-    const ids = _audioProgressIds(kind);
-    if (!ids.wrap) return;
-    const downloaded = data.downloaded || 0;
-    const total = data.total || 0;
-    const pct = total > 0 ? Math.min(100, Math.round(downloaded * 100 / total)) : 0;
-
-    // Compute speed from the delta since the previous poll (wall-clock time).
-    let speedStr = '';
-    const prev = _audioProgressState[kind];
-    const now = Date.now() / 1000;
-    if (prev && prev.bytes >= 0 && now > prev.time) {
-      const dt = now - prev.time;
-      if (dt > 0) {
-        const rate = (downloaded - prev.bytes) / dt;
-        if (rate > 0) speedStr = formatSpeed(rate);
-      }
-    }
-    _audioProgressState[kind] = { bytes: downloaded, time: now };
-
-    if (ids.bar) ids.bar.style.width = pct + '%';
-    if (ids.text) ids.text.textContent = pct + '%';
-    if (ids.speed) ids.speed.textContent = speedStr ? `(${speedStr})` : '';
-    if (ids.size) {
-      ids.size.textContent = total > 0
-        ? `${formatSize(downloaded)} / ${formatSize(total)}`
-        : formatSize(downloaded);
-    }
-  }
-
-  async function startAudioModelDownload(kind, name) {
-    const btn = document.getElementById(kind === 'demucs' ? 'download-demucs-btn' : 'download-diarize-btn');
-    const ids = _audioProgressIds(kind);
-
-    // Pre-flight access check for gated repos. Only block when
-    // the repo is confirmed gated and this account lacks access.
-    try {
-      const acRes = await fetch('/audio-models/hf-access?repo=' + encodeURIComponent(name));
-      const ac = await acRes.json();
-      if (acRes.ok && ac.gated && !ac.accessible) {
-        const safeName = escapeHtml(name);
-        _setAudioHfWarning(kind,
-          `You do not have access to '<code>${safeName}</code>'. Request access at ` +
-          `<a href="https://huggingface.co/${encodeURIComponent(name)}" target="_blank" rel="noopener">huggingface.co/${safeName}</a>, then try again.`);
-        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
-        return;
-      }
-    } catch (_) { /* non-fatal: proceed with the download attempt */ }
-
-    if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; }
-    // Show the progress area immediately and clear any previous error.
-    if (ids.error) { ids.error.style.display = 'none'; ids.error.textContent = ''; }
-    if (ids.wrap) ids.wrap.style.display = 'block';
-
-    try {
-      const res = await fetch('/audio-models/download', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kind: kind, name: name }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.error || 'Download failed to start');
-        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
-        if (ids.wrap) ids.wrap.style.display = 'none';
-        return;
-      }
-      pollAudioDownload(data.job_id, kind);
-    } catch (err) {
-      alert(String(err));
-      if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
-      if (ids.wrap) ids.wrap.style.display = 'none';
-    }
-  }
-
-  async function pollAudioDownload(jobId, kind) {
-    try {
-      const res = await fetch('/audio-models/download/status/' + jobId);
-      const data = await res.json();
-      const btn = document.getElementById(kind === 'demucs' ? 'download-demucs-btn' : 'download-diarize-btn');
-      const ids = _audioProgressIds(kind);
-      if (data.status === 'running' || data.status === 'queued') {
-        updateAudioProgress(kind, data);
-        await sleep(1500);
-        pollAudioDownload(jobId, kind);
-      } else if (data.status === 'done') {
-        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
-        if (ids.error) { ids.error.style.display = 'none'; ids.error.textContent = ''; }
-        if (ids.wrap) ids.wrap.style.display = 'none';
-        await refreshAudioModels();
-      } else {
-        // error
-        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
-        if (ids.error) {
-          ids.error.textContent = data.error || 'Download failed';
-          ids.error.style.display = 'block';
-        }
-        await refreshAudioModels();
-      }
-    } catch (err) {
-      console.error('Audio download polling error:', err);
-      await refreshAudioModels();
-    }
-  }
-
-  async function refreshAudioModels() {
-    try {
-      const res = await fetch('/audio-models/status');
-      const data = await res.json();
-      updateAudioModelStatus(data);
-    } catch (_) {}
-  }
-
-  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
   async function checkModels() {
     checkBtn.disabled = true;
@@ -1351,13 +1311,6 @@
     if (cur) cur.textContent = 'Starting…';
 
     try {
-      // Check audio models (Demucs + diarization) status
-      try {
-        const audioRes = await fetch('/audio-models/status');
-        const audioData = await audioRes.json();
-        updateAudioModelStatus(audioData);
-      } catch (_) { /* non-fatal */ }
-
       const res = await fetch('/models/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1377,7 +1330,7 @@
         checkBtn.textContent = '🔍 Check models';
         return;
       }
-      if (verifyPolling) clearTimeout(verifyPolling);
+      if (verifyPolling) verifyPolling.cancel();
       pollVerify(data.job_id);
     } catch (err) {
       const result = document.getElementById('verify-result');
@@ -1433,19 +1386,18 @@
       updateModelOptions();
       updateSelectedModelActions();
     } catch (_) {}
+    return window._translationModels || [];
   }
 
   // While any model is downloading, keep the dropdown labels up to date.
   let stateRefreshTimer = null;
   function scheduleStateRefresh() {
-    if (stateRefreshTimer) clearTimeout(stateRefreshTimer);
-    const models = window._translationModels || [];
-    if (models.some((m) => m.downloading)) {
-      stateRefreshTimer = setTimeout(async () => {
-        await refreshDownloadStates();
-        scheduleStateRefresh();
-      }, 3000);
-    }
+    if (stateRefreshTimer) stateRefreshTimer.cancel();
+    if (!(window._translationModels || []).some((m) => m.downloading)) return;
+    stateRefreshTimer = pollUntil(
+      () => refreshDownloadStates(),
+      (models) => models.some((m) => m.downloading),
+      { interval: 3000 });
   }
 
   async function loadTranslationModels() {
@@ -1477,8 +1429,7 @@
         sel.value = '';
       }
       sel.addEventListener('change', () => {
-        const btn = document.getElementById('translate-btn');
-        if (btn) btn.disabled = !fileInput.files || !fileInput.files[0];
+        updateTranslateBtn();
         updateSelectedModelActions();
       });
       // Set the initial visibility of the download button based on the default selection.
@@ -1540,6 +1491,16 @@
       btn.textContent = '⬇ Download model';
       btn.disabled = false;
     }
+    // Warn next to Translate instead of failing mid-run after an upload.
+    const warn = document.getElementById('translate-warning');
+    if (warn) {
+      if (name && !downloaded && !downloading) {
+        warn.textContent = `⚠️ ${m ? m.label : name} is not downloaded — use Download model above, or switch to the default.`;
+        warn.style.display = 'block';
+      } else {
+        warn.style.display = 'none';
+      }
+    }
   }
 
   // --- download modal -------------------------------------------------------
@@ -1567,23 +1528,20 @@
     if (title) title.textContent = `Downloading ${modelName}…`;
     if (err) { err.style.display = 'none'; err.textContent = ''; }
     const log = document.getElementById('modal-log');
-    if (log) log.innerHTML = '';
+    if (log) { log.innerHTML = ''; _logCache.delete(log); }
     updateModalProgress(0, '', '');
-    if (modal) { modal.style.display = 'flex'; showModalFocus(modal); }
+    openModal(modal);
   }
 
   function closeDownloadModal() {
-    const modal = document.getElementById('download-modal');
-    if (modal) modal.style.display = 'none';
-    hideModalFocus();
+    closeModal(document.getElementById('download-modal'));
   }
 
   function updateModalProgress(percent, sizeStr, speedStr) {
-    const bar = document.getElementById('modal-progress-bar');
+    renderProgressBar(document.getElementById('modal-progress-bar'), percent);
     const txt = document.getElementById('modal-progress-text');
     const speed = document.getElementById('modal-speed');
     const size = document.getElementById('modal-size');
-    if (bar) bar.style.width = Math.min(100, Math.max(0, percent)) + '%';
     if (txt) txt.textContent = (percent ? Math.round(percent) + '%' : '0%');
     if (speed) speed.textContent = speedStr || '';
     if (size) size.textContent = sizeStr || '';
@@ -1592,14 +1550,18 @@
   function renderModalLog(lines) {
     const log = document.getElementById('modal-log');
     if (!log) return;
-    log.innerHTML = '';
-    (lines || []).forEach(line => {
-      const div = document.createElement('div');
-      div.className = 'line';
-      div.textContent = line;
-      log.appendChild(div);
-    });
+    renderLines(log, lines);
     log.scrollTop = log.scrollHeight;
+  }
+
+  // Refresh the Models header from the server (it is server-rendered once,
+  // so downloads would otherwise leave it stale).
+  async function refreshModelsStatus() {
+    try {
+      const res = await fetch('/models-status');
+      const data = await res.json();
+      if (res.ok) setModelsStatus(data.present, data.missing);
+    } catch (_) { /* keep the last-rendered state */ }
   }
 
   function setModalDone(ok, title) {
@@ -1610,58 +1572,62 @@
   }
 
   // Poll a download job's status, updating the modal and the dropdown labels.
-  async function pollModelDownload(jobId, modelName) {
-    try {
-      const res = await fetch('/download-models/status/' + jobId);
-      const data = await res.json();
-      // Reflect the in-flight state in the cached model list and dropdown.
-      const m = (window._translationModels || []).find((x) => x.name === modelName);
-      if (m) {
-        m.downloading = data.status === 'running' || data.status === 'queued';
-        m.percent = data.percent || 0;
-      }
-      updateModelOptions();
-      updateSelectedModelActions();
-      if (data.status === 'running' || data.status === 'queued') {
-        const pct = data.percent || 0;
-        const sizeStr = data.total > 0
-          ? `${formatSize(data.downloaded)} / ${formatSize(data.total)}`
-          : formatSize(data.downloaded);
-        const speedStr = data.speed ? `${formatSpeed(data.speed)}` : '';
-        updateModalProgress(pct, sizeStr, speedStr);
-        renderModalLog(data.log);
-        modelDownloadPolling = setTimeout(() => pollModelDownload(jobId, modelName), 1500);
-      } else if (data.status === 'done') {
-        updateModalProgress(100, '', '');
-        renderModalLog(data.log);
-        setModalDone(true, 'Download complete');
-        const btn = document.getElementById('download-model-btn');
-        if (btn) { btn.disabled = false; btn.textContent = 'Re-download model'; }
-        await refreshDownloadStates();
-        loadTranslationModels();
-      } else if (data.status === 'error') {
-        renderModalLog(data.log);
-        setModalDone(false, 'Download failed');
-        const err = document.getElementById('modal-error');
-        if (err) {
-          err.textContent = data.error || 'Download failed';
-          err.style.display = 'block';
-        }
-        const btn = document.getElementById('download-model-btn');
-        if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
-        await refreshDownloadStates();
-      }
-    } catch (err) {
-      const errEl = document.getElementById('modal-error');
-      if (errEl) {
-        errEl.textContent = String(err);
-        errEl.style.display = 'block';
-      }
-      setModalDone(false, 'Connection error');
-    }
-  }
-
   let modelDownloadPolling = null;
+  function pollModelDownload(jobId, modelName) {
+    if (modelDownloadPolling) modelDownloadPolling.cancel();
+    modelDownloadPolling = pollUntil(
+      async () => (await fetch('/download-models/status/' + jobId)).json(),
+      async (data) => {
+        const m = (window._translationModels || []).find((x) => x.name === modelName);
+        if (m) {
+          m.downloading = data.status === 'running' || data.status === 'queued';
+          m.percent = data.percent || 0;
+        }
+        updateModelOptions();
+        updateSelectedModelActions();
+        if (data.status === 'running' || data.status === 'queued') {
+          const pct = data.percent || 0;
+          const sizeStr = data.total > 0
+            ? `${formatSize(data.downloaded)} / ${formatSize(data.total)}`
+            : formatSize(data.downloaded);
+          const speedStr = data.speed ? `${formatSpeed(data.speed)}` : '';
+          updateModalProgress(pct, sizeStr, speedStr);
+          renderModalLog(data.log);
+          return true;
+        }
+        renderModalLog(data.log);
+        const btn = document.getElementById('download-model-btn');
+        if (data.status === 'done') {
+          updateModalProgress(100, '', '');
+          setModalDone(true, 'Download complete');
+          if (btn) { btn.disabled = false; btn.textContent = 'Re-download model'; }
+        } else {
+          setModalDone(false, 'Download failed');
+          const err = document.getElementById('modal-error');
+          if (err) {
+            err.textContent = data.error || 'Download failed';
+            err.style.display = 'block';
+          }
+          if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
+        }
+        await refreshDownloadStates();
+        await refreshModelsStatus();
+        loadTranslationModels();
+        return false;
+      },
+      {
+        onError: (err) => {
+          const errEl = document.getElementById('modal-error');
+          if (errEl) {
+            errEl.textContent = String(err);
+            errEl.style.display = 'block';
+          }
+          setModalDone(false, 'Connection error');
+          const btn = document.getElementById('download-model-btn');
+          if (btn) btn.disabled = false;
+        },
+      });
+  }
 
   async function startSelectedModelDownload() {
     const name = selectedTranslationModel();
@@ -1687,7 +1653,7 @@
         if (btn) btn.disabled = false;
         return;
       }
-      if (modelDownloadPolling) clearTimeout(modelDownloadPolling);
+      if (modelDownloadPolling) modelDownloadPolling.cancel();
       pollModelDownload(data.job_id, name);
     } catch (err) {
       const errEl = document.getElementById('modal-error');
@@ -1741,50 +1707,53 @@
   });
 
   // Poll an "all models" download job (used by the Download all models button).
-  async function pollAllModelsDownload(jobId) {
-    try {
-      const res = await fetch('/download-models/status/' + jobId);
-      const data = await res.json();
-      // Keep the dropdown labels in sync with the job's per-model state.
-      await refreshDownloadStates();
-      if (data.status === 'running' || data.status === 'queued') {
-        const pct = data.percent || 0;
-        const sizeStr = data.total > 0
-          ? `${formatSize(data.downloaded)} / ${formatSize(data.total)}`
-          : formatSize(data.downloaded);
-        const speedStr = data.speed ? `${formatSpeed(data.speed)}` : '';
-        updateModalProgress(pct, sizeStr, speedStr);
-        renderModalLog(data.log);
-        downloadPolling = setTimeout(() => pollAllModelsDownload(jobId), 1500);
-      } else if (data.status === 'done') {
-        updateModalProgress(100, '', '');
-        renderModalLog(data.log);
-        setModalDone(true, 'Models downloaded');
-        downloadBtn.disabled = false;
-        downloadBtn.textContent = 'Models downloaded ✓';
-        // Refresh the check status so the UI reflects the success.
-        checkModels();
-      } else if (data.status === 'error') {
-        renderModalLog(data.log);
-        setModalDone(false, 'Download failed');
-        const err = document.getElementById('modal-error');
-        if (err) {
-          err.textContent = data.error || 'Download failed';
-          err.style.display = 'block';
+  function pollAllModelsDownload(jobId) {
+    if (downloadPolling) downloadPolling.cancel();
+    downloadPolling = pollUntil(
+      async () => (await fetch('/download-models/status/' + jobId)).json(),
+      async (data) => {
+        // Keep the dropdown labels in sync with the job's per-model state.
+        await refreshDownloadStates();
+        if (data.status === 'running' || data.status === 'queued') {
+          const pct = data.percent || 0;
+          const sizeStr = data.total > 0
+            ? `${formatSize(data.downloaded)} / ${formatSize(data.total)}`
+            : formatSize(data.downloaded);
+          const speedStr = data.speed ? `${formatSpeed(data.speed)}` : '';
+          updateModalProgress(pct, sizeStr, speedStr);
+          renderModalLog(data.log);
+          return true;
         }
+        renderModalLog(data.log);
         downloadBtn.disabled = false;
-        downloadBtn.textContent = '⬇️ Download all models';
-      }
-    } catch (err) {
-      const errEl = document.getElementById('modal-error');
-      if (errEl) {
-        errEl.textContent = String(err);
-        errEl.style.display = 'block';
-      }
-      setModalDone(false, 'Connection error');
-      downloadBtn.disabled = false;
-      downloadBtn.textContent = '⬇️ Download all models';
-    }
+        if (data.status === 'done') {
+          updateModalProgress(100, '', '');
+          setModalDone(true, 'Models downloaded');
+          downloadBtn.textContent = 'Models downloaded ✓';
+          await refreshModelsStatus();
+        } else {
+          setModalDone(false, 'Download failed');
+          const err = document.getElementById('modal-error');
+          if (err) {
+            err.textContent = data.error || 'Download failed';
+            err.style.display = 'block';
+          }
+          downloadBtn.textContent = '⬇️ Download all models';
+        }
+        return false;
+      },
+      {
+        onError: (err) => {
+          const errEl = document.getElementById('modal-error');
+          if (errEl) {
+            errEl.textContent = String(err);
+            errEl.style.display = 'block';
+          }
+          setModalDone(false, 'Connection error');
+          downloadBtn.disabled = false;
+          downloadBtn.textContent = '⬇️ Download all models';
+        },
+      });
   }
 
   if (downloadModelBtn) downloadModelBtn.addEventListener('click', () => {
@@ -1844,24 +1813,26 @@
       cleanupResult.className = 'cleanup-result error';
       cleanupResult.textContent = 'Connection error';
     } finally {
-      cleanupBtn.disabled = false;
+      // Re-enable only when idle: the backend also skips active job dirs,
+      // but the button must not invite the attempt mid-run.
+      cleanupBtn.disabled = runActive;
     }
   });
 
+  let _lastStatusTitle = '';
+  let _lastBatchName = '';
   function setStatus(kind, title) {
     statusEl.classList.add('show');
     dot.className = 'dot ' + kind;
     statusTitle.textContent = title;
+    if (title !== _lastStatusTitle) {
+      _lastStatusTitle = title;
+      announce(title);
+    }
   }
 
   function renderLog(lines) {
-    logEl.innerHTML = '';
-    (lines || []).forEach(line => {
-      const div = document.createElement('div');
-      div.className = 'line';
-      div.textContent = line;
-      logEl.appendChild(div);
-    });
+    renderLines(logEl, lines);
     if (logFollow) {
       logEl.scrollTop = logEl.scrollHeight;
       logLatestBtn.style.display = 'none';
@@ -1928,14 +1899,15 @@
     wrap.style.display = 'block';
     renderStages(prog.stage || 0);
     const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
-    document.getElementById('job-progress-bar').style.width = pct + '%';
+    renderProgressBar(document.getElementById('job-progress-bar'), pct);
     const label = prog.label ? prog.label : '';
     document.getElementById('job-progress-text').textContent =
       label ? label + ' — ' + Math.round(pct) + '%' : Math.round(pct) + '%';
     const detail = document.getElementById('job-progress-detail');
     const batch = prog.batch;
     const detailText = batch
-      ? `📄 ${batch.name} (${batch.index}/${batch.total})` + (prog.detail ? ' · ' + prog.detail : '')
+      ? `${batch.done ? '✓' : '📄'} ${batch.name} (${batch.index}/${batch.total})`
+        + (batch.done ? ' — saved next to the original' : prog.detail ? ' · ' + prog.detail : '')
       : (prog.detail || '');
     detail.textContent = detailText;
     detail.title = detailText;
@@ -1954,7 +1926,7 @@
     }
     sub.style.display = 'block';
     const stagePct = Math.max(0, Math.min(100, prog.stage_percent));
-    document.getElementById('job-progress-stage-bar').style.width = stagePct + '%';
+    renderProgressBar(document.getElementById('job-progress-stage-bar'), stagePct);
     document.getElementById('job-progress-stage-text').textContent =
       (prog.label ? prog.label + ' · ' : '') + Math.round(stagePct) + '%';
     const step = prog.step || prog.detail || '';
@@ -1984,7 +1956,11 @@
       row.style.display = 'none';
       return;
     }
-    const elapsed = Number(data.elapsed) || 0;
+    // Count from the pipeline spawn, not job creation, so queue wait does
+    // not inflate elapsed/ETA. Fall back to creation time for old payloads.
+    const elapsed = data.started
+      ? Number(data.started_elapsed ?? data.elapsed) || 0
+      : Number(data.elapsed) || 0;
     if (data.status === 'done' || data.status === 'stopped') {
       // Keep the total visible after the run instead of hiding it.
       row.style.display = 'flex';
@@ -1997,6 +1973,11 @@
       return;
     }
     row.style.display = 'flex';
+    if (data.status === 'queued') {
+      elapsedEl.textContent = '⏱ queued ' + formatDuration(elapsed);
+      etaEl.textContent = 'waiting for GPU';
+      return;
+    }
     elapsedEl.textContent = '⏱ elapsed ' + formatDuration(elapsed);
     const pct = data.progress
       ? Math.max(0, Math.min(100, Number(data.progress.percent) || 0))
@@ -2006,13 +1987,62 @@
       : 'ETA —';
   }
 
+  // --- recent runs -----------------------------------------------------------
+  // Last few finished jobs (localStorage), so a result is still reachable
+  // after a reload even though only one activeJob is tracked.
+  const RECENT_JOBS_KEY = 'vdub.recentJobs';
+  function loadRecentJobs() {
+    try { return JSON.parse(localStorage.getItem(RECENT_JOBS_KEY) || '[]'); }
+    catch (_) { return []; }
+  }
+  function recordRecentJob(data) {
+    if (!data || !data.job_id || !['done', 'error', 'stopped'].includes(data.status)) return;
+    const jobs = loadRecentJobs().filter(j => j.id !== data.job_id);
+    jobs.unshift({
+      id: data.job_id,
+      kind: data.folder ? 'folder' : data.local_file ? 'local_file' : 'upload',
+      name: data.input_name || (data.folder ? data.folder : data.job_id),
+      status: data.status,
+      at: Date.now(),
+    });
+    try { localStorage.setItem(RECENT_JOBS_KEY, JSON.stringify(jobs.slice(0, 5))); } catch (_) {}
+    renderRecentJobs();
+  }
+  function renderRecentJobs() {
+    const el = document.getElementById('recent-runs');
+    if (!el) return;
+    const jobs = loadRecentJobs();
+    el.innerHTML = '';
+    if (!jobs.length) return;
+    const label = document.createElement('span');
+    label.className = 'recent-runs-label';
+    label.textContent = 'Recent runs';
+    el.appendChild(label);
+    for (const j of jobs) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'recent-run ' + j.status;
+      b.textContent = `${j.status === 'done' ? '✓' : j.status === 'error' ? '✗' : '⏸'} ${j.name}`;
+      b.title = `Re-open run ${j.id} (${j.status})`;
+      b.addEventListener('click', () => attachJob(j.id));
+      el.appendChild(b);
+    }
+  }
+
   // Renders one /status payload into the page. Returns true while the job is
   // still live (running/queued) so the caller knows to keep polling.
   function applyJobStatus(data) {
     if (data.status === 'running' || data.status === 'queued') {
-      setStatus('running', data.status === 'queued' ? 'Queued' : 'Translating…');
+      setStatus('running', data.status === 'queued'
+        ? 'Queued — waiting for the GPU' : 'Translating…');
+      if (cleanupBtn) cleanupBtn.disabled = true;
       renderLog(data.log);
       renderProgress(data.status === 'queued' ? null : data.progress);
+      const batch = data.progress && data.progress.batch;
+      if (batch && batch.name !== _lastBatchName) {
+        _lastBatchName = batch.name;
+        announce(`Processing ${batch.name} (${batch.index} of ${batch.total})`);
+      }
       lastProgress = data.progress || null;
       if (data.folder) {
         activeFolder = data.folder;
@@ -2031,9 +2061,11 @@
       openFolderBtn.style.display = 'none';
       showRunControls(false, !!data.folder);
       runActive = false;
+      if (cleanupBtn) cleanupBtn.disabled = false;
       btn.disabled = false;
       btn.textContent = 'Translate';
       clearActiveJob();
+      recordRecentJob(data);
       if (data.folder) { refreshFolderInfo(); refreshChecklist(); }
       return false;
     } else if (data.status === 'done') {
@@ -2041,25 +2073,31 @@
       renderProgress({ percent: 100, detail: 'done' });
       errorText.style.display = 'none';
       showRunControls(false, false);
-      openFolderBtn.style.display = data.folder ? 'inline-block' : 'none';
+      openFolderBtn.style.display = (data.folder || data.local_file) ? 'inline-block' : 'none';
       if (data.folder) {
         // Batch job: results were written next to the originals on disk.
         setStatus('done', 'Done — results saved next to the originals');
         linksEl.style.display = 'none';
       } else {
-        setStatus('done', 'Done — download your translated video');
+        setStatus('done', data.local_file
+          ? 'Done — saved next to the original'
+          : 'Done — download your translated video');
         linksEl.style.display = 'flex';
         dlVideo.href = '/download/' + data.job_id;
         dlTimestamps.href = '/download-timestamps/' + data.job_id;
-        // Show subtitle download if available
+        // Subtitles download only when embedding was enabled for the run.
         const dlSubtitles = document.getElementById('dl-subtitles');
-        dlSubtitles.style.display = 'block';
-        dlSubtitles.href = '/download-subtitles/' + data.job_id;
+        if (data.embed_subtitles !== false) {
+          dlSubtitles.style.display = 'block';
+          dlSubtitles.href = '/download-subtitles/' + data.job_id;
+        }
       }
       btn.disabled = false;
       btn.textContent = 'Translate';
       runActive = false;
+      if (cleanupBtn) cleanupBtn.disabled = false;
       clearActiveJob();
+      recordRecentJob(data);
       if (data.folder) { refreshFolderInfo(); refreshChecklist(); }
       return false;
     } else if (data.status === 'error') {
@@ -2073,31 +2111,43 @@
       btn.disabled = false;
       btn.textContent = 'Translate';
       runActive = false;
+      if (cleanupBtn) cleanupBtn.disabled = false;
       clearActiveJob();
+      recordRecentJob(data);
       if (data.folder) refreshFolderInfo();
       return false;
     }
     return false;
   }
 
-  async function poll(jobId) {
-    if (currentJobId !== jobId) return;
-    try {
-      const res = await fetch('/status/' + jobId);
-      const data = await res.json();
-      if (currentJobId !== jobId) return;
-      const live = applyJobStatus(data);
-      renderRunTime(data);
-      if (live) polling = setTimeout(() => poll(jobId), 1200);
-    } catch (err) {
-      renderRunTime(null);
-      runActive = false;
-      setStatus('error', 'Connection error');
-      errorText.textContent = String(err);
-      errorText.style.display = 'block';
-      btn.disabled = false;
-      btn.textContent = 'Translate';
-    }
+  function poll(jobId) {
+    if (polling) polling.cancel();
+    polling = pollUntil(
+      async () => {
+        const res = await fetch('/status/' + jobId);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      },
+      (data) => {
+        if (currentJobId !== jobId || !data || data.job_id !== jobId) return false;
+        const live = applyJobStatus(data);
+        renderRunTime(data);
+        return live;
+      },
+      {
+        interval: 1200,
+        onError: (err) => {
+          if (currentJobId !== jobId) return;
+          renderRunTime(null);
+          runActive = false;
+          if (cleanupBtn) cleanupBtn.disabled = false;
+          setStatus('error', 'Connection error');
+          errorText.textContent = String(err);
+          errorText.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = 'Translate';
+        },
+      });
   }
 
   // --- re-attach after a page reload -----------------------------------------
@@ -2113,13 +2163,15 @@
     try { localStorage.removeItem(ACTIVE_JOB_KEY); } catch (_) { /* ignore */ }
   }
 
-  async function restoreActiveJob() {
-    let jobId = null;
-    try { jobId = localStorage.getItem(ACTIVE_JOB_KEY); } catch (_) { return; }
-    if (!jobId) return;
+  // Attach the page to an existing job (reload re-attach or recent-runs).
+  async function attachJob(jobId) {
     try {
       const res = await fetch('/status/' + jobId);
-      if (res.status === 404) { clearActiveJob(); return; }
+      if (res.status === 404) {
+        clearActiveJob();
+        renderRecentJobs();
+        return;
+      }
       const data = await res.json();
       if (!data || data.job_id !== jobId) { clearActiveJob(); return; }
       currentJobId = jobId;
@@ -2128,11 +2180,19 @@
       renderRunTime(data);
       if (live) {
         showRunControls(true, false);
+        runActive = true;
         poll(jobId);
       }
     } catch (_) {
       // Server unreachable right now; keep the key so a later reload retries.
     }
+  }
+
+  async function restoreActiveJob() {
+    let jobId = null;
+    try { jobId = localStorage.getItem(ACTIVE_JOB_KEY); } catch (_) { return; }
+    if (!jobId) return;
+    await attachJob(jobId);
   }
 
   stopBtn.addEventListener('click', async () => {
@@ -2164,9 +2224,9 @@
         resumeBtn.disabled = false;
         return;
       }
-      if (polling) clearTimeout(polling);
+      if (polling) polling.cancel();
       errorText.style.display = 'none';
-      logEl.innerHTML = '';
+      logEl.innerHTML = ''; _logCache.delete(logEl);
       renderProgress(null);
       linksEl.style.display = 'none';
       showRunControls(true, false);
@@ -2200,15 +2260,17 @@
   async function submitRun(resume) {
     const file = fileInput.files[0];
     const folder = selectedFolder;
-    if (!file && !folder) return;
+    if (!file && !folder && !selectedLocalFile) return;
     if (resume && !folder) return;
 
-    if (polling) clearTimeout(polling);
+    if (polling) polling.cancel();
     linksEl.style.display = 'none';
     const dlSubtitlesReset = document.getElementById('dl-subtitles');
     if (dlSubtitlesReset) dlSubtitlesReset.style.display = 'none';
     errorText.style.display = 'none';
-    logEl.innerHTML = '';
+    logEl.innerHTML = ''; _logCache.delete(logEl);
+    _lastBatchName = '';
+    if (cleanupBtn) cleanupBtn.disabled = true;
     renderProgress(null);
     setStatus('running', folder ? 'Starting batch…' : 'Uploading…');
     btn.disabled = true;
@@ -2226,6 +2288,7 @@
 
     const form = new FormData();
     if (file) form.append('video', file);
+    else if (selectedLocalFile) form.append('local_file', selectedLocalFile);
     else form.append('folder', folder);
     // Folder batches only: continue from the on-disk checkpoint.
     if (resume) form.append('resume', 'true');
@@ -2238,9 +2301,8 @@
     form.append('original_volume', document.getElementById('original_volume').value);
     form.append('no_qa', document.getElementById('no_qa').checked);
     form.append('no_phrase_level', document.getElementById('no_phrase_level').checked);
-    form.append('demucs_model', document.getElementById('demucs_model').value);
-    // An empty diarization model selection means diarization is disabled.
-    form.append('no_diarize', document.getElementById('diarize_model').value === '');
+    form.append('no_separate_vocals', document.getElementById('no_separate_vocals').checked);
+    form.append('no_diarize', document.getElementById('no_diarize').checked);
 
     try {
       const res = await fetch('/translate', { method: 'POST', body: form });
@@ -2277,19 +2339,25 @@
     const toggle = document.getElementById('advanced-toggle');
     const header = document.getElementById('advanced-header');
     if (!content || !toggle) return;
+    // No explicit target: flip to the opposite of the current state. (Using
+    // `!== 'none'` here re-applied the current state, so clicks never opened
+    // the panel.)
     const open = typeof forceOpen === 'boolean'
       ? forceOpen
-      : content.style.display !== 'none';
+      : content.style.display === 'none';
     content.style.display = open ? 'block' : 'none';
     toggle.textContent = open ? '▼' : '▶';
     if (header) header.setAttribute('aria-expanded', String(open));
     saveSettings();
   }
+  document.getElementById('advanced-header')
+    ?.addEventListener('click', () => toggleAdvanced());
 
   // --- settings persistence ----------------------------------------------------
   // Remember the last used options so a reload or a new session starts from
-  // them. The source selection is deliberately not persisted (ephemeral machine
-  // state); the translation model is re-applied once its options load.
+  // them. Source/language/model persist; file and folder selections do not
+  // (ephemeral machine state); the translation model is re-applied once its
+  // options load.
   const SETTINGS_KEY = 'vdub.settings.v1';
   let pendingTranslateModel = '';
 
@@ -2304,6 +2372,8 @@
         original_volume: document.getElementById('original_volume').value,
         no_qa: document.getElementById('no_qa').checked,
         no_phrase_level: document.getElementById('no_phrase_level').checked,
+        no_separate_vocals: document.getElementById('no_separate_vocals').checked,
+        no_diarize: document.getElementById('no_diarize').checked,
         advancedOpen: document.getElementById('advanced-content').style.display !== 'none',
       }));
     } catch (_) { /* private mode */ }
@@ -2332,24 +2402,42 @@
     }
     setChecked('no_qa', s.no_qa);
     setChecked('no_phrase_level', s.no_phrase_level);
+    setChecked('no_separate_vocals', s.no_separate_vocals);
+    setChecked('no_diarize', s.no_diarize);
     pendingTranslateModel = s.translate_model || '';
     if (s.advancedOpen) toggleAdvanced(true);
   }
 
   ['speaker', 'language', 'source_language', 'translate_model',
-   'embed-subtitles', 'no_qa', 'no_phrase_level'].forEach(id => {
+   'embed-subtitles', 'no_qa', 'no_phrase_level',
+   'no_separate_vocals', 'no_diarize'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.addEventListener('change', saveSettings);
   });
   const volSlider = document.getElementById('original_volume');
-  if (volSlider) volSlider.addEventListener('input', saveSettings);
+  if (volSlider) volSlider.addEventListener('input', (e) => {
+    const v = document.getElementById('original-volume-value');
+    if (v) v.textContent = e.target.value;
+    saveSettings();
+  });
 
   // --- keyboard shortcuts -------------------------------------------------------
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && openModalEl) {
-      if (openModalEl.id === 'download-modal') closeDownloadModal();
-      else if (openModalEl.id === 'verify-modal') closeVerifyModal();
-      return;
+    if (openModalEl) {
+      if (e.key === 'Escape') { closeModal(openModalEl); return; }
+      // Keep Tab / Shift+Tab inside the open dialog.
+      if (e.key === 'Tab') {
+        const focusable = openModalEl.querySelectorAll(
+          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+        if (!focusable.length) return;
+        const first = focusable[0], last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault(); last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault(); first.focus();
+        }
+        return;
+      }
     }
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !btn.disabled) {
       e.preventDefault();
@@ -2360,128 +2448,9 @@
   // Initialize translation model dropdown on page load.
   loadSettings();
   loadTranslationModels();
+  refreshModelsStatus();
+  renderRecentJobs();
 
-  // --- demucs model status --------------------------------------------------
-  async function loadDemucsModels() {
-    try {
-      const res = await fetch('/demucs-models');
-      const data = await res.json();
-      window._demucsModels = data.models || [];
-      updateDemucsStatus();
-    } catch (err) {
-      console.warn('Could not load demucs models:', err);
-      const statusTxt = document.getElementById('demucs-status-txt');
-      if (statusTxt) statusTxt.textContent = 'Model: error';
-    }
-  }
-
-  function updateDemucsStatus() {
-    const sel = document.getElementById('demucs_model');
-    const statusTxt = document.getElementById('demucs-status-txt');
-    const btn = document.getElementById('download-demucs-btn');
-    if (!sel || !statusTxt) return;
-
-    const name = sel.value;
-    const models = window._demucsModels || [];
-    const m = models.find((x) => x.name === name);
-    
-    if (!m) {
-      statusTxt.textContent = 'Model: unknown';
-      if (btn) btn.style.display = 'none';
-      return;
-    }
-
-    // Check if the model is downloaded by querying the status endpoint
-    (async () => {
-      try {
-        const res = await fetch('/demucs-models/status/' + encodeURIComponent(name));
-        const data = await res.json();
-        if (data.downloaded) {
-          statusTxt.textContent = `Model: ${name} (downloaded)`;
-          if (btn) btn.style.display = 'none';
-        } else {
-          statusTxt.textContent = `Model: ${name} (not downloaded)`;
-          if (btn) {
-            btn.style.display = 'inline-block';
-            btn.onclick = () => startAudioModelDownload('demucs', name);
-          }
-        }
-      } catch (err) {
-        statusTxt.textContent = 'Model: error';
-        if (btn) btn.style.display = 'none';
-      }
-    })();
-  }
-
-  // Load demucs models on page load
-  loadDemucsModels();
-
-  // Update status when selection changes
-  const demucsSel = document.getElementById('demucs_model');
-  if (demucsSel) {
-    demucsSel.addEventListener('change', updateDemucsStatus);
-  }
-
-  // --- diarize model status --------------------------------------------------
-  async function loadDiarizeModels() {
-    try {
-      const res = await fetch('/diarize-models');
-      const data = await res.json();
-      window._diarizeModels = data.models || [];
-      updateDiarizeStatus();
-    } catch (err) {
-      console.warn('Could not load diarize models:', err);
-      const statusTxt = document.getElementById('diarize-status-txt');
-      if (statusTxt) statusTxt.textContent = 'Model: error';
-    }
-  }
-
-  function updateDiarizeStatus() {
-    const sel = document.getElementById('diarize_model');
-    const statusTxt = document.getElementById('diarize-status-txt');
-    const btn = document.getElementById('download-diarize-btn');
-    if (!sel || !statusTxt) return;
-
-    const name = sel.value;
-    
-    if (!name) {
-      statusTxt.textContent = 'Model: none selected';
-      if (btn) btn.style.display = 'none';
-      return;
-    }
-
-    // Check if the model is downloaded by querying the status endpoint
-    (async () => {
-      try {
-        const res = await fetch('/diarize-models/status/' + encodeURIComponent(name));
-        const data = await res.json();
-        if (data.downloaded) {
-          statusTxt.textContent = `Model: ${name} (downloaded)`;
-          if (btn) btn.style.display = 'none';
-        } else {
-          statusTxt.textContent = `Model: ${name} (not downloaded)`;
-          if (btn) {
-            btn.style.display = 'inline-block';
-            btn.onclick = () => startAudioModelDownload('diarization', name);
-          }
-        }
-      } catch (err) {
-        statusTxt.textContent = 'Model: error';
-        if (btn) btn.style.display = 'none';
-      }
-    })();
-  }
-
-  // Load diarize models on page load
-  loadDiarizeModels();
-
-  // Update status when selection changes
-  const diarizeSel = document.getElementById('diarize_model');
-  if (diarizeSel) {
-    diarizeSel.addEventListener('change', updateDiarizeStatus);
-  }
-
-  // Pick up a run that survived a page reload, if any.
   restoreActiveJob();
 </script>
 </body>

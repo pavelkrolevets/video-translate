@@ -840,8 +840,23 @@ def _write_checkpoint(path: Path, folder: Path, args, completed: list[str]) -> N
     }, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+def _batch_output_for(path: Path) -> Path:
+    """Where a batch run writes `path`'s dub: next to the original, like run_one."""
+    return path.with_name(path.stem + ".translated.mkv")
+
+
+def _already_translated(path: Path) -> bool:
+    """True when `path`'s dubbed output already sits next to it."""
+    return _batch_output_for(path).is_file()
+
+
 def run_batch(args) -> int:
     """Translate every media file in --folder, writing each result next to its original.
+
+    A file whose <stem>.translated.mkv already sits next to it is skipped (it is
+    already translated), as are files listed in the batch checkpoint. Progress
+    lines use the file's position among ALL media files in the folder, so a
+    resumed or partially-done folder still reports e.g. [batch 4/5].
 
     A checkpoint (.translate_checkpoint.json in the folder) lists the files that
     are already translated; it is written after every completed file, kept when
@@ -876,40 +891,52 @@ def run_batch(args) -> int:
         completed = [str(n) for n in data.get("completed", [])]
 
     all_files = collect_media_files(folder)
-    files = [p for p in all_files if p.name not in completed]
+    # Already translated = recorded in the checkpoint (resume) or the dubbed
+    # output already exists next to the source (e.g. a previous clean batch,
+    # which removed its checkpoint). Keep folder order for the checkpoint.
+    done_names = set(completed)
+    completed = [p.name for p in all_files
+                 if p.name in done_names or _already_translated(p)]
+    files = [p for p in all_files if p.name not in set(completed)]
     if not files:
         if not all_files:
             print(f"ERROR: no media files found in {folder}", file=sys.stderr)
             return 2
-        log(f"Resume: all {len(all_files)} file(s) already translated — "
-            f"removing {CHECKPOINT_NAME}", verbose)
+        log(f"All {len(all_files)} file(s) in {folder} already translated — "
+            f"nothing to do", verbose)
         ckpt_path.unlink(missing_ok=True)
         return 0
 
-    log(f"Batch mode: {len(files)} file(s) in {folder}"
-        + (f" (resuming; {len(completed)} already done)" if args.resume and completed else ""),
-        verbose)
+    log(f"Batch mode: {len(files)} file(s) to translate of {len(all_files)} "
+        f"in {folder} ({len(completed)} already translated)"
+        + (" (resuming)" if args.resume else ""), verbose)
     _write_checkpoint(ckpt_path, folder, args, completed)
 
     failures: list[str] = []
-    for i, path in enumerate(files, 1):
-        print(f"[batch {i}/{len(files)}] {path.name}", flush=True)
+    for path in files:
+        # Position among ALL media files in the folder, not just the ones
+        # still to do, so progress always reads as e.g. 4/5.
+        pos = all_files.index(path) + 1
+        print(f"[batch {pos}/{len(all_files)}] {path.name}", flush=True)
         args.input = path
         try:
             rc = run_one(args)
         except Exception as exc:  # noqa: BLE001  (one bad file must not stop the batch)
             log(f"  ERROR: {path.name} failed: {exc}", verbose)
+            print(f"[batch failed {pos}/{len(all_files)}] {path.name}", flush=True)
             failures.append(f"{path.name}: {exc}")
             continue
         if rc != 0:
+            print(f"[batch failed {pos}/{len(all_files)}] {path.name}", flush=True)
             failures.append(f"{path.name}: pipeline exited with code {rc}")
         else:
             completed.append(path.name)
             _write_checkpoint(ckpt_path, folder, args, completed)
-            log(f"  Wrote {path.with_name(path.stem + '.translated.mkv')}", verbose)
+            print(f"[batch done {pos}/{len(all_files)}] {path.name}", flush=True)
+            log(f"  Wrote {_batch_output_for(path)}", verbose)
 
-    ok = len(files) - len(failures)
-    print(f"Batch finished: {ok}/{len(files)} file(s) translated", flush=True)
+    print(f"Batch finished: {len(completed)}/{len(all_files)} "
+          f"file(s) translated", flush=True)
     for f in failures:
         print(f"FAILED: {f}", file=sys.stderr)
     if not failures:

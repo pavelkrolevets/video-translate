@@ -115,6 +115,123 @@ def test_checkpoint_lifecycle() -> None:
         check("checkpoint removed after a clean batch", not ckpt_path(folder).exists())
 
 
+def test_already_translated_skipped() -> None:
+    print("already-translated files skipped (output next to source):")
+    with tempfile.TemporaryDirectory() as td:
+        folder = make_folder(td, ["a.mkv", "b.mkv", "c.mkv"])
+        # a.mkv was dubbed by an earlier clean batch (its checkpoint is gone).
+        (folder / "a.translated.mkv").write_bytes(b"done")
+
+        args, code, err = parse(["--folder", str(folder)])
+        assert code == 0, err
+        seen: list[str] = []
+        out_lines: list[str] = []
+
+        def stub(a) -> int:
+            seen.append(str(a.input.name))
+            return 0
+
+        old = pipeline.run_one
+        pipeline.run_one = stub
+        try:
+            out, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+                rc = pipeline.run_batch(args)
+            out_lines = out.getvalue().splitlines()
+        finally:
+            pipeline.run_one = old
+
+        check("file with an existing output is not re-processed",
+              seen == ["b.mkv", "c.mkv"], str(seen))
+        check("batch succeeds", rc == 0, f"rc={rc}")
+        check("progress uses global positions (2/3, 3/3)",
+              "[batch 2/3] b.mkv" in out_lines and "[batch 3/3] c.mkv" in out_lines,
+              str(out_lines))
+        check("per-file done lines printed",
+              "[batch done 2/3] b.mkv" in out_lines
+              and "[batch done 3/3] c.mkv" in out_lines, str(out_lines))
+        check("final line counts the pre-done file",
+              "Batch finished: 3/3 file(s) translated" in out_lines, str(out_lines))
+        check("checkpoint removed after a clean batch", not ckpt_path(folder).exists())
+
+    with tempfile.TemporaryDirectory() as td:
+        folder = make_folder(td, ["a.mkv", "b.mkv"])
+        (folder / "a.translated.mkv").write_bytes(b"done")
+        (folder / "b.translated.mkv").write_bytes(b"done")
+        args, code, err = parse(["--folder", str(folder)])
+        assert code == 0, err
+        seen2: list[str] = []
+        pipeline.run_one = lambda a: seen2.append(str(a.input.name)) or 0
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = pipeline.run_batch(args)
+        finally:
+            pipeline.run_one = old
+        check("all already translated -> 0, nothing processed",
+              rc == 0 and seen2 == [], f"rc={rc} seen={seen2}")
+
+
+def test_batch_failed_line() -> None:
+    print("batch failure marker (rc != 0):")
+    with tempfile.TemporaryDirectory() as td:
+        folder = make_folder(td, ["a.mkv", "b.mkv"])
+
+        def stub_fail_one(a) -> int:
+            return 1 if a.input.name == "b.mkv" else 0
+
+        args, code, err = parse(["--folder", str(folder)])
+        assert code == 0, err
+        old = pipeline.run_one
+        pipeline.run_one = stub_fail_one
+        try:
+            out, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_buf):
+                rc = pipeline.run_batch(args)
+        finally:
+            pipeline.run_one = old
+        lines = out.getvalue().splitlines()
+        check("batch with one failure returns 1", rc == 1, f"rc={rc}")
+        check("[batch failed 2/2] printed",
+              "[batch failed 2/2] b.mkv" in lines, str(lines))
+        check("final line counts only the success",
+              "Batch finished: 1/2 file(s) translated" in lines, str(lines))
+        check("checkpoint kept for the failed file",
+              read_ckpt(folder) is not None
+              and read_ckpt(folder)["completed"] == ["a.mkv"], str(read_ckpt(folder)))
+
+
+def test_status_started_fields() -> None:
+    print("/status started/embed_subtitles fields:")
+    client = app.app.test_client()
+    with app._JOB_LOCK:
+        app.JOBS["startedjob"] = {
+            "status": "running", "log": [], "last_line": "", "progress": {},
+            "created_at": time.time() - 10, "started_at": time.time() - 4,
+            "input_path": "/videos/clip.mkv", "output_path": None,
+            "job_dir": None, "folder": None, "local_file": "/videos/clip.mkv",
+            "stop_requested": False, "proc": None, "error": None, "argv": [],
+            "embed_subtitles": False,
+        }
+        app.JOBS["queuedjob"] = dict(app.JOBS["startedjob"], status="queued",
+                                     started_at=None, embed_subtitles=True,
+                                     input_path=None, local_file=None)
+    try:
+        data = client.get("/status/startedjob").get_json()
+        check("started job reports started + started_elapsed",
+              data.get("started") is True and data.get("started_elapsed", 0) >= 3.0
+              and data.get("elapsed", 0) >= data["started_elapsed"], str(data))
+        check("embed_subtitles reported", data.get("embed_subtitles") is False, str(data))
+        check("input_name from input_path", data.get("input_name") == "clip.mkv", str(data))
+        data = client.get("/status/queuedjob").get_json()
+        check("queued job reports not started",
+              data.get("started") is False and data.get("started_elapsed") == 0.0, str(data))
+    finally:
+        with app._JOB_LOCK:
+            app.JOBS.pop("startedjob", None)
+            app.JOBS.pop("queuedjob", None)
+
+
 def test_stop_then_resume() -> None:
     print("stop (interrupt) then resume:")
     with tempfile.TemporaryDirectory() as td:
@@ -315,7 +432,7 @@ def test_ui_resume_route() -> None:
     old_runner = app._run_translation
 
     def stub_runner(job_id, input_path, output_path, *rest):
-        captured.append(rest[-1])  # folder is second-to-last, resume is last
+        captured.append(rest[-2])  # resume; the /resume route omits local_file
         done.set()
 
     app._run_translation = stub_runner
@@ -414,6 +531,9 @@ def test_ui_argv_and_markup() -> None:
 def main() -> int:
     test_cli_resume_guard()
     test_checkpoint_lifecycle()
+    test_already_translated_skipped()
+    test_batch_failed_line()
+    test_status_started_fields()
     test_stop_then_resume()
     test_resume_edge_cases()
     test_ui_stop_route()

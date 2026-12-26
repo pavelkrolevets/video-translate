@@ -917,6 +917,8 @@ _RE_QA_ROUND = re.compile(r"\bQA round (\d+)/(\d+)")
 _RE_TTS_CHUNK = re.compile(r"\[(\d+)/(\d+)\] synthesizing\b")
 _RE_QA_CHUNK = re.compile(r"\[chunk (\d+)/(\d+)\]")
 _RE_BATCH = re.compile(r"\[batch (\d+)/(\d+)\]\s+(.+)")
+_RE_BATCH_FILE_DONE = re.compile(r"\[batch done (\d+)/(\d+)\]\s+(.+)")
+_RE_BATCH_FILE_FAILED = re.compile(r"\[batch failed (\d+)/(\d+)\]\s+(.+)")
 _RE_BATCH_DONE = re.compile(r"Batch finished:")
 
 
@@ -942,6 +944,8 @@ class _PipelineProgress:
         self._percent = 0.0
         self._windows_total = 0
         self._batch = None        # (index, total, name) in --folder batch mode
+        self._batch_done = False  # the current batch file has finished
+        self._failures: list[str] = []  # batch files that failed this run
 
     def snapshot(self) -> dict:
         label, _ = _PIPELINE_STAGES.get(self._stage, ("", 0.0))
@@ -957,7 +961,10 @@ class _PipelineProgress:
             # per-file progress. Monotonic across files - a finished file sits
             # at i/total and the next [batch] line restarts from that value.
             snap["percent"] = round(((i - 1) + percent / 100.0) / total * 100.0, 1)
-            snap["batch"] = {"index": i, "total": total, "name": name}
+            snap["batch"] = {"index": i, "total": total, "name": name,
+                             "done": self._batch_done}
+        if self._failures:
+            snap["failures"] = list(self._failures)
         return snap
 
     def feed(self, line: str) -> None:
@@ -974,6 +981,7 @@ class _PipelineProgress:
         m = _RE_BATCH.search(text)
         if m:
             self._batch = (int(m.group(1)), int(m.group(2)), m.group(3).strip())
+            self._batch_done = False
             # Per-file state restarts for the next file; the whole-batch
             # percent in snapshot() stays monotonic because the index moved up.
             self._stage = 0
@@ -983,8 +991,35 @@ class _PipelineProgress:
             self._percent = 0.0
             return
 
+        m = _RE_BATCH_FILE_DONE.search(text)
+        if m:
+            # The file finished and its result is on disk; keep the batch
+            # tuple (snapshot() then reports i/total) but flag it done so the
+            # UI shows ✓ instead of ▶ until the next [batch] line.
+            self._batch = (int(m.group(1)), int(m.group(2)), m.group(3).strip())
+            self._batch_done = True
+            self._percent = 100.0
+            self._frac = 1.0
+            self._detail = "done"
+            self._step = "done"
+            return
+
+        m = _RE_BATCH_FILE_FAILED.search(text)
+        if m:
+            self._batch = (int(m.group(1)), int(m.group(2)), m.group(3).strip())
+            self._batch_done = False
+            name = m.group(3).strip()
+            if name not in self._failures:
+                self._failures.append(name)
+            self._percent = 100.0
+            self._frac = 1.0
+            self._detail = "failed"
+            self._step = "failed"
+            return
+
         if _RE_BATCH_DONE.search(text):
             self._batch = None
+            self._batch_done = False
             self._percent = 100.0
             self._frac = 1.0
             self._detail = "batch finished"
@@ -1177,7 +1212,9 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
                      demucs_model: str | None = None, no_diarize: bool = False,
                      source_language: str | None = None,
                      folder: str | None = None,
-                     resume: bool = False) -> None:
+                     resume: bool = False,
+                     no_separate_vocals: bool = False,
+                     local_file: bool = False) -> None:
     """Run the pipeline as a subprocess and stream its output into the job."""
     if folder is not None:
         # Batch mode: the pipeline walks the folder itself and writes each
@@ -1190,6 +1227,16 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
         ]
         if resume:
             argv.append("--resume")
+    elif local_file:
+        # Picked from disk via the native picker: run the pipeline directly on
+        # the original, with no --output, so the result is saved next to the
+        # source file (the pipeline's default) instead of a temp dir.
+        argv = [
+            str(VENV_PYTHON), str(PIPELINE), str(input_path),
+            "--speaker", speaker,
+            "--language", language,
+            "--original-volume", str(original_volume),
+        ]
     else:
         argv = [
             str(VENV_PYTHON), str(PIPELINE), str(input_path),
@@ -1216,6 +1263,8 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
         argv += ["--demucs-model", demucs_model]
     if no_diarize:
         argv.extend(["--no-diarize"])
+    if no_separate_vocals:
+        argv.extend(["--no-separate-vocals"])
     
     with _JOB_LOCK:
         job = JOBS[job_id]
@@ -1232,6 +1281,9 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
                 if JOBS[job_id].get("status") == "stopped":
                     return  # stopped from the queue before the pipeline started
                 JOBS[job_id]["status"] = "running"
+                # When the pipeline actually started (vs. waiting on the GPU
+                # semaphore as "queued") - elapsed/ETA count from here.
+                JOBS[job_id]["started_at"] = time.time()
             proc = subprocess.Popen(
                 argv,
                 stdout=subprocess.PIPE,
@@ -1291,19 +1343,23 @@ def index():
 
 @app.route("/translate", methods=["POST"])
 def translate():
-    # Either an uploaded video or a server-side folder to translate in batch.
+    # Either an uploaded video, a file picked from disk (native picker), or a
+    # server-side folder to translate in batch.
     folder_raw = (request.form.get("folder") or "").strip()
+    local_file_raw = (request.form.get("local_file") or "").strip()
     f = request.files.get("video")
     has_file = f is not None and f.filename != ""
-    if folder_raw and has_file:
+    chosen = sum(bool(x) for x in (folder_raw, local_file_raw, has_file))
+    if chosen > 1:
         return jsonify({"error": "Choose either a file or a folder, not both."}), 400
-    if not folder_raw and not has_file:
+    if not chosen:
         return jsonify({"error": "No video file uploaded."}), 400
 
     input_path = None
     output_path = None
     job_dir = None
     folder = None
+    local_file = None
     original_name = None
     if has_file:
         # Reject obviously non-media uploads before buffering them to disk.
@@ -1311,7 +1367,20 @@ def translate():
         ext = Path(original_name).suffix.lower()
         if ext not in ALLOWED_UPLOAD_EXTENSIONS:
             return jsonify({"error": f"Unsupported file type '{ext or '(no extension)'}'. "
-                                     "Upload a video or audio file (mkv, mp4, mov, wav, ...)."}), 400
+                                      "Upload a video or audio file (mkv, mp4, mov, wav, ...)."}), 400
+    elif local_file_raw:
+        # Picked on disk via /pick-file: validate again (the path is only
+        # stored client-side), then dub in place next to the source.
+        local_file = Path(local_file_raw).expanduser()
+        if not local_file.is_file():
+            return jsonify({"error": f"File not found: {local_file}"}), 400
+        if local_file.suffix.lower() not in ALLOWED_UPLOAD_EXTENSIONS:
+            return jsonify({"error": f"Unsupported file type '{local_file.suffix}'. "
+                                      "Pick a video or audio file (mkv, mp4, mov, wav, ...)."}), 400
+        if local_file.name.endswith(".translated.mkv"):
+            return jsonify({"error": "Pick the original file, not a translated result."}), 400
+        input_path = local_file
+        output_path = local_file.with_name(local_file.stem + ".translated.mkv")
     else:
         folder = Path(folder_raw).expanduser()
         if not folder.is_dir():
@@ -1336,6 +1405,7 @@ def translate():
     no_qa = request.form.get("no_qa") == "true"
     no_phrase_level = request.form.get("no_phrase_level") == "true"
     no_diarize = request.form.get("no_diarize") == "true"
+    no_separate_vocals = request.form.get("no_separate_vocals") == "true"
     demucs_model = (request.form.get("demucs_model") or "").strip() or None
     # Folder batches only: continue from the on-disk checkpoint instead of
     # starting over. The pipeline validates the checkpoint and refuses a
@@ -1368,6 +1438,7 @@ def translate():
             "output_path": str(output_path) if output_path else None,
             "job_dir": str(job_dir) if job_dir else None,
             "folder": str(folder) if folder else None,
+            "local_file": str(local_file) if local_file else None,
             "stop_requested": False,
             "proc": None,
             "error": None,
@@ -1381,6 +1452,7 @@ def translate():
             "no_qa": no_qa,
             "no_phrase_level": no_phrase_level,
             "no_diarize": no_diarize,
+            "no_separate_vocals": no_separate_vocals,
             "demucs_model": demucs_model,
         }
 
@@ -1389,7 +1461,8 @@ def translate():
         args=(job_id, input_path, output_path, speaker, language,
               translate_model, embed_subtitles, original_volume, no_qa, no_phrase_level,
               demucs_model, no_diarize, source_language,
-              str(folder) if folder else None, resume),
+              str(folder) if folder else None, resume, no_separate_vocals,
+              local_file is not None),
         daemon=True,
     )
     t.start()
@@ -1403,6 +1476,8 @@ def status(job_id: str):
         job = JOBS.get(job_id)
         if job is None:
             return jsonify({"error": "Unknown job."}), 404
+        started_at = job.get("started_at")
+        input_path = job.get("input_path")
         return jsonify({
             "job_id": job_id,
             "status": job["status"],
@@ -1411,7 +1486,16 @@ def status(job_id: str):
             "progress": job.get("progress"),
             "error": job.get("error"),
             "folder": job.get("folder"),
+            "local_file": job.get("local_file"),
+            "embed_subtitles": job.get("embed_subtitles"),
+            # Display name for recent-runs/history: the source file, or the
+            # folder for batch jobs.
+            "input_name": (Path(input_path).name if input_path
+                           else Path(job["folder"]).name if job.get("folder") else None),
+            "started": started_at is not None,
             "elapsed": time.time() - job["created_at"],
+            # Time since the pipeline actually spawned (excludes queue wait).
+            "started_elapsed": (time.time() - started_at) if started_at else 0.0,
         })
 
 
@@ -1458,7 +1542,7 @@ def resume_job(job_id: str):
         opts = {k: job.get(k) for k in (
             "speaker", "language", "source_language", "translate_model",
             "embed_subtitles", "original_volume", "no_qa", "no_phrase_level",
-            "no_diarize", "demucs_model")}
+            "no_diarize", "no_separate_vocals", "demucs_model")}
 
     new_id = uuid.uuid4().hex[:12]
     with _JOB_LOCK:
@@ -1485,7 +1569,8 @@ def resume_job(job_id: str):
         args=(new_id, None, None, opts["speaker"], opts["language"],
               opts["translate_model"], opts["embed_subtitles"], opts["original_volume"],
               opts["no_qa"], opts["no_phrase_level"], opts["demucs_model"],
-              opts["no_diarize"], opts["source_language"], folder, True),
+              opts["no_diarize"], opts["source_language"], folder, True,
+              bool(opts.get("no_separate_vocals"))),
         daemon=True,
     )
     t.start()
@@ -1506,6 +1591,10 @@ def open_folder(job_id: str):
         if job is None:
             abort(404)
         folder = job.get("folder")
+        # A file picked from disk was dubbed next to its source, so its
+        # results folder is the source file's directory.
+        if not folder and job.get("local_file"):
+            folder = str(Path(job["local_file"]).parent)
     if not folder or not Path(folder).is_dir():
         return jsonify({"error": "This job has no results folder."}), 400
     if sys.platform == "darwin":
@@ -2156,6 +2245,77 @@ def pick_folder():
     return jsonify({"folder": str(p)})
 
 
+def _native_file_dialog() -> str | None:
+    """Open a native file picker and return the chosen path, or None.
+
+    Same approach as _native_folder_dialog: macOS uses the native `choose
+    file` panel via osascript, other platforms fall back to tkinter.
+    Raises RuntimeError when no picker is available or the user cancels.
+    """
+    if sys.platform == "darwin":
+        script = ('POSIX path of (choose file with prompt '
+                  '"Choose a video file to translate")')
+        try:
+            result = subprocess.run(["osascript", "-e", script],
+                                    capture_output=True, text=True, timeout=300)
+        except FileNotFoundError as exc:
+            raise RuntimeError("osascript is not available") from exc
+        if result.returncode != 0:
+            raise RuntimeError("file selection cancelled"
+                               if "-128" in result.stderr else result.stderr.strip()
+                               or "file picker failed")
+        path = result.stdout.strip()
+        if not path:
+            raise RuntimeError("file selection cancelled")
+        return path
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError as exc:
+        raise RuntimeError("no native file picker available on this platform") from exc
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        path = filedialog.askopenfilename(
+            title="Choose a video file to translate",
+            filetypes=[("Video or audio", "*.mkv *.mp4 *.mov *.avi *.webm *.ts "
+                                     "*.wav *.mp3 *.flac *.ogg *.opus *.m4a"),
+                       ("All files", "*.*")])
+    finally:
+        root.destroy()
+    if not path:
+        raise RuntimeError("file selection cancelled")
+    return path
+
+
+@app.route("/pick-file", methods=["POST"])
+def pick_file():
+    """Open a native file dialog server-side and return the chosen path.
+
+    Like /pick-folder: the browser cannot hand a page an absolute path, but
+    this UI is served on the same machine. The path is only stored
+    client-side; /translate validates it again when the job starts.
+    """
+    try:
+        path = _native_file_dialog()
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"file picker failed: {exc}"}), 500
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return jsonify({"error": f"Not a file: {p}"}), 400
+    if p.suffix.lower() not in ALLOWED_UPLOAD_EXTENSIONS:
+        return jsonify({"error": f"Unsupported file type '{p.suffix}'."}), 400
+    if p.name.endswith(".translated.mkv"):
+        return jsonify({"error": "Pick the original file, not a translated result."}), 400
+    return jsonify({"file": str(p)})
+
+
+# folder -> (cached_at, (folder mtime, checkpoint signature), payload).
+_FOLDER_INFO_CACHE: dict[str, tuple[float, tuple, dict]] = {}
+
+
 @app.route("/folder-info")
 def folder_info():
     """Summarize a folder for the UI: media count, translated count, checkpoint.
@@ -2173,6 +2333,23 @@ def folder_info():
     folder = Path(raw).expanduser()
     if not folder.is_dir():
         return jsonify({"error": f"Folder not found: {folder}"}), 400
+
+    # Short cache: the checklist polls every ~2.4s and the scan stats every
+    # output; a 2s window keeps the cost down without hiding a just-finished
+    # file for long. The key includes the checkpoint's mtime/size as well -
+    # overwriting an existing checkpoint does not change the directory mtime.
+    try:
+        folder_mtime = folder.stat().st_mtime
+    except OSError:
+        folder_mtime = 0.0
+    try:
+        _ckpt_stat = (folder / ".translate_checkpoint.json").stat()
+        ckpt_sig = (_ckpt_stat.st_mtime, _ckpt_stat.st_size)
+    except OSError:
+        ckpt_sig = (0.0, 0)
+    cached = _FOLDER_INFO_CACHE.get(str(folder))
+    if cached and time.time() - cached[0] < 2.0 and cached[1] == (folder_mtime, ckpt_sig):
+        return jsonify(cached[2])
 
     media = [p for p in sorted(folder.iterdir())
              if p.is_file() and p.suffix.lower() in ALLOWED_UPLOAD_EXTENSIONS
@@ -2205,14 +2382,16 @@ def folder_info():
             done += 1
         files.append({"name": p.name, "done": is_done})
 
-    return jsonify({
+    payload = {
         "folder": str(folder),
         "total": len(media),
         "done": done,
         "remaining": len(media) - done,
         "files": files,
         "checkpoint": ckpt,
-    })
+    }
+    _FOLDER_INFO_CACHE[str(folder)] = (time.time(), (folder_mtime, ckpt_sig), payload)
+    return jsonify(payload)
 
 
 @app.route("/cleanup", methods=["POST"])
@@ -2220,13 +2399,21 @@ def cleanup():
     """Remove all temporary files/folders created by the UI and the pipeline.
 
     Only temp directories whose name matches the known prefixes are removed;
-    no other files in the system temp directory are touched.
+    no other files in the system temp directory are touched. Directories
+    belonging to queued/running jobs are skipped - deleting one would pull
+    the rug from under a live run.
     """
+    with _JOB_LOCK:
+        active_dirs = {job.get("job_dir") for job in JOBS.values()
+                       if job.get("status") in ("queued", "running")
+                       and job.get("job_dir")}
     temp_root = Path(tempfile.gettempdir())
     removed = 0
     failed = []
     for pattern in ("qwen3_ui_*", "qwen3_asr_tss_*"):
         for d in temp_root.glob(pattern):
+            if str(d) in active_dirs:
+                continue
             if d.is_dir():
                 try:
                     shutil.rmtree(d)

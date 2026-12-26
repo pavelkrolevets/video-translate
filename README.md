@@ -109,8 +109,10 @@ Options:
 ```
 Output & runs
 --folder DIR         Batch mode: translate every media file in DIR; each result is
-                     written next to its original (<stem>.translated.mkv). Previous
-                     outputs are skipped, so re-runs never re-translate their results
+                     written next to its original (<stem>.translated.mkv). Files that
+                     already have a <stem>.translated.mkv next to them are skipped, so
+                     re-runs never re-translate their results; progress reports each
+                     file's position among all files in the folder ([batch 4/5])
 --resume             With --folder: continue a stopped batch from its checkpoint
                      (.translate_checkpoint.json in the folder), skipping files that
                      are already translated; the checkpoint is removed when the batch
@@ -190,7 +192,7 @@ Speakers are detected with **DiariZen** (BUT Speech@FIT DiariZen toolkit, WavLM 
 
 The page has:
 
-- 📁 A file picker for the MKV video (up to 2 GB) — click or drag a file onto the card — or a folder chosen with **📁 Browse…**, which opens a native folder dialog on this machine: every video inside is translated in one batch and the results are saved next to the originals on disk (no download links).
+- 📁 A file picker for the MKV video (up to 2 GB) — click or drag a file onto the card — or **Browse on disk…**, which opens a native file dialog on this machine and saves the dubbed result next to the original (no upload/download) — or a folder chosen with **📁 Browse…**, which opens a native folder dialog on this machine: every video inside is translated in one batch and the results are saved next to the originals on disk (no download links). The folder view shows how many files there are, how many are already translated, which file is being processed, and a per-file checklist as the batch runs.
 - 🔍 **Check models** — verifies all five model snapshots are present (✅ all downloaded / ⚠️ N missing); ⬇️ **Download all models** fetches the missing ones into `models/` with a live status log.
 - 🎛️ Controls: speaker (default `Uncle_Fu`, or **Clone** to copy the voice from the original track), target language (dropdown, default `Russian`), source language (Auto-detect by default, or any of the 30 languages Qwen3-ASR supports), translation model, original-audio volume slider, subtitle embedding, QA / phrase-level toggles. The Demucs and diarization models are fixed (`mdx_extra` / DiariZen) and no longer offered as UI pickers.
 - 📊 **Live progress bar** — stage (Transcribing → Translating → Synthesizing → Mixing), percent and a detail line (current context window, dubbing unit, QA chunk), parsed from the pipeline log and shown above the streaming log.

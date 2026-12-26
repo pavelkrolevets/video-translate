@@ -100,7 +100,8 @@ def test_ui_argv_plumbing() -> None:
 
     params = list(inspect.signature(app._run_translation).parameters)
     check("_run_translation takes source_language before folder/resume",
-          params[-3:] == ["source_language", "folder", "resume"], str(params))
+          params.index("source_language") < params.index("folder")
+          < params.index("resume"), str(params))
 
     captured: list[list[str]] = []
 
