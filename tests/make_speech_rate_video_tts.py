@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Generate a speech-rate test video (4 tiers, ~1:12) with Qwen3-TTS.
+"""Generate a 5-minute speech-rate ramp test video (very slow -> very fast).
 
-Four tiers of continuous English narration (one topic, one voice) whose pace
-rises from ~110 wpm through ~150 and ~200 to ~500 wpm. Speech is
-synthesized with the project's Qwen3-TTS CustomVoice model, so the source text
-is known exactly and the voice is natural speech (unlike the old `say`-based
-ramp). The TTS model has no speed parameter and its natural pace varies widely
-between samples of the same text, so each tier synthesizes several takes
-(--takes) and keeps the one closest to its target wpm; the residual is
-time-stretched (pitch-preserved, librosa phase vocoder), clamped to
-MAX_STRETCH. The slow tier uses a slow-pace instruct, the fast and blazing
-tiers the repo's fast-pace instruct; the blazing tier is intentionally
-stretched far past natural pace (Qwen3-TTS tops out around ~200 wpm) so the
-fixture exercises very fast source speech.
+Six tiers of continuous English narration (one topic, one voice) whose pace
+rises from ~100 wpm through ~130, ~160 and ~200 to ~400 wpm, each ~47-49 s
+long, for a 5:00 video. Speech is synthesized with the project's Qwen3-TTS
+CustomVoice model, so the source text is known exactly and the voice is
+natural speech (unlike the old `say`-based ramp). The TTS model has no speed
+parameter and its natural pace varies widely between samples of the same
+text, so each tier synthesizes several takes (--takes) and keeps the one
+closest to its target wpm; the residual is time-stretched (pitch-preserved,
+librosa phase vocoder), clamped to MAX_STRETCH. The slowest tier uses a
+slow-pace instruct, the fast tiers the repo's fast-pace instruct; the fastest
+tier is intentionally stretched past natural pace (Qwen3-TTS tops out around
+~200 wpm, so 400 wpm needs roughly x2) so the fixture exercises very fast
+source speech.
 
 Writes:
-  tests/test_speech_rate.mkv          test video (H.264 + AAC 48 kHz stereo, ~1:00)
+  tests/test_speech_rate.mkv          test video (H.264 + AAC 48 kHz stereo, 5:00)
   tests/test_speech_rate.truth.json   ground truth: per-tier text, word count,
                                       start/end on the timeline, measured wpm
 
@@ -50,7 +51,7 @@ from vtlib.config import TTS_MODEL_PATH, NEUTRAL_INSTRUCT, FAST_PACE_INSTRUCT
 from vtlib.tts import trim_edges
 
 SR = 48000
-TOTAL_DURATION = 60.0   # 1:00
+TOTAL_DURATION = 300.0  # 5:00
 LEAD_IN = 1.0           # silence before the first tier
 TIER_GAP = 1.2          # silence between tiers (a paragraph break)
 WIDTH, HEIGHT = 854, 480
@@ -65,53 +66,117 @@ WIDTH, HEIGHT = 854, 480
 SLOW_INSTRUCT = ("Speak slowly and clearly, in a calm neutral tone, "
                  "pausing gently between phrases.")
 MAX_STRETCH = 3.5       # clamp for the pitch-preserved fit stretch (either way);
-                        # the blazing tier relies on the high end to reach 500 wpm
+                        # the fastest tier relies on ~x2 to reach 400 wpm
 TARGET_TIER_RMS_DBFS = -20.0  # per-tier loudness match: raw TTS takes vary widely
 
 TIERS = [
     {
-        "name": "slow", "target_wpm": 110, "instruct": SLOW_INSTRUCT,
+        "name": "very slow", "target_wpm": 100, "instruct": SLOW_INSTRUCT,
         "text": (
-            "Good evening, and welcome. Tonight we take a slow walk through the history "
-            "of the lighthouse. For thousands of years, sailors have looked to the shore "
-            "for a light in the dark."
+            "Good evening, and welcome. Tonight, we will take a slow walk through the history "
+            "of the lighthouse. For thousands of years, sailors have looked to the shore for a "
+            "light in the dark. The first lighthouses were simple fires, burning on hilltops "
+            "near busy harbors. The most famous of them stood in Alexandria, in Egypt. It was "
+            "more than one hundred meters tall, and it guided ships for over a thousand years. "
+            "Nothing of it remains today."
         ),
     },
     {
-        "name": "normal", "target_wpm": 150,
+        "name": "slow", "target_wpm": 130,
         "text": (
-            "For many centuries, lighthouses changed very little. They burned wood, then "
-            "coal, and later oil lamps. The keepers lived lonely lives. Every evening they "
-            "climbed the stairs, trimmed the wicks, and cleaned the soot from the glass. "
-            "If the flame went out during a storm, a ship could be lost."
+            "For many centuries after that, lighthouses changed very little. They burned wood, "
+            "then coal, and later candles and oil lamps. The keepers who tended them lived "
+            "lonely lives. Every evening they climbed the stairs, trimmed the wicks, and cleaned "
+            "the soot from the glass. If the flame went out during a storm, a ship could be "
+            "lost. So the keeper stayed awake through the night, listening to the wind and "
+            "watching the water. Many of them kept a diary, and some of those diaries still "
+            "survive. They describe long winters, broken windows, and the quiet pride of a job "
+            "done well. It was hard and honest work."
+        ),
+    },
+    {
+        "name": "normal", "target_wpm": 160,
+        "text": (
+            "Everything changed in the early nineteenth century, when a French physicist named "
+            "Augustin Fresnel designed a new kind of lens. Instead of one heavy piece of curved "
+            "glass, he arranged rings of prisms around a single lamp. The prisms bent the "
+            "scattered light into one powerful beam. A Fresnel lens could throw a light more "
+            "than thirty kilometers, using a flame no brighter than an ordinary household lamp. "
+            "Within a few decades, his design was installed in lighthouses all over the world. "
+            "Each lighthouse was also given its own pattern of flashes, so that a captain could "
+            "tell exactly which stretch of coast he was looking at, even in the middle of the "
+            "night. A long flash, two short ones, a pause, and the navigator knew precisely "
+            "where he was."
         ),
     },
     {
         "name": "fast", "target_wpm": 200, "instruct": FAST_PACE_INSTRUCT,
         "text": (
             "By the end of that century, engineers were building towers in places that had "
-            "seemed impossible. They anchored them to bare rocks in the open ocean. Workers "
-            "could only land for a few hours at low tide, so a single tower often took many "
-            "years to finish. When electricity arrived, the oil lamps were replaced by "
-            "bright electric bulbs."
+            "seemed impossible. They anchored them to bare rocks in the open ocean, where storm "
+            "waves could rise higher than a house. Workers could only land on those rocks for a "
+            "few hours at low tide, so a single tower often took many years to finish. Every "
+            "stone was cut on the mainland, numbered, shipped out one by one, and locked into "
+            "its neighbors like a giant puzzle. When electricity arrived, the oil lamps were "
+            "replaced by bright electric bulbs, and the heavy clockwork that turned the lens was "
+            "replaced by small electric motors. Radio beacons followed, then radar, and suddenly "
+            "a ship did not need to see the light at all to know where it was. The keepers began "
+            "to wonder how long their jobs would last. Some of them trained as radio operators, "
+            "some moved back to the mainland, and a few stayed on their rocks until the very "
+            "last day."
         ),
     },
     {
-        "name": "blazing", "target_wpm": 500, "instruct": FAST_PACE_INSTRUCT,
+        "name": "very fast", "target_wpm": 260, "instruct": FAST_PACE_INSTRUCT,
         "text": (
-            "Speed is the whole point now. Trains cut the travel time between ports to "
-            "hours. Cables carried warnings faster than any ship. The keepers learned to "
-            "read the telegraph while they trimmed the wicks. Storms still came, but the "
-            "lights never failed. By dawn the channel buoys had shifted, the tugs were "
-            "lined up, and the pilots were already aboard. Nothing waits for anyone on a "
-            "fast coast. You keep the light burning, you keep the rhythm, and the harbor "
-            "keeps its promise. That is the whole job, and it never slows down for "
-            "weather, war, or night."
+            "Today, almost every lighthouse in the world is automatic. There are no keepers "
+            "anymore, no diaries, and nobody climbing the stairs at sunset. A small computer "
+            "switches the lamp on and off, a solar panel charges the batteries, and a "
+            "technician visits a couple of times a year to check that everything still works. "
+            "Satellite navigation has made most of these towers unnecessary for large ships, "
+            "which now follow a dot on a screen instead of a light on the horizon. And yet many "
+            "countries have decided to keep their lighthouses running anyway. Small fishing "
+            "boats and sailing yachts still rely on them when their electronics fail, and the "
+            "towers have become symbols of safety, of patience, and of people who watched over "
+            "strangers they would never meet. Some lighthouses have been turned into museums, "
+            "some into small hotels, and a few into homes for artists and writers who want to "
+            "live at the very edge of the sea. Volunteers repaint them, historians collect the "
+            "old logbooks, and photographers travel across whole continents just to capture one "
+            "of them in a storm. In some places, you can even spend a night in the keeper's "
+            "cottage and switch on the light yourself."
+        ),
+    },
+    {
+        "name": "very very fast", "target_wpm": 400, "instruct": FAST_PACE_INSTRUCT,
+        "text": (
+            "Now, I promised to finish on time, so here is everything else, as quickly as I can "
+            "possibly say it. The tallest traditional lighthouse in Europe stands on a tiny "
+            "island off the coast of Brittany in France, and climbing it means more than three "
+            "hundred and sixty steps. The oldest lighthouse that still works is a Roman tower in "
+            "the north of Spain, built nearly two thousand years ago and still shining every "
+            "single night. On a remote island in Scotland, three keepers vanished without a "
+            "trace more than a century ago, and nobody has ever fully explained what happened to "
+            "them. In America, one famous lighthouse was moved almost a kilometer inland on "
+            "rails, because the sea was eating away the beach beneath it. Some keepers raised "
+            "whole families on rocks so small that the children were tied to a rope whenever "
+            "they played outside. Others grew vegetables in boxes of soil carried from the "
+            "mainland, kept goats and chickens, and taught their kids to read by lamplight. "
+            "Lighthouses have appeared in countless novels, paintings, songs, and films, and "
+            "every summer thousands of tourists climb them just to stand at the top and look at "
+            "the view. Engineers still study their designs, because a tower that survives two "
+            "hundred years of storms has a lot to teach us about building things that last. "
+            "Volunteers repaint them, historians collect the old logbooks, and photographers "
+            "travel across whole continents just to capture one of them in a storm. In some "
+            "places, you can even spend a night in the keeper's cottage and switch on the light "
+            "yourself. So the next time you see a light blinking "
+            "far away on a dark coast, remember the fire on the hill, the keeper with his lamp, "
+            "the lens of prisms, and the quiet machines that keep the light turning tonight. "
+            "Thank you very much for listening, and good night."
         ),
     },
 ]
 
-TIER_COLORS = [(24, 60, 110), (40, 110, 80), (160, 70, 30), (140, 40, 110)]
+TIER_COLORS = [(24, 60, 110), (30, 90, 120), (40, 110, 80), (140, 110, 30), (160, 70, 30), (150, 30, 40)]
 
 
 def word_count(text: str) -> int:

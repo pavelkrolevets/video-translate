@@ -32,7 +32,7 @@ Each discovered model is checked at two levels:
 Usage:
     .venv/bin/python tests/test_translation_models.py               # all checks
     .venv/bin/python tests/test_translation_models.py --structural-only
-    .venv/bin/python tests/test_translation_models.py --model Qwen3-8B
+    .venv/bin/python tests/test_translation_models.py --model Hy-MT3-1.8B
     .venv/bin/python tests/test_translation_models.py --list        # list discovered models and exit
 
 Exit code is 0 only if every check passed.
@@ -151,7 +151,9 @@ def _generate_text(model, tok, messages, device, max_new_tokens=64) -> tuple[str
     prompt = tok.apply_chat_template(messages, tokenize=False,
                                       add_generation_prompt=True,
                                       enable_thinking=False)
-    inputs = tok(prompt, return_tensors="pt").to(device)
+    # Drop tokenizer extras the model rejects in generate() (e.g. token_type_ids).
+    inputs = {k: v for k, v in tok(prompt, return_tensors="pt").to(device).items()
+              if k in ("input_ids", "attention_mask")}
     t0 = time.time()
     with torch.no_grad():
         output_ids = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)

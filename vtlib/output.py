@@ -11,7 +11,8 @@ from .units import subtitle_cues, wrap_cue_lines
 
 
 def step_write_timestamps(asr_result, output_path: Path, verbose: bool,
-                          speaker_segments: list[tuple[float, float, str]] | None = None) -> Path | None:
+                          speaker_segments: list[tuple[float, float, str]] | None = None,
+                          repaired_runs: int = 0) -> Path | None:
     """Write word/segment-level timestamps next to the output (sidecar JSON).
 
     Args:
@@ -26,9 +27,22 @@ def step_write_timestamps(asr_result, output_path: Path, verbose: bool,
     if not items:
         log("No timestamps to write.", verbose)
         return None
+    # Alignment coverage: how much of the transcript the aligner actually timed.
+    # Character-based (script-agnostic: whitespace word splits undercount CJK);
+    # residual zero-length items are the ones timing repair could not spread.
+    transcript_chars = len("".join(asr_result.text.split()))
+    aligned_chars = sum(len("".join(str(it.text).split())) for it in items)
     payload = {
         "language": asr_result.language,
         "text": asr_result.text,
+        "asr_coverage": {
+            "aligned_tokens": len(items),
+            "transcript_chars": transcript_chars,
+            "aligned_chars": aligned_chars,
+            "coverage": round(aligned_chars / transcript_chars, 4) if transcript_chars else 0.0,
+            "repaired_zero_length_runs": repaired_runs,
+            "zero_length_items": sum(1 for it in items if it.end_time - it.start_time < 0.02),
+        },
         "items": [
             {"text": it.text, "start_time": it.start_time, "end_time": it.end_time}
             for it in items

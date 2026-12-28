@@ -202,6 +202,31 @@ def test_cli_full_flag() -> None:
           err.strip()[:120])
 
 
+def test_cleanup_temp_dir() -> None:
+    print("temp-dir cleanup on exit:")
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / "qwen3_asr_tss_fake"
+        (d / "separated").mkdir(parents=True)
+        (d / "audio.wav").write_bytes(b"x")
+        (d / "separated" / "vocals.wav").write_bytes(b"x")
+        pipeline._cleanup_temp_dir(d, keep_temp=False, verbose=False)
+        check("temp dir removed when --keep-temp is off", not d.exists())
+
+        d.mkdir()
+        (d / "translated.wav").write_bytes(b"x")
+        pipeline._cleanup_temp_dir(d, keep_temp=True, verbose=False)
+        check("--keep-temp keeps the temp dir", d.is_dir() and (d / "translated.wav").exists())
+        pipeline._cleanup_temp_dir(d, keep_temp=False, verbose=False)
+        check("kept dir is removed on a later non-keep run", not d.exists())
+
+    run_one_src = inspect.getsource(pipeline.run_one)
+    run_update_src = inspect.getsource(pipeline.run_update)
+    check("run_one cleans its temp dir in finally",
+          "_cleanup_temp_dir(temp_dir, args.keep_temp, verbose)" in run_one_src)
+    check("run_update cleans its temp dir in finally",
+          "_cleanup_temp_dir(temp_dir, args.keep_temp, verbose)" in run_update_src)
+
+
 def test_pipeline_wiring() -> None:
     print("pipeline wiring (source checks):")
     run_one_src = inspect.getsource(pipeline.run_one)
@@ -223,6 +248,7 @@ def main() -> int:
     test_decision_guards()
     test_manifest_input_record()
     test_cli_full_flag()
+    test_cleanup_temp_dir()
     test_pipeline_wiring()
     print()
     if FAILURES:

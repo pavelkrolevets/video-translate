@@ -19,12 +19,18 @@
 # Usage:
 #   ./run_tests.sh                                      # run all tests
 #   ./run_tests.sh --audio /path/to/file.wav            # run diarization test with specific audio
-#   ./run_tests.sh --model Qwen3-8B                     # test only this translation model
-#   ./run_tests.sh --model Qwen3-8B --structural-only   # structural checks only (no model loading)
+#   ./run_tests.sh --model Hy-MT3-1.8B                  # test only this translation model
+#   ./run_tests.sh --model Hy-MT3-1.8B --structural-only # structural checks only (no model loading)
+#   ./run_tests.sh --fast-only                          # model-free suites only (no Demucs,
+#                                                       # full pipeline, diarization or
+#                                                       # translation-model runs)
 #
-# The translation models found under models/ are always listed; without
-# --model, a terminal run interactively asks which one to test, and
-# non-interactive runs (CI, piped stdin) test every model found.
+# The translation models found under models/ are always listed as a numbered
+# menu; without --model, a terminal run interactively asks which one(s) to
+# test (numbers, comma/space-separated, 'd' for the default, 'a' for all),
+# and non-interactive runs (CI, piped stdin) test every model found. The
+# full-pipeline test uses the first picked model (the default when 'a' or
+# no --model was given).
 #
 # The full pipeline test runs on the bundled speech-rate ramp (tests/test_speech_rate.mkv
 # end to end); every generated artifact (output video, SRT, sidecars, logs, reports)
@@ -71,6 +77,13 @@ model_test_args=()
 # Set to 1 when --model was passed on the command line; suppresses the
 # interactive model-selection prompt below.
 model_selected=0
+# Model names passed via --model, in pick order (validated after discovery).
+selected_models=()
+# Model the full-pipeline test runs with: first pick, else the default.
+pipeline_model=""
+# 1 = run only the model-free suites (skip Demucs, full pipeline, diarization
+# and translation-model tests), then exit.
+fast_only=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -82,11 +95,14 @@ while [ "$#" -gt 0 ]; do
       echo "Options:"
       echo "  --audio PATH        Audio file for diarization test (default: bundled sample or generated sine tone)"
       echo "  --model NAME        Test only this translation model under models/ (repeatable;"
-      echo "                      default: ask which model to use on a terminal, or test"
-      echo "                      every model found when stdin is not a terminal)"
+      echo "                      validated against the models found under models/;"
+      echo "                      default: interactive numbered pick on a terminal, or"
+      echo "                      test every model found when stdin is not a terminal)"
       echo "  --structural-only   Translation models: run the structural checks only (do not load"
       echo "                      the models; useful when GPU memory is too tight for the"
       echo "                      functional check)"
+      echo "  --fast-only         Run only the model-free suites and exit (no Demucs, full"
+      echo "                      pipeline, diarization or translation-model runs)"
       echo "  --help, -h          Show this help message"
       exit 0
       ;;
@@ -104,16 +120,22 @@ while [ "$#" -gt 0 ]; do
         exit 1
       fi
       model_test_args+=(--model "$2")
+      selected_models+=("$2")
       model_selected=1
       shift 2
       ;;
     --model=*)
       model_test_args+=(--model "${1#*=}")
+      selected_models+=("${1#*=}")
       model_selected=1
       shift
       ;;
     --structural-only)
       model_test_args+=(--structural-only)
+      shift
+      ;;
+    --fast-only)
+      fast_only=1
       shift
       ;;
     *)
@@ -143,57 +165,176 @@ if [ -f "tests/test_translation_models.py" ]; then
 $("$PY" tests/test_translation_models.py --list 2>/dev/null || true)
 EOF
 
+  # The default translation model (vtlib.config.TRANSLATE_MODEL_PATH),
+  # marked in the menu and used by the full-pipeline test when 'all' is picked.
+  # tail -n 1: importing vtlib prints a third-party banner to stdout.
+  default_model="$("$PY" -c 'from vtlib.config import TRANSLATE_MODEL_PATH; print(TRANSLATE_MODEL_PATH.name)' 2>/dev/null | tail -n 1 || true)"
+
   if [ "${#translation_models[@]}" -eq 0 ]; then
+    if [ "$model_selected" -eq 1 ]; then
+      echo "ERROR: --model given but no translation models were found under models/." >&2
+      exit 1
+    fi
     echo "WARNING: no translation models found under models/ - the translation-model tests will have nothing to check."
   else
-    echo "Translation models available under models/:"
-    for model_name in "${translation_models[@]}"; do
-      echo "  - $model_name"
+    # Validate --model picks against what was actually discovered, before
+    # the (long) suite runs, instead of failing deep inside it.
+    # ${arr[@]+...} guard: macOS bash 3.2 aborts expanding an empty array under set -u.
+    for requested in ${selected_models[@]+"${selected_models[@]}"}; do
+      found=0
+      for model_name in "${translation_models[@]}"; do
+        [ "$model_name" = "$requested" ] && { found=1; break; }
+      done
+      if [ "$found" -eq 0 ]; then
+        echo "ERROR: model '$requested' was not found under models/." >&2
+        echo "Downloaded translation models:" >&2
+        for model_name in "${translation_models[@]}"; do echo "  - $model_name" >&2; done
+        exit 1
+      fi
     done
+
+    echo "Downloaded translation models:"
+    i=1
+    for model_name in "${translation_models[@]}"; do
+      marker=""
+      [ "$model_name" = "$default_model" ] && marker=" (default)"
+      printf "  %d) %s%s\n" "$i" "$model_name" "$marker"
+      i=$((i + 1))
+    done
+    echo "  a) all models"
 
     if [ "$model_selected" -eq 0 ]; then
       if [ -t 0 ]; then
-        echo "  a) all models"
         while true; do
-          printf "Select model to test (1-%d, a=all) [a]: " "${#translation_models[@]}"
+          printf "Select model(s) to test (numbers, comma/space-separated, d=default, a=all) [a]: "
           selection=""
           read -r selection || { echo; selection="a"; }
-          case "$selection" in
-            ""|a|A|all)
-              echo "Selected: all translation models"
-              break
-              ;;
-            *[!0-9]*)
-              echo "  Invalid selection: '$selection' (enter a number or 'a')." >&2
-              continue
-              ;;
-          esac
-          if [ "$selection" -ge 1 ] && [ "$selection" -le "${#translation_models[@]}" ]; then
-            model_test_args+=(--model "${translation_models[$((selection - 1))]}")
-            echo "Selected: ${translation_models[$((selection - 1))]}"
+          picks=()
+          valid=1
+          for token in $(printf '%s' "$selection" | tr ',' ' '); do
+            case "$token" in
+              ""|a|A|all)
+                echo "Selected: all translation models"
+                picks=()
+                valid=2
+                break
+                ;;
+              d|D|default)
+                if [ -n "$default_model" ]; then
+                  for model_name in "${translation_models[@]}"; do
+                    if [ "$model_name" = "$default_model" ]; then
+                      picks+=("$model_name")
+                      break 2
+                    fi
+                  done
+                fi
+                echo "  Default model '$default_model' is not downloaded." >&2
+                valid=0
+                break
+                ;;
+              *[!0-9]*)
+                valid=0; break
+                ;;
+            esac
+            if [ "$token" -ge 1 ] && [ "$token" -le "${#translation_models[@]}" ]; then
+              pick="${translation_models[$((token - 1))]}"
+              dup=0
+              for existing in ${picks[@]+"${picks[@]}"}; do [ "$existing" = "$pick" ] && dup=1; done
+              [ "$dup" -eq 0 ] && picks+=("$pick")
+            else
+              valid=0; break
+            fi
+          done
+          [ "$valid" -eq 2 ] && break
+          if [ "$valid" -eq 1 ] && [ "${#picks[@]}" -gt 0 ]; then
+            for pick in "${picks[@]}"; do model_test_args+=(--model "$pick"); done
+            selected_models=("${picks[@]}")
+            echo "Selected: ${picks[*]}"
             break
           fi
-          echo "  Invalid selection: '$selection' (enter 1-${#translation_models[@]} or 'a')." >&2
+          echo "  Invalid selection: '$selection' (enter 1-${#translation_models[@]}, d, or a)." >&2
         done
       else
         echo "NOTE: stdin is not a terminal - testing ALL translation models (pass --model to choose)."
       fi
+    else
+      echo "Selected: ${selected_models[*]}"
     fi
+
+    # The full-pipeline test runs once: use the first pick, else the
+    # default when downloaded, else the first discovered model.
+    if [ "${#selected_models[@]}" -gt 0 ]; then
+      pipeline_model="${selected_models[0]}"
+    elif [ -n "$default_model" ]; then
+      for model_name in "${translation_models[@]}"; do
+        if [ "$model_name" = "$default_model" ]; then pipeline_model="$model_name"; break; fi
+      done
+    fi
+    [ -z "$pipeline_model" ] && pipeline_model="${translation_models[0]}"
+    echo "Full-pipeline test will use translation model: $pipeline_model"
   fi
 fi
 
 overall_status=0
 
+# --- Stage timing ------------------------------------------------------------
+# Each stage records its name, wall-clock seconds and pass/fail here; the final
+# table (printed at the end, and in --fast-only mode) lists them, with the
+# full-pipeline sub-stages (extract/separate/asr/...) read from its results JSON.
+SUITE_START=$SECONDS
+declare -a STAGE_NAMES=() STAGE_SECS=() STAGE_RESULTS=()
+STAGE_CUR=""; STAGE_START=0
+
+fmt_duration() { # seconds -> "45s" or "11m 02s"
+  local s=$1
+  if [ "$s" -lt 60 ]; then printf "%ss" "$s"; else printf "%dm %02ds" $((s / 60)) $((s % 60)); fi
+}
+record_stage() { # name, seconds, 0|1
+  STAGE_NAMES+=("$1"); STAGE_SECS+=("$2"); STAGE_RESULTS+=("$3")
+}
+stage_begin() { STAGE_CUR="$1"; STAGE_START=$SECONDS; }
+stage_end() { # 0 pass, 1 fail (also sets overall_status)
+  record_stage "$STAGE_CUR" $((SECONDS - STAGE_START)) "$1"
+  if [ "$1" -eq 0 ]; then echo "$STAGE_CUR passed."; else echo "$STAGE_CUR FAILED." >&2; overall_status=1; fi
+}
+print_timing_table() {
+  echo
+  echo "==================== Timing ===================="
+  printf "%-48s %10s  %s\n" "STAGE" "TIME" "RESULT"
+  local i r
+  for i in "${!STAGE_NAMES[@]}"; do
+    r="passed"; [ "${STAGE_RESULTS[$i]}" -ne 0 ] && r="FAILED"
+    printf "%-48s %10s  %s\n" "${STAGE_NAMES[$i]}" "$(fmt_duration "${STAGE_SECS[$i]}")" "$r"
+  done
+  printf "%-48s %10s  %s\n" "TOTAL (wall clock)" "$(fmt_duration $((SECONDS - SUITE_START)))" ""
+  echo "================================================="
+}
+record_pipeline_stages() { # results JSON path: append indented sub-rows
+  [ -f "$1" ] || return 0
+  local parsed
+  parsed=$("$PY" - "$1" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    for name, info in d.get("stages", {}).items():
+        print(f"{name}\t{int(round(info.get('duration_s', 0)))}\t{info.get('status', '?')}")
+except Exception:
+    pass
+PYEOF
+)
+  local name secs status
+  while IFS=$'\t' read -r name secs status; do
+    [ -n "$name" ] || continue
+    record_stage "  pipeline: $name" "$secs" "$([ "$status" = "ok" ] && echo 0 || echo 1)"
+  done <<< "$parsed"
+}
+
 # --- Unit tests (model-free: numbered-output parser, windowing, fit
 # classification, placement pause/stretch/push). Fast, no GPU - runs first.
 if [ -f "tests/test_translation_fit.py" ]; then
   echo "Running model-free unit tests..."
-  if "$PY" tests/test_translation_fit.py; then
-    echo "Unit tests passed."
-  else
-    echo "Unit tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Unit tests"
+  if "$PY" tests/test_translation_fit.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -201,12 +342,8 @@ fi
 # helpers the QA loops use, against stub models). No GPU.
 if [ -f "tests/test_qa_batch.py" ]; then
   echo "Running batched-QA unit tests..."
-  if "$PY" tests/test_qa_batch.py; then
-    echo "Batched-QA unit tests passed."
-  else
-    echo "Batched-QA unit tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Batched-QA unit tests"
+  if "$PY" tests/test_qa_batch.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -214,12 +351,8 @@ fi
 # stem round-trip, and the edit->hash diff that --update relies on). No GPU.
 if [ -f "tests/test_dub_cache.py" ]; then
   echo "Running dub-cache unit tests..."
-  if "$PY" tests/test_dub_cache.py; then
-    echo "Dub-cache unit tests passed."
-  else
-    echo "Dub-cache unit tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Dub-cache unit tests"
+  if "$PY" tests/test_dub_cache.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -227,12 +360,8 @@ fi
 # edited sidecar against the manifest and decides reuse / resynth / delete). No GPU.
 if [ -f "tests/test_update_plan.py" ]; then
   echo "Running update-plan unit tests..."
-  if "$PY" tests/test_update_plan.py; then
-    echo "Update-plan unit tests passed."
-  else
-    echo "Update-plan unit tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Update-plan unit tests"
+  if "$PY" tests/test_update_plan.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -240,12 +369,8 @@ fi
 # parse_args - --update-qa / --allow-reseparate are update-mode-only). No GPU.
 if [ -f "tests/test_update_cli.py" ]; then
   echo "Running update-CLI tests..."
-  if "$PY" tests/test_update_cli.py; then
-    echo "Update-CLI tests passed."
-  else
-    echo "Update-CLI tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Update-CLI tests"
+  if "$PY" tests/test_update_cli.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -253,12 +378,8 @@ fi
 # and the status page markup that renders it). No GPU.
 if [ -f "tests/test_ui_progress.py" ]; then
   echo "Running UI-progress tests..."
-  if "$PY" tests/test_ui_progress.py; then
-    echo "UI-progress tests passed."
-  else
-    echo "UI-progress tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "UI-progress tests"
+  if "$PY" tests/test_ui_progress.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -266,12 +387,8 @@ fi
 # validation against the Qwen3-ASR language list, plus the UI dropdown). No GPU.
 if [ -f "tests/test_source_language.py" ]; then
   echo "Running source-language tests..."
-  if "$PY" tests/test_source_language.py; then
-    echo "Source-language tests passed."
-  else
-    echo "Source-language tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Source-language tests"
+  if "$PY" tests/test_source_language.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -279,12 +396,8 @@ fi
 # time-constrained chunk splitting the translation windows pack against). No GPU.
 if [ -f "tests/test_adaptive_chunking.py" ]; then
   echo "Running adaptive-chunking tests..."
-  if "$PY" tests/test_adaptive_chunking.py; then
-    echo "Adaptive-chunking tests passed."
-  else
-    echo "Adaptive-chunking tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Adaptive-chunking tests"
+  if "$PY" tests/test_adaptive_chunking.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -292,12 +405,8 @@ fi
 # loop with a stubbed pipeline, plus the UI folder route). No GPU.
 if [ -f "tests/test_folder_batch.py" ]; then
   echo "Running folder-batch tests..."
-  if "$PY" tests/test_folder_batch.py; then
-    echo "Folder-batch tests passed."
-  else
-    echo "Folder-batch tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Folder-batch tests"
+  if "$PY" tests/test_folder_batch.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -305,12 +414,8 @@ fi
 # /pick-folder route behind the UI's Browse button, with the dialog stubbed). No GPU.
 if [ -f "tests/test_folder_picker.py" ]; then
   echo "Running folder-picker tests..."
-  if "$PY" tests/test_folder_picker.py; then
-    echo "Folder-picker tests passed."
-  else
-    echo "Folder-picker tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Folder-picker tests"
+  if "$PY" tests/test_folder_picker.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -318,12 +423,8 @@ fi
 # pipeline, the /stop and /resume routes, and the UI buttons). No GPU.
 if [ -f "tests/test_stop_resume.py" ]; then
   echo "Running stop/resume tests..."
-  if "$PY" tests/test_stop_resume.py; then
-    echo "Stop/resume tests passed."
-  else
-    echo "Stop/resume tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Stop/resume tests"
+  if "$PY" tests/test_stop_resume.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -332,12 +433,8 @@ fi
 # manager stubbed). No GPU.
 if [ -f "tests/test_ui_polish.py" ]; then
   echo "Running UI-polish tests..."
-  if "$PY" tests/test_ui_polish.py; then
-    echo "UI-polish tests passed."
-  else
-    echo "UI-polish tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "UI-polish tests"
+  if "$PY" tests/test_ui_polish.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -345,26 +442,19 @@ fi
 # dub cache, the --full CLI guards, manifest input records and pipeline wiring). No GPU.
 if [ -f "tests/test_auto_update.py" ]; then
   echo "Running auto-update tests..."
-  if "$PY" tests/test_auto_update.py; then
-    echo "Auto-update tests passed."
-  else
-    echo "Auto-update tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Auto-update tests"
+  if "$PY" tests/test_auto_update.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
 # --- Tempo-shift tests (model-free: the --max-tempo-shift CLI ceiling raised to 4.0
 # for very fast source speech, the placement stretch it unlocks past the old x1.30
-# cap, and the widened classify_unit_fit band). No GPU.
+# cap, the --allow-extreme-tempo gating of the tail ratchet/catch-up caps, and the
+# widened classify_unit_fit band). No GPU.
 if [ -f "tests/test_tempo_shift.py" ]; then
   echo "Running tempo-shift tests..."
-  if "$PY" tests/test_tempo_shift.py; then
-    echo "Tempo-shift tests passed."
-  else
-    echo "Tempo-shift tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Tempo-shift tests"
+  if "$PY" tests/test_tempo_shift.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -372,13 +462,40 @@ fi
 # device and falls back to CPU only if it cannot load there; from_pretrained is mocked). No GPU.
 if [ -f "tests/test_gpu_embedding.py" ]; then
   echo "Running GPU-embedding tests..."
-  if "$PY" tests/test_gpu_embedding.py; then
-    echo "GPU-embedding tests passed."
-  else
-    echo "GPU-embedding tests FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "GPU-embedding tests"
+  if "$PY" tests/test_gpu_embedding.py; then stage_end 0; else stage_end 1; fi
   echo
+fi
+
+# --- Mux tests (model-free: step_mux puts the translated track first and as
+# the sole default audio stream; synthetic inputs via ffmpeg, probed with
+# ffprobe, skips cleanly when ffmpeg is unavailable). No GPU.
+if [ -f "tests/test_mux.py" ]; then
+  echo "Running mux tests..."
+  stage_begin "Mux tests"
+  if "$PY" tests/test_mux.py; then stage_end 0; else stage_end 1; fi
+  echo
+fi
+
+# --- File-picker tests (model-free: the native single-file dialog and the
+# /pick-file route, with the dialog stubbed). No GPU.
+if [ -f "tests/test_file_picker.py" ]; then
+  echo "Running file-picker tests..."
+  stage_begin "File-picker tests"
+  if "$PY" tests/test_file_picker.py; then stage_end 0; else stage_end 1; fi
+  echo
+fi
+
+# --- Fast-only stop: the suites above are all model-free. With --fast-only,
+# skip the Demucs, full-pipeline, diarization and translation-model stages.
+if [ "$fast_only" -eq 1 ]; then
+  print_timing_table
+  if [ "$overall_status" -eq 0 ]; then
+    echo "All fast (model-free) tests passed."
+  else
+    echo "Fast (model-free) tests FAILED (exit $overall_status)." >&2
+  fi
+  exit "$overall_status"
 fi
 
 # --- Demucs separation test (functional: runs the real vocal separation on a
@@ -386,18 +503,16 @@ fi
 # model - no translation/TTS models - so it runs before the full pipeline.
 if [ -f "tests/test_demucs_fix.py" ]; then
   echo "Running demucs separation test..."
-  if "$PY" tests/test_demucs_fix.py; then
-    echo "Demucs separation test passed."
-  else
-    echo "Demucs separation test FAILED." >&2
-    overall_status=1
-  fi
+  stage_begin "Demucs separation test"
+  if "$PY" tests/test_demucs_fix.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
 # --- Full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux) ---
 if [ -f "tests/test_full_pipeline.py" ]; then
   echo "Running full pipeline test (Demucs + Diarization + ASR + Translation + TTS + Mux)..."
+  stage_begin "Full pipeline test"
+  PIPELINE_OK=0
   
   # Use the bundled speech-rate ramp test input (5-minute ramp: very slow -> very very fast)
   TEST_INPUT="$PROJECT_DIR/tests/test_speech_rate.mkv"
@@ -405,7 +520,7 @@ if [ -f "tests/test_full_pipeline.py" ]; then
   
   if [ ! -f "$TEST_INPUT" ]; then
     echo "ERROR: Test input not found: $TEST_INPUT" >&2
-    overall_status=1
+    stage_end 1
   else
     # Clean outputs from any previous run before starting: the current
     # tests/outputs/ location plus legacy artifacts directly in tests/.
@@ -430,8 +545,12 @@ if [ -f "tests/test_full_pipeline.py" ]; then
           "$PROJECT_DIR/tests/test_timestamps.json" \
           "$PROJECT_DIR/tests/pipeline.log"
 
-    # Run the test and capture output
-    if "$PY" tests/test_full_pipeline.py "$TEST_INPUT" "$TEST_OUTPUT" --verbose 2>&1 | tee "$OUTPUTS_DIR/pipeline.log"; then
+    # Run the test and capture output (with the translation model picked above)
+    pipeline_args=("$TEST_INPUT" "$TEST_OUTPUT" --verbose)
+    if [ -n "$pipeline_model" ]; then
+      pipeline_args+=(--translate-model "$pipeline_model")
+    fi
+    if "$PY" tests/test_full_pipeline.py "${pipeline_args[@]}" 2>&1 | tee "$OUTPUTS_DIR/pipeline.log"; then
       if [ -f "$TEST_OUTPUT" ]; then
         echo "Pipeline output file: $TEST_OUTPUT"
         ls -lh "$TEST_OUTPUT"
@@ -458,6 +577,7 @@ if [ -f "tests/test_full_pipeline.py" ]; then
         
         if [ "$overall_status" -eq 0 ]; then
           echo "PIPELINE TEST PASSED"
+          PIPELINE_OK=1
         else
           echo "PIPELINE TEST FAILED"
           overall_status=1
@@ -470,6 +590,9 @@ if [ -f "tests/test_full_pipeline.py" ]; then
       echo "ERROR: Pipeline test failed" >&2
       overall_status=1
     fi
+    # Record the stage (and its sub-stages) before the final echo.
+    if [ "$PIPELINE_OK" -eq 1 ]; then stage_end 0; else stage_end 1; fi
+    record_pipeline_stages "$OUTPUTS_DIR/pipeline_test_results.json"
   fi
   echo
 fi
@@ -504,20 +627,19 @@ fi
 
 if [ ! -f "$diarization_audio" ]; then
   echo "ERROR: Audio file not found: $diarization_audio" >&2
+  stage_begin "Diarization test"
+  stage_end 1
+  print_timing_table
   exit 1
 fi
 
 test_script="$PROJECT_DIR/test_diarization_infer.py"
+stage_begin "Diarization test"
 if [ -f "$test_script" ]; then
-  if "$PY" "$test_script" --audio "$diarization_audio"; then
-    echo "Diarization test passed."
-  else
-    echo "Diarization test FAILED." >&2
-    overall_status=1
-  fi
+  if "$PY" "$test_script" --audio "$diarization_audio"; then stage_end 0; else stage_end 1; fi
 else
   echo "ERROR: Test script not found: $test_script" >&2
-  overall_status=1
+  stage_end 1
 fi
 echo
 
@@ -526,29 +648,21 @@ echo
 # (default: every model under models/); --structural-only skips loading them.
 if [ -f "tests/test_translation_models.py" ]; then
   echo "Running translation-model tests..."
+  stage_begin "Translation-model tests"
   # ${model_test_args[@]+...} guard: macOS ships bash 3.2, where expanding an
   # empty array under `set -u` would abort the script.
-  if "$PY" tests/test_translation_models.py ${model_test_args[@]+"${model_test_args[@]}"}; then
-    echo "Translation-model tests passed."
-  else
-    echo "Translation-model tests FAILED." >&2
-    overall_status=1
-  fi
+  if "$PY" tests/test_translation_models.py ${model_test_args[@]+"${model_test_args[@]}"}; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
 # --- Dubbing quality suite --------------------------------------------------
 if [ -f "tests/test_dubbing_quality.py" ] && [ -f "$OUTPUTS_DIR/test_speech_rate.translated.mkv" ]; then
   echo "Running dubbing-quality suite..."
+  stage_begin "Quality checks"
   if "$PY" tests/test_dubbing_quality.py \
       "$PROJECT_DIR/tests/test_speech_rate.mkv" \
       "$OUTPUTS_DIR/test_speech_rate.translated.mkv" \
-      --json "$OUTPUTS_DIR/test_speech_rate.translated.quality.json"; then
-    echo "Quality checks passed."
-  else
-    echo "Quality checks FAILED." >&2
-    overall_status=1
-  fi
+      --json "$OUTPUTS_DIR/test_speech_rate.translated.quality.json"; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -556,14 +670,10 @@ fi
 # video must carry an extractable subtitle stream with real cues).
 if [ -f "tests/test_subtitle_embedding.py" ] && [ -f "$OUTPUTS_DIR/test_speech_rate.translated.mkv" ]; then
   echo "Running subtitle embedding test..."
+  stage_begin "Subtitle embedding test"
   if "$PY" tests/test_subtitle_embedding.py \
       "$PROJECT_DIR/tests/test_speech_rate.mkv" \
-      "$OUTPUTS_DIR/test_speech_rate.translated.mkv"; then
-    echo "Subtitle embedding test passed."
-  else
-    echo "Subtitle embedding test FAILED." >&2
-    overall_status=1
-  fi
+      "$OUTPUTS_DIR/test_speech_rate.translated.mkv"; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -610,16 +720,12 @@ EOF
   fi
   
   # Run the subtitle timing test
+  stage_begin "Subtitle timing test"
   if "$PY" tests/test_subtitle_timing.py \
     "$PROJECT_DIR/tests/test_speech_rate.mkv" \
     "$OUTPUTS_DIR/test_speech_rate.translated.mkv" \
     "$TEST_SRT" \
-    --verbose; then
-    echo "Subtitle timing test passed."
-  else
-    echo "Subtitle timing test FAILED." >&2
-    overall_status=1
-  fi
+    --verbose; then stage_end 0; else stage_end 1; fi
   echo
 fi
 
@@ -629,20 +735,17 @@ fi
 #  tests/test_speech_rate.truth.json -> tests/eval_speech_rate.py).
 if [ -f "tests/test_speech_rate.truth.json" ] && [ -f "$OUTPUTS_DIR/test_speech_rate.translated.timestamps.json" ]; then
   echo "Running speech-rate ramp evaluation..."
+  stage_begin "Speech-rate ramp evaluation"
   if "$PY" tests/eval_speech_rate.py \
       --truth tests/test_speech_rate.truth.json \
-      --run-dir "$OUTPUTS_DIR"; then
-    echo "Speech-rate evaluation passed."
-  else
-    echo "Speech-rate evaluation FAILED." >&2
-    overall_status=1
-  fi
+      --run-dir "$OUTPUTS_DIR"; then stage_end 0; else stage_end 1; fi
   echo
 else
   echo "Skipping speech-rate ramp evaluation (tests/test_speech_rate.truth.json or its run sidecars are missing)."
   echo
 fi
 
+print_timing_table
 if [ "$overall_status" -eq 0 ]; then
   echo "All tests passed."
 else

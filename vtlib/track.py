@@ -45,8 +45,9 @@ def _stretch_wav(wav: np.ndarray, sr: int, target_dur: float, verbose: bool = Tr
 
     Uses rubberband when available, else librosa's STFT phase vocoder - both change
     tempo without changing pitch. (Plain resampling — the old approach — changes
-    both, producing chipmunk/bat voices.) Returns the original (un-stretched) audio
-    if stretching fails.
+    both, producing chipmunk/bat voices.) Raises RuntimeError if stretching fails,
+    so callers re-plan placement at natural speed instead of overwriting the
+    previous unit with audio that did not actually fit its planned slot.
     """
     current_dur = len(wav) / sr if sr > 0 else 0.0
     if current_dur <= 0 or target_dur <= 0:
@@ -72,8 +73,8 @@ def _stretch_wav(wav: np.ndarray, sr: int, target_dur: float, verbose: bool = Tr
             stretched = np.interp(xi, np.arange(len(stretched)), stretched).astype(np.float32)
         return np.asarray(stretched, dtype=np.float32)
     except Exception as e:
-        log(f"    WARNING: time-stretch failed ({e}), keeping original tempo", verbose)
-        return wav
+        log(f"    WARNING: time-stretch failed ({e})", verbose)
+        raise RuntimeError(f"time-stretch failed: {e}") from e
 
 def build_full_track(
     chunk_audios: list[tuple[np.ndarray, int]],
@@ -126,7 +127,10 @@ def build_full_track(
                 if abs(clamped - 1.0) > TEMPO_TOLERANCE:
                     target = audio_dur / clamped
                     was_clamped = clamped != rate
-                    wav = _stretch_wav(wav, sr, target, verbose=verbose)
+                    try:
+                        wav = _stretch_wav(wav, sr, target, verbose=verbose)
+                    except RuntimeError:
+                        log(f"    chunk {idx+1}: keeping natural tempo (stretch failed)", verbose)
                     log(f"    chunk {idx+1}: {audio_dur:.2f}s -> {target:.2f}s "
                         f"(tempo x{clamped:.2f}{' (clamped)' if was_clamped else ''})", verbose)
 
@@ -231,6 +235,7 @@ def place_dub_units(
     max_drift: float = PLACEMENT_MAX_DRIFT,
     hard_max_speedup: float = PLACEMENT_HARD_MAX_SPEEDUP,
     tail_max_speedup: float = PLACEMENT_TAIL_MAX_SPEEDUP,
+    allow_extreme_tempo: bool = False,
 ) -> tuple[np.ndarray, int, list[dict]]:
     """Place dub units on the timeline without ever overwriting one another.
 
@@ -243,14 +248,16 @@ def place_dub_units(
     up. A unit shorter than its window is never slowed down (TEMPO_MAX_SLOWDOWN = 0):
     it plays at natural speed and the rest of the slot is silence - a pause.
 
-    No unit is ever dropped for lack of room: when the plain cap would push a unit
-    past the end of the media or truncate its audio there, the tempo cap is ratcheted
-    up in 0.25 steps (to at most `tail_max_speedup`) until every unit plays inside
-    the media - on very fast sources, compressing the units that overflow their slots
-    is the lesser evil compared to silence and seconds of drift. Only audio that
-    still runs past the end of the media at the ratchet ceiling is truncated (with a
-    short fade-out); a unit whose start still lands past the end is dropped, with a
-    warning.
+    With `allow_extreme_tempo` every unit is kept inside the media: when the plain
+    cap would push a unit past the end of the media or truncate its audio there, the
+    tempo cap is ratcheted up in 0.25 steps (to at most `tail_max_speedup`) until
+    every unit plays inside the media - on very fast sources, compressing the units
+    that overflow their slots is the lesser evil compared to silence and seconds of
+    drift. Without it (the default) the ratchet - and the catch-up cap - stay within
+    1 + max_tempo_shift, so units that cannot fit are pushed/truncated rather than
+    crushed past intelligibility. Only audio that still runs past the end of the
+    media at the effective ceiling is truncated (with a short fade-out); a unit
+    whose start still lands past the end is dropped, with a warning.
 
     Returns (track, sr, placements): one dict per unit with start/end on the
     timeline, applied speed, natural duration, drift, and seconds cut at the end.
@@ -273,17 +280,20 @@ def place_dub_units(
 
     # Pick the tempo cap: the plain cap first; ratchet it up in 0.25 steps only when
     # that would lose content past the end of the media (a dropped unit or audio
-    # truncated at the end - see the docstring).
+    # truncated at the end - see the docstring). Without allow_extreme_tempo the
+    # catch-up cap is also clamped to the plain cap, so nothing ever exceeds
+    # 1 + max_tempo_shift.
+    effective_hard = hard_max_speedup if allow_extreme_tempo else min(hard_max_speedup, max_speedup)
     cap: float | None = max_speedup if tempo_match else None
     plan, dropped, truncated_s = _plan_placement(durs, starts, ends, next_starts, total_samples,
-                                                 sr, gap, cap, hard_max_speedup, max_drift, min_speed)
+                                                 sr, gap, cap, effective_hard, max_drift, min_speed)
     if (dropped or truncated_s > 0) and tempo_match:
-        tail_cap = max(max_speedup, tail_max_speedup)
+        tail_cap = max(max_speedup, tail_max_speedup) if allow_extreme_tempo else max_speedup
         while (dropped or truncated_s > 0) and cap is not None and cap + 0.25 <= tail_cap + 1e-9:
             cap = min(cap + 0.25, tail_cap)
             plan, dropped, truncated_s = _plan_placement(
                 durs, starts, ends, next_starts, total_samples, sr, gap, cap,
-                hard_max_speedup, max_drift, min_speed)
+                effective_hard, max_drift, min_speed)
         if dropped:
             log(f"    WARNING: {len(dropped)} unit(s) still start after the end of the media "
                 f"even at x{cap:.2f}", verbose)
@@ -296,21 +306,34 @@ def place_dub_units(
 
     placements: list[dict] = []
     n_dropped = 0
+    prev_end: float | None = None
     for i, (wav, p) in enumerate(zip(wavs, plan)):
         natural = durs[i]
         speed = p["speed"]
         start = p["start"]
         if tempo_match and abs(speed - 1.0) > TEMPO_TOLERANCE:
-            wav = _stretch_wav(wav, sr, natural / speed, verbose=verbose)
+            try:
+                wav = _stretch_wav(wav, sr, natural / speed, verbose=verbose)
+            except RuntimeError as e:
+                # Stretch failed: play at natural speed and push this and later
+                # units instead of overwriting the previous unit (the plan's
+                # speed assumption did not hold).
+                log(f"    WARNING: unit {i + 1}: {e}; playing at natural speed", verbose)
+                speed = 1.0
         else:
             speed = 1.0
         placed = len(wav) / sr
+        # Re-plan the start against the actual previous end: if a stretch fell
+        # short of its planned speed, later units shift instead of overlapping.
+        if prev_end is not None:
+            start = max(start, prev_end + gap)
+        drift = start - starts[i]
         a = int(round(start * sr))
         if a >= total_samples:
             log(f"    WARNING: unit {i + 1} starts after the end of the media; dropped", verbose)
             n_dropped += 1
             placements.append({"start": start, "end": start, "speed": speed, "natural": natural,
-                               "drift": p["drift"], "cut": placed})
+                               "drift": drift, "cut": placed})
             continue
         b = min(total_samples, a + len(wav))
         seg = wav[: b - a].copy()
@@ -322,10 +345,11 @@ def place_dub_units(
                 seg[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
         track[a:b] = seg
         placements.append({"start": start, "end": start + placed, "speed": speed, "natural": natural,
-                           "drift": p["drift"], "cut": cut})
-        if abs(speed - 1.0) > TEMPO_TOLERANCE or p["drift"] > 0.01:
+                           "drift": drift, "cut": cut})
+        prev_end = start + placed
+        if abs(speed - 1.0) > TEMPO_TOLERANCE or drift > 0.01:
             log(f"    unit {i + 1}: {natural:.2f}s -> {placed:.2f}s (x{speed:.2f})"
-                + (f", pushed +{p['drift']:.2f}s" if p["drift"] > 0.01 else "")
+                + (f", pushed +{drift:.2f}s" if drift > 0.01 else "")
                 + (f", truncated {cut:.2f}s at the end of the media" if cut > 0 else ""), verbose)
 
     drifts = [p["drift"] for p in placements]

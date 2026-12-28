@@ -153,7 +153,8 @@ def test_no_drop_ratchet() -> None:
     total = 72.02
     units = [_sine(d) for d in nat]
     _, _, pl = place_dub_units(units, starts=starts, ends=ends, next_starts=next_starts,
-                               total_duration=total, verbose=False, tempo_match=True)
+                               total_duration=total, verbose=False, tempo_match=True,
+                               allow_extreme_tempo=True)
     dropped = [i for i, p in enumerate(pl) if p["end"] <= p["start"]]
     check("no unit is dropped", not dropped, f"dropped={dropped}")
     check("speeds stay within the tail ceiling",
@@ -166,6 +167,14 @@ def test_no_drop_ratchet() -> None:
     check("every unit plays inside the media",
           all(p["end"] - p["cut"] <= total + 0.05 for p in pl),
           f"last end={pl[-1]['end']:.2f}s, media={total}s")
+
+    # Without --allow-extreme-tempo the same geometry must never exceed the plain
+    # cap (push/truncate instead of crushing units up to x3.6).
+    _, _, pl_plain = place_dub_units(units, starts=starts, ends=ends, next_starts=next_starts,
+                                    total_duration=total, verbose=False, tempo_match=True)
+    check("default: no speed above 1 + TEMPO_MAX_SHIFT",
+          all(p["speed"] <= 1.0 + TEMPO_MAX_SHIFT + 1e-6 for p in pl_plain),
+          f"max speed={max(p['speed'] for p in pl_plain):.2f}")
 
     # The same geometry with tempo matching off must not crash and must place
     # every unit that starts inside the media (natural speed, truncation allowed).
@@ -189,7 +198,8 @@ def test_catchup_after_push() -> None:
     total = 10.0
     units = [_sine(d) for d in nat]
     _, _, pl = place_dub_units(units, starts=starts, ends=ends, next_starts=next_starts,
-                               total_duration=total, verbose=False, tempo_match=True)
+                               total_duration=total, verbose=False, tempo_match=True,
+                               allow_extreme_tempo=True)
     check("overflowing first unit capped at the plain speed",
           abs(pl[0]["speed"] - (1.0 + TEMPO_MAX_SHIFT)) < 1e-6, f"speed={pl[0]['speed']:.3f}")
     check("pushed second unit's drift exceeds the budget",
@@ -197,6 +207,12 @@ def test_catchup_after_push() -> None:
     check("pushed second unit speeds up to the catch-up cap",
           abs(pl[1]["speed"] - PLACEMENT_HARD_MAX_SPEEDUP) < 1e-6,
           f"speed={pl[1]['speed']:.3f}, want={PLACEMENT_HARD_MAX_SPEEDUP:.3f}")
+    # Without --allow-extreme-tempo the catch-up cap is clamped to the plain cap.
+    _, _, pl_default = place_dub_units(units, starts=starts, ends=ends, next_starts=next_starts,
+                                      total_duration=total, verbose=False, tempo_match=True)
+    check("default: catch-up clamped to the plain cap",
+          abs(pl_default[1]["speed"] - (1.0 + TEMPO_MAX_SHIFT)) < 1e-6,
+          f"speed={pl_default[1]['speed']:.3f}, want={1.0 + TEMPO_MAX_SHIFT:.3f}")
 
 
 def main() -> int:

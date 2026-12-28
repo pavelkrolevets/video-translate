@@ -120,6 +120,17 @@ def _embedding_similarity(a: str, b: str, device: str = "cpu") -> float | None:
             return None
         return 0.0
 
+def _model_inputs(inputs):
+    """Keep only the inputs the model forward/generate accepts.
+
+    Some tokenizers (e.g. HunYuan's, used by Hy-MT3) also return
+    token_type_ids, which causal-LM models reject in generate() with
+    "model_kwargs are not used by the model". Text-only generation needs
+    just input_ids and attention_mask.
+    """
+    return {k: inputs[k] for k in ("input_ids", "attention_mask") if k in inputs}
+
+
 def _generate(trans_model, trans_tok, messages, device, max_new_tokens,
               temperature: float | None = None, top_p: float | None = None):
     """Generate LLM response with token-level timing.
@@ -132,7 +143,7 @@ def _generate(trans_model, trans_tok, messages, device, max_new_tokens,
         messages, tokenize=False, add_generation_prompt=True,
         enable_thinking=False,
     )
-    inputs = trans_tok(prompt, return_tensors="pt").to(device)
+    inputs = _model_inputs(trans_tok(prompt, return_tensors="pt").to(device))
     gen_kwargs = {"max_new_tokens": max_new_tokens, "do_sample": False}
     if temperature is not None:
         gen_kwargs["do_sample"] = True
@@ -161,7 +172,7 @@ def _generate_batch_once(trans_model, trans_tok, messages_list: list[list[dict]]
     """One left-padded batched generate() for a bounded sub-batch."""
     prompts = [trans_tok.apply_chat_template(m, tokenize=False, add_generation_prompt=True,
                                              enable_thinking=False) for m in messages_list]
-    inputs = trans_tok(prompts, return_tensors="pt", padding=True, padding_side="left").to(device)
+    inputs = _model_inputs(trans_tok(prompts, return_tensors="pt", padding=True, padding_side="left").to(device))
     gen_kwargs = {"max_new_tokens": max_new_tokens, "do_sample": temperature is not None}
     if temperature is not None:
         gen_kwargs["temperature"] = temperature
@@ -339,7 +350,8 @@ def _condense_messages(chunk: str, translation: str, budget_chars: int,
         f"video slot, and the voice can fit only about {budget_chars} characters into it at "
         f"a pace that stays intelligible. Compress the line to at most {budget_chars} "
         f"characters: keep the core meaning and every key fact, number and name; drop "
-        f"modifiers, hedging and redundant clauses. Use only well-established words - "
+        f"modifiers, hedging and redundant clauses. Count the characters - an over-length "
+        f"line will be discarded. Use only well-established words - "
         f"never invent one. Output ONLY the compressed {target_lang} line."
     )
     if brief:
@@ -379,11 +391,13 @@ def _condense_gate(trans_model, trans_tok, chunk: str, condensed: str, source_la
 def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
                     source_lang: str, target_lang: str, brief: str, device, verbose: bool,
                     idx: int, n: int) -> tuple[str, bool]:
-    """Compress an extreme-overflow unit once; keep the result only if it passes.
+    """Compress an extreme-overflow unit (greedy, then one sampled retry).
 
     A unit longer than capacity x CONDENSE_OVERFLOW_FACTOR would have to be played
     back at more than that speed to fit its slot - a speed no time-stretch keeps
-    intelligible. Returns (text, condensed); on any failure the full line stays and
+    intelligible. A candidate is kept only if it fits the char budget
+    (capacity x CONDENSE_TARGET_FACTOR) and passes the relaxed meaning gate.
+    Returns (text, condensed); on any failure the full line stays and
     placement ratchets exactly as before, so this is never worse than not trying.
     """
     if cap <= 0 or len(cand) <= cap * CONDENSE_OVERFLOW_FACTOR:
@@ -391,22 +405,51 @@ def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
     budget = max(20, int(cap * CONDENSE_TARGET_FACTOR))
     log(f"  [{idx+1}/{n}] {len(cand)} chars vs capacity {cap:.0f}: "
         f"extreme overflow - condensing to <= {budget} chars", verbose)
-    msgs = _condense_messages(chunk, cand, budget, source_lang, target_lang, brief)
-    condensed = _fix_repeated_words(
-        _generate(trans_model, trans_tok, msgs, device, DEFAULT_MAX_NEW_TOKENS_TRANSLATE)
-    ).strip()
-    if not condensed:
-        log("    condensation produced no output: keeping the full line", verbose)
-        return cand, False
-    ok, score = _condense_gate(trans_model, trans_tok, chunk, condensed,
-                               source_lang, target_lang, device, verbose)
-    score_s = f"{score:.2f}" if score is not None else "n/a"
-    if ok:
-        log(f"    condensed {len(cand)} -> {len(condensed)} chars "
-            f"(meaning {score_s}): keeping the compressed line", verbose)
-        return condensed, True
-    log(f"    condensed candidate failed the meaning gate ({score_s}): keeping the full line",
-        verbose)
+    # Chain compressions: a small model rarely jumps from a 190-char line to
+    # a 30-char budget in one pass, but a gate-passing compression can be
+    # compressed again toward the budget. Greedy first, then sampled (a
+    # greedy retry reproduces the same line). Chaining stops at the first
+    # gate failure or non-progress. The shortest gate-passing candidate is
+    # kept as a last resort when it is materially shorter (<= 75% of the
+    # full line) - that still lowers the placement speed.
+    current = cand
+    best: str | None = None
+    for attempt in range(3):
+        kwargs = {} if attempt == 0 else {"temperature": QA_RETRY_TEMPERATURE,
+                                          "top_p": QA_RETRY_TOP_P}
+        msgs = _condense_messages(chunk, current, budget, source_lang, target_lang, brief)
+        condensed = _fix_repeated_words(
+            _generate(trans_model, trans_tok, msgs, device,
+                      DEFAULT_MAX_NEW_TOKENS_TRANSLATE, **kwargs)
+        ).strip()
+        if not condensed:
+            log(f"    condensation attempt {attempt + 1}: no output", verbose)
+            break
+        ok, score = _condense_gate(trans_model, trans_tok, chunk, condensed,
+                                   source_lang, target_lang, device, verbose)
+        score_s = f"{score:.2f}" if score is not None else "n/a"
+        if not ok:
+            log(f"    condensation attempt {attempt + 1} failed the meaning gate "
+                f"({score_s})", verbose)
+            break
+        if len(condensed) <= budget:
+            log(f"    condensed {len(cand)} -> {len(condensed)} chars "
+                f"(meaning {score_s}): keeping the compressed line", verbose)
+            return condensed, True
+        if len(condensed) >= len(current):
+            log(f"    condensation attempt {attempt + 1}: {len(condensed)} chars, "
+                f"no progress over {len(current)}", verbose)
+            break
+        log(f"    condensation attempt {attempt + 1}: {len(condensed)} chars "
+            f"> budget {budget} (meaning {score_s}); compressing again", verbose)
+        if best is None or len(condensed) < len(best):
+            best = condensed
+        current = condensed
+    if best is not None and len(best) <= 0.75 * len(cand):
+        log(f"    condensed {len(cand)} -> {len(best)} chars (over budget, "
+            f"but materially shorter): keeping the compressed line", verbose)
+        return best, True
+    log("    condensation produced no usable line: keeping the full line", verbose)
     return cand, False
 
 def _parse_term_pairs(raw: str) -> dict[str, str]:

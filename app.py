@@ -55,7 +55,7 @@ ALLOWED_UPLOAD_EXTENSIONS = {
 
 # Model registry: local dir name -> (repo id, required file)
 MODELS = {
-    "Qwen3-8B": ("Qwen/Qwen3-8B", "model.safetensors.index.json"),
+    "Hy-MT3-1.8B": ("tencent/Hy-MT3-1.8B", "model.safetensors"),
     "Qwen3-ASR-1.7B": ("Qwen/Qwen3-ASR-1.7B", "model.safetensors.index.json"),
     "Qwen3-TTS-12Hz-1.7B-CustomVoice": ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "model.safetensors"),
     "Qwen3-TTS-12Hz-1.7B-Base": ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "model.safetensors"),
@@ -63,7 +63,7 @@ MODELS = {
 }
 
 # Default translation model (must exist in the MODELS registry or models/ dir).
-DEFAULT_TRANSLATE_MODEL = "Qwen3-8B"
+DEFAULT_TRANSLATE_MODEL = "Hy-MT3-1.8B"
 
 
 def _model_dir_complete(d: Path) -> bool:
@@ -137,10 +137,12 @@ def list_translation_models() -> list[str]:
 # Known translation models that can be downloaded from HuggingFace.
 # Each entry: local dir name -> (repo id, required file, human-readable label)
 AVAILABLE_TRANSLATION_MODELS = {
-    "Qwen3-8B": ("Qwen/Qwen3-8B", "model.safetensors.index.json", "Qwen3-8B (default)"),
     "Qwen3-14B": ("Qwen/Qwen3-14B", "model.safetensors.index.json", "Qwen3-14B"),
-    "Qwen3-32B": ("Qwen/Qwen3-32B", "model.safetensors.index.json", "Qwen3-32B"),
     "TowerInstruct-7B": ("Unbabel/TowerInstruct-7B-v0.2", "model.safetensors.index.json", "TowerInstruct-7B"),
+    # HunYuanDenseV1ForCausalLM (transformers >= 4.57.1, already pinned):
+    # a plain causal-LM, so the standard AutoModelForCausalLM load applies.
+    "Hy-MT3-7B": ("tencent/Hy-MT3-7B", "model.safetensors.index.json", "Hy-MT3-7B (Tencent)"),
+    "Hy-MT3-1.8B": ("tencent/Hy-MT3-1.8B", "model.safetensors", "Hy-MT3-1.8B (default)"),
 }
 
 
@@ -173,13 +175,14 @@ def _model_download_state(name: str) -> dict:
 
     Percent is derived from on-disk bytes vs. the repo's total size.
     """
-    state = {"downloading": False, "percent": 0}
+    state = {"downloading": False, "paused": False, "percent": 0}
     with _DOWNLOAD_LOCK:
         job_id = _ACTIVE_DOWNLOADS.get(name)
         job = DOWNLOAD_JOBS.get(job_id) if job_id else None
-        if not job or job.get("status") not in ("queued", "running"):
+        if not job or job.get("status") not in ("queued", "running", "paused"):
             return state
     state["downloading"] = True
+    state["paused"] = job.get("status") == "paused"
     try:
         # Prefer the totals pre-computed when the job started (no network on poll);
         # fall back to the cached lookup for jobs that predate this or are queued.
@@ -212,7 +215,7 @@ def get_available_translation_models() -> list[dict]:
         if downloaded:
             status = "downloaded"
         elif dl["downloading"]:
-            status = "downloading"
+            status = "paused" if dl.get("paused") else "downloading"
         else:
             status = "available"
         out.append({
@@ -222,6 +225,7 @@ def get_available_translation_models() -> list[dict]:
             "local_dir": str(local_dir.relative_to(PROJECT_ROOT)) if local_dir.exists() else None,
             "downloaded": downloaded,
             "downloading": dl["downloading"],
+            "paused": bool(dl.get("paused")),
             "percent": dl["percent"],
             "status": status,
         })
@@ -714,14 +718,79 @@ def _job_progress(job_id: str) -> dict:
         return {}
 
 
+class _DownloadCancelled(Exception):
+    """Raised inside _run_download when a cancel was requested for the job."""
+
+
+def _signal_download_proc(proc, sig) -> bool:
+    """Send `sig` to a download subprocess's whole process group.
+
+    Returns False when the process has already exited. The subprocess is
+    spawned in its own session (start_new_session), so signalling the group
+    also reaches any children.
+    """
+    try:
+        if proc.poll() is not None:
+            return False
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), sig)
+        else:
+            proc.send_signal(sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _cancel_requested(job_id: str) -> bool:
+    with _DOWNLOAD_LOCK:
+        job = DOWNLOAD_JOBS.get(job_id)
+        return bool(job and job.get("cancel_requested"))
+
+
+def _download_one(job_id: str, local_name: str, repo_id: str, target: Path) -> None:
+    """Download one model in a subprocess, so the UI can pause/cancel it.
+
+    snapshot_download runs in VENV_PYTHON (its own process group); pausing is
+    SIGSTOP on the group, resuming SIGCONT, cancelling SIGTERM (see the
+    /download-models/{pause,cancel,resume} routes). Partial files left by a
+    paused/cancelled download are kept: a re-run resumes them via range
+    requests instead of starting over.
+    """
+    script = ("from huggingface_hub import snapshot_download; "
+              f"snapshot_download({repo_id!r}, local_dir={str(target)!r})")
+    proc = subprocess.Popen(
+        [str(VENV_PYTHON), "-c", script],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        start_new_session=(os.name == "posix"),
+    )
+    with _DOWNLOAD_LOCK:
+        if job_id in DOWNLOAD_JOBS:
+            DOWNLOAD_JOBS[job_id]["proc"] = proc
+    try:
+        out, _ = proc.communicate()
+    finally:
+        with _DOWNLOAD_LOCK:
+            if DOWNLOAD_JOBS.get(job_id, {}).get("proc") is proc:
+                DOWNLOAD_JOBS[job_id]["proc"] = None
+    if _cancel_requested(job_id):
+        raise _DownloadCancelled(local_name)
+    if proc.returncode != 0:
+        tail = (out or "").strip().splitlines()[-5:]
+        raise RuntimeError("download exited with code %s%s" % (
+            proc.returncode, ": " + " | ".join(tail) if tail else ""))
+    # Verify the download produced a usable model directory.
+    if not _model_dir_complete(target):
+        raise RuntimeError("download completed but model directory is incomplete")
+
+
 def _run_download(job_id: str, only: list[str] | None = None) -> None:
     """Download missing models into models/ via snapshot_download.
 
     If `only` is provided, only those models are downloaded. Otherwise, all
     models in the registry are checked and missing ones are downloaded.
+    Each model downloads in its own subprocess (see _download_one) so the
+    job can be paused / cancelled / resumed from the UI.
     """
-    from huggingface_hub import snapshot_download
-
     log_lines: list[str] = []
 
     def _log(msg: str) -> None:
@@ -742,6 +811,8 @@ def _run_download(job_id: str, only: list[str] | None = None) -> None:
     # network) so status polling never has to; _remote_repo_size caches anyway.
     repo_totals = {name: _remote_repo_size(repo_id) for name, (repo_id, _r) in registry.items()}
 
+    failures: list[str] = []
+    cancelled = False
     try:
         with _DOWNLOAD_LOCK:
             DOWNLOAD_JOBS[job_id]["status"] = "running"
@@ -751,9 +822,11 @@ def _run_download(job_id: str, only: list[str] | None = None) -> None:
             for name in registry:
                 _ACTIVE_DOWNLOADS[name] = job_id
 
-        failures: list[str] = []
         try:
             for local_name, (repo_id, _required) in registry.items():
+                if _cancel_requested(job_id):
+                    cancelled = True
+                    break
                 target = PROJECT_ROOT / "models" / local_name
                 # Skip if the model is already fully present.
                 if _model_dir_complete(target):
@@ -762,11 +835,11 @@ def _run_download(job_id: str, only: list[str] | None = None) -> None:
                 _log(f"[download] {repo_id} -> models/{local_name}")
                 target.mkdir(parents=True, exist_ok=True)
                 try:
-                    snapshot_download(repo_id, local_dir=str(target))
-                    # Verify the download produced a usable model directory.
-                    if not _model_dir_complete(target):
-                        raise RuntimeError("download completed but model directory is incomplete")
+                    _download_one(job_id, local_name, repo_id, target)
                     _log(f"[done] {local_name}")
+                except _DownloadCancelled:
+                    cancelled = True
+                    break
                 except Exception as exc:  # noqa: BLE001
                     _log(f"[error] {local_name}: {exc}")
                     failures.append(local_name)
@@ -775,22 +848,32 @@ def _run_download(job_id: str, only: list[str] | None = None) -> None:
                 for name in registry:
                     if _ACTIVE_DOWNLOADS.get(name) == job_id:
                         del _ACTIVE_DOWNLOADS[name]
-
-        with _DOWNLOAD_LOCK:
-            DOWNLOAD_JOBS[job_id]["log"] = log_lines[-50:]
-            if failures:
-                DOWNLOAD_JOBS[job_id]["status"] = "error"
-                DOWNLOAD_JOBS[job_id]["error"] = f"Failed to download: {', '.join(failures)}"
-            else:
-                DOWNLOAD_JOBS[job_id]["status"] = "done"
+        if cancelled:
+            _log(f"[cancelled] download cancelled by user")
     except Exception as exc:  # noqa: BLE001
-        with _DOWNLOAD_LOCK:
-            DOWNLOAD_JOBS[job_id]["log"] = log_lines[-50:]
+        if _cancel_requested(job_id):
+            cancelled = True
+            _log(f"[cancelled] download cancelled by user")
+        else:
+            with _DOWNLOAD_LOCK:
+                DOWNLOAD_JOBS[job_id]["log"] = log_lines[-50:]
+                DOWNLOAD_JOBS[job_id]["status"] = "error"
+                DOWNLOAD_JOBS[job_id]["error"] = str(exc)
+                for name in registry:
+                    if _ACTIVE_DOWNLOADS.get(name) == job_id:
+                        del _ACTIVE_DOWNLOADS[name]
+            return
+
+    with _DOWNLOAD_LOCK:
+        DOWNLOAD_JOBS[job_id]["log"] = log_lines[-50:]
+        if cancelled:
+            DOWNLOAD_JOBS[job_id]["status"] = "cancelled"
+            DOWNLOAD_JOBS[job_id]["error"] = None
+        elif failures:
             DOWNLOAD_JOBS[job_id]["status"] = "error"
-            DOWNLOAD_JOBS[job_id]["error"] = str(exc)
-            for name in registry:
-                if _ACTIVE_DOWNLOADS.get(name) == job_id:
-                    del _ACTIVE_DOWNLOADS[name]
+            DOWNLOAD_JOBS[job_id]["error"] = f"Failed to download: {', '.join(failures)}"
+        else:
+            DOWNLOAD_JOBS[job_id]["status"] = "done"
 
 
 app = Flask(__name__)
@@ -850,7 +933,7 @@ def _remove_orphan_temp_dirs() -> int:
     cutoff = time.time() - JOB_TTL_SECONDS
     removed = 0
     temp_root = Path(tempfile.gettempdir())
-    for pattern in ("qwen3_ui_*", "qwen3_asr_tss_*"):
+    for pattern in ("qwen3_ui_*", "qwen3_asr_tss_*", "qwen3_asr_upd_*"):
         for d in temp_root.glob(pattern):
             try:
                 if d.is_dir() and d.stat().st_mtime < cutoff:
@@ -1204,6 +1287,51 @@ def _terminate_job_process(proc) -> None:
             pass
 
 
+def _cleanup_successful_job_temps(job_id: str) -> None:
+    """Drop the temp files a successful upload job no longer needs.
+
+    The pipeline's own temp dir is already removed by pipeline.py; what
+    survives in the job dir is the uploaded source (a duplicate of the
+    user's file) and the per-run .dubcache. Neither is downloadable, and
+    the UI has no --update path for uploads, so both are pure disk usage.
+    The translated output and its sidecars stay until the job TTL sweep
+    (or /cleanup) so the download links keep working.
+
+    Only called when the pipeline exited 0. A failed/stopped job keeps
+    its input for retry/debugging. Guards: deletion only happens inside
+    the job dir, and only once the output file actually exists - never
+    touch a local-file/folder input or a missing result.
+    """
+    with _JOB_LOCK:
+        job = JOBS.get(job_id) or {}
+        job_dir = job.get("job_dir")
+        input_path = job.get("input_path")
+        output_path = job.get("output_path")
+    if not job_dir or not input_path or not output_path:
+        return
+    job_dir = Path(job_dir)
+    try:
+        output_resolved = Path(output_path).resolve()
+        if not output_resolved.is_file():
+            return
+        for target in (Path(input_path),
+                       job_dir / (output_resolved.stem + ".dubcache")):
+            try:
+                resolved = target.resolve()
+                # Never delete the result itself, and never reach outside
+                # the job dir (e.g. a local-file / folder job's source).
+                if resolved == output_resolved or resolved.parent != job_dir.resolve():
+                    continue
+            except OSError:
+                continue
+            if target.is_file():
+                target.unlink(missing_ok=True)
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _run_translation(job_id: str, input_path: Path, output_path: Path,
                      speaker: str, language: str,
                       translate_model: str | None, embed_subtitles: bool = True,
@@ -1310,10 +1438,11 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
                         JOBS[job_id]["last_line"] = line
                         JOBS[job_id]["progress"] = progress.snapshot()
             proc.wait()
+            succeeded = proc.returncode == 0
             with _JOB_LOCK:
                 JOBS[job_id]["log"] = log_lines[-50:]
                 JOBS[job_id]["proc"] = None
-                if proc.returncode == 0:
+                if succeeded:
                     JOBS[job_id]["status"] = "done"
                     snap = progress.snapshot()
                     snap["percent"] = 100.0
@@ -1328,6 +1457,10 @@ def _run_translation(job_id: str, input_path: Path, output_path: Path,
                 else:
                     JOBS[job_id]["status"] = "error"
                     JOBS[job_id]["error"] = f"Pipeline exited with code {proc.returncode}"
+            if succeeded:
+                # Translation succeeded: drop the uploaded input and
+                # dubcache temp files, keeping the downloadable result.
+                _cleanup_successful_job_temps(job_id)
         finally:
             _PIPELINE_SEMAPHORE.release()
     except Exception as exc:  # noqa: BLE001
@@ -1935,6 +2068,51 @@ def translation_models():
         return jsonify({"error": str(exc), "models": []}), 500
 
 
+@app.route("/translation-models/remove", methods=["POST"])
+def remove_translation_model():
+    """Delete a downloaded translation model from models/ (free its disk space).
+
+    Only models in AVAILABLE_TRANSLATION_MODELS may be removed - never the
+    ASR/TTS/aligner models, which are not offered in the translation dropdown.
+    Refused while the model is downloading or a queued/running job uses it.
+    Accepts a JSON body {"model": name} or a form field "model", like
+    /download-models.
+    """
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        name = str(data.get("model") or "").strip()
+    else:
+        name = (request.form.get("model") or "").strip()
+    if not name:
+        return jsonify({"error": "No model given."}), 400
+    if name not in AVAILABLE_TRANSLATION_MODELS:
+        return jsonify({"error": f"Unknown translation model '{name}'."}), 400
+    with _JOB_LOCK:
+        in_use = any(job.get("status") in ("queued", "running")
+                     and job.get("translate_model") == name for job in JOBS.values())
+    if in_use:
+        return jsonify({"error": f"'{name}' is used by a running job."}), 409
+    local_dir = PROJECT_ROOT / "models" / name
+    # Hold _DOWNLOAD_LOCK for the check + delete so a download starting
+    # concurrently cannot register (_ACTIVE_DOWNLOADS) and then write into
+    # the directory being removed.
+    with _DOWNLOAD_LOCK:
+        if name in _ACTIVE_DOWNLOADS:
+            return jsonify({"error": f"'{name}' is currently downloading."}), 409
+        if not local_dir.is_dir():
+            return jsonify({"removed": False, "already_absent": True, "model": name})
+        try:
+            shutil.rmtree(local_dir)
+        except OSError as exc:  # noqa: BLE001
+            return jsonify({"error": f"Could not remove '{name}': {exc}"}), 500
+    repo_id = AVAILABLE_TRANSLATION_MODELS[name][0]
+    with _REMOTE_SIZE_LOCK:
+        _REMOTE_SIZE_CACHE.pop(repo_id, None)
+    with _REMOTE_META_LOCK:
+        _REMOTE_META_CACHE.pop(repo_id, None)
+    return jsonify({"removed": True, "model": name})
+
+
 @app.route("/download-models", methods=["POST"])
 def download_models():
     # Optional: download only specific model(s) instead of all missing ones.
@@ -1971,10 +2149,98 @@ def download_models():
             "last_line": "Queued...",
             "created_at": time.time(),
             "error": None,
+            "proc": None,
+            "cancel_requested": False,
         }
     t = threading.Thread(target=_run_download, args=(job_id, requested), daemon=True)
     t.start()
     return jsonify({"job_id": job_id, "models": requested})
+
+
+def _download_job_and_proc(job_id: str):
+    """Return (job, proc) for a download job, or (None, None) if unknown."""
+    with _DOWNLOAD_LOCK:
+        job = DOWNLOAD_JOBS.get(job_id)
+        if job is None:
+            return None, None
+        return job, job.get("proc")
+
+
+@app.route("/download-models/pause/<job_id>", methods=["POST"])
+def pause_download(job_id: str):
+    """Pause a running download (SIGSTOP on its subprocess; partial files kept)."""
+    job, proc = _download_job_and_proc(job_id)
+    if job is None:
+        return jsonify({"error": "Unknown job."}), 404
+    if job.get("status") != "running" or proc is None or not _signal_download_proc(proc, signal.SIGSTOP):
+        return jsonify({"error": f"Download is not running (status: {job.get('status')})."}), 409
+    with _DOWNLOAD_LOCK:
+        if DOWNLOAD_JOBS.get(job_id, {}).get("status") == "running":
+            DOWNLOAD_JOBS[job_id]["status"] = "paused"
+            return jsonify({"job_id": job_id, "status": "paused"})
+    return jsonify({"error": "Download finished while pausing."}), 409
+
+
+@app.route("/download-models/resume/<job_id>", methods=["POST"])
+def resume_download(job_id: str):
+    """Resume a paused download (SIGCONT), or restart a cancelled/errored one.
+
+    A paused job continues in its original subprocess, keeping its partial
+    files. A cancelled/errored job starts a fresh _run_download thread for
+    the same models; snapshot_download resumes partial files on its own, so
+    the restart does not re-fetch completed work. Returns the job_id to poll
+    (a new one for a restart).
+    """
+    job, proc = _download_job_and_proc(job_id)
+    if job is None:
+        return jsonify({"error": "Unknown job."}), 404
+    status = job.get("status")
+    if status == "paused":
+        if proc is None or not _signal_download_proc(proc, signal.SIGCONT):
+            return jsonify({"error": "Download process is gone."}), 409
+        with _DOWNLOAD_LOCK:
+            if DOWNLOAD_JOBS.get(job_id, {}).get("status") == "paused":
+                DOWNLOAD_JOBS[job_id]["status"] = "running"
+                return jsonify({"job_id": job_id, "status": "running"})
+        return jsonify({"error": "Download finished while resuming."}), 409
+    if status in ("cancelled", "error"):
+        models = list(job.get("models") or [])
+        if not models:
+            return jsonify({"error": "Cannot resume: the job has no model list."}), 409
+        new_id = uuid.uuid4().hex[:12]
+        with _DOWNLOAD_LOCK:
+            DOWNLOAD_JOBS[new_id] = {
+                "status": "queued", "log": [], "last_line": "Queued...",
+                "created_at": time.time(), "error": None,
+                "proc": None, "cancel_requested": False,
+                "resume_of": job_id,
+            }
+        threading.Thread(target=_run_download, args=(new_id, models), daemon=True).start()
+        return jsonify({"job_id": new_id, "status": "queued", "restarted": True})
+    return jsonify({"error": f"Download cannot be resumed (status: {status})."}), 409
+
+
+@app.route("/download-models/cancel/<job_id>", methods=["POST"])
+def cancel_download(job_id: str):
+    """Cancel a queued/running/paused download (SIGTERM; partial files kept)."""
+    with _DOWNLOAD_LOCK:
+        job = DOWNLOAD_JOBS.get(job_id)
+        if job is None:
+            return jsonify({"error": "Unknown job."}), 404
+        status = job.get("status")
+        if status not in ("queued", "running", "paused"):
+            return jsonify({"error": f"Download is not active (status: {status})."}), 409
+        job["cancel_requested"] = True
+        proc = job.get("proc")
+    if proc is not None:
+        if status == "paused":
+            # SIGTERM sent to a stopped process stays pending until SIGCONT.
+            _signal_download_proc(proc, signal.SIGCONT)
+        _signal_download_proc(proc, signal.SIGTERM)
+    # Queued jobs (still computing totals, no subprocess yet) notice the
+    # flag at the top of the model loop; running ones notice it when the
+    # subprocess exits. Either way the runner marks the job "cancelled".
+    return jsonify({"job_id": job_id, "status": "cancelling"})
 
 
 @app.route("/download-models/status/<job_id>")
@@ -2002,7 +2268,8 @@ def download_models_status(job_id: str):
         local_dir = PROJECT_ROOT / "models" / name
         downloaded = _model_dir_bytes(local_dir) if local_dir.is_dir() else 0
         model_states[name] = {
-            "downloading": status in ("queued", "running"),
+            "downloading": status in ("queued", "running", "paused"),
+            "paused": status == "paused",
             "percent": min(100, round(downloaded * 100 / total)) if total > 0 else 0,
             "downloaded": downloaded,
             "total": total,
@@ -2010,6 +2277,7 @@ def download_models_status(job_id: str):
     return jsonify({
         "job_id": job_id,
         "status": status,
+        "paused": status == "paused",
         "last_line": log_lines[-1] if log_lines else "",
         "log": log_lines,
         "error": error,
@@ -2410,7 +2678,7 @@ def cleanup():
     temp_root = Path(tempfile.gettempdir())
     removed = 0
     failed = []
-    for pattern in ("qwen3_ui_*", "qwen3_asr_tss_*"):
+    for pattern in ("qwen3_ui_*", "qwen3_asr_tss_*", "qwen3_asr_upd_*"):
         for d in temp_root.glob(pattern):
             if str(d) in active_dirs:
                 continue

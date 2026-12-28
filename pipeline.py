@@ -2,7 +2,7 @@
 """Voice-translate an MKV video.
 
 Pipeline: extract audio -> transcribe (Qwen3-ASR + forced aligner for word-level
-timestamps) -> translate (Qwen3-8B) -> synthesize translated speech (Qwen3-TTS
+timestamps) -> translate (Hy-MT3-1.8B) -> synthesize translated speech (Qwen3-TTS
 CustomVoice) -> verify the synthesized audio with an ASR round-trip (re-translate
 with feedback for chunks that don't match) -> place each chunk at its source segment
 timing and mix it over the original soundtrack (dub loudness-matched to the original
@@ -149,9 +149,10 @@ def _resident_qa_asr_fits() -> bool:
     The QA loops load models one at a time to stay within the memory budget.
     Keeping the aligner-free ASR model resident across speech QA, track QA and
     the final-track gate saves two load/free cycles, but raises the peak when a
-    QA retry loads the translation model beside it (~16 GB for the 8B in bf16 +
-    ~3.4 GB for the ASR + activations/headroom). Only opt in when the system
-    clearly has that headroom; otherwise the QA steps load and free the ASR
+    QA retry loads the translation model beside it (~15 GB for a 7B-class
+    model in bf16 + ~3.4 GB for the ASR + activations/headroom). Only opt in
+    when the system clearly has that headroom; otherwise the QA steps load
+    and free the ASR
     model themselves, exactly as before.
     """
     try:
@@ -253,6 +254,11 @@ def parse_args():
                    help="Skip the QA gates (back-translation verification, the ASR "
                         "round-trip checks of the synthesized audio, and the final "
                         "translated-track verification) for faster runs")
+    p.add_argument("--strict-qa", action="store_true",
+                   help="Fail the run (exit 1, after writing the output and sidecars) "
+                        "when the final-track ASR verification does not pass. "
+                        "Without it a failed final gate is only recorded as "
+                        "quality_status: failed in the quality sidecar")
     p.add_argument("--no-phrase-level", action="store_true",
                    help="Disable phrase-level synthesis (synthesize each chunk as one block)")
     p.add_argument("--no-full-context", action="store_true",
@@ -294,7 +300,7 @@ def parse_args():
                         f"(clamped to {LOUDNORM_TARGET_RANGE[0]:.0f}..{LOUDNORM_TARGET_RANGE[1]:.0f} LUFS)")
     p.add_argument("--translate-model", type=str, default=None,
                     help="Translation model: a subdirectory name under models/ or an absolute path. "
-                         "Default: Qwen3-8B")
+                         "Default: Hy-MT3-1.8B")
     p.add_argument("--no-subtitles", action="store_true",
                    help="Do not embed translated subtitles (SRT) into the output video "
                         "file. Subtitles are embedded by default.")
@@ -322,10 +328,19 @@ def parse_args():
                          "mode only). Waits for the background diarization before synthesis, "
                          "which adds its remaining wall-clock time to the run.")
     p.add_argument("--calibrate-tts-rate", action="store_true",
-                   help="Measure the TTS speaker's actual chars/sec on a probe line before "
-                        "translating, and use it for the per-unit slot capacities instead "
-                        "of the static per-language estimate. Adds one model load/synthesis "
-                        "cycle.")
+                   help="Accepted for compatibility: rate calibration is on by default "
+                        "(use --no-calibrate-tts-rate to skip it)")
+    p.add_argument("--no-calibrate-tts-rate", action="store_true",
+                   help="Skip measuring the TTS speaker's actual chars/sec on a probe "
+                        "line and use the static per-language estimate for the per-unit "
+                        "slot capacities instead. Calibration is on by default and adds "
+                        "one model load/synthesis cycle.")
+    p.add_argument("--allow-extreme-tempo", action="store_true",
+                   help="Allow the placement no-drop ratchet to speed units up beyond "
+                        "the --max-tempo-shift cap (up to x3.6) to keep every unit "
+                        "inside the media. Without it, units that cannot fit at the "
+                        "cap are pushed/truncated instead of being crushed past "
+                        "intelligibility.")
     p.add_argument("--no-duck", action="store_true",
                     help="Do not duck the original voice under the dub (by default the "
                          "separated original voice is scaled down while the dub plays, so the "
@@ -465,6 +480,29 @@ def _finalize_dub_stem(stem_path, output_path: Path, target_lufs, sr: int, verbo
         log(f"  WARNING: dub-stem sidecar write failed ({e})", verbose)
 
 
+def _cleanup_temp_dir(temp_dir: Path, keep_temp: bool, verbose: bool) -> None:
+    """Remove a run's temp dir on exit unless --keep-temp was given.
+
+    Called from the `finally` of run_one / run_update, so a successful
+    translation never leaves its intermediates (extracted audio, separated
+    stems, translated WAV, mux staging file, ...) behind; a failed run is
+    cleaned the same way rather than leaking disk, while --keep-temp keeps
+    the directory for inspection / eval. The durable results (output MKV,
+    sidecars, dub cache) live next to the output, never inside temp_dir.
+    """
+    if keep_temp:
+        log(f"Keeping temp dir: {temp_dir}", verbose)
+    else:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        log("Temp dir removed.", verbose)
+
+
+def _strict_qa_failed(args, final_verification) -> bool:
+    """True when --strict-qa was given and the final-track gate did not pass."""
+    return bool(getattr(args, "strict_qa", False)) and bool(final_verification) \
+        and not final_verification.get("passed", False)
+
+
 def run_update(args) -> int:
     """Rebuild a dubbed video from an edited sidecar + dubcache, re-synthesizing only
     the units whose text or voice changed.
@@ -510,6 +548,31 @@ def run_update(args) -> int:
 
     manifest = plan.get("manifest") or {}
     source_language = manifest.get("source_language", "und")
+
+    # Fingerprint check: cached unit audio/stems were synthesized under the
+    # original run's settings. Refuse when a synthesis-affecting field differs
+    # (a full re-run rebuilds them); mix-time fields are re-applied below, so
+    # they only warn. Legacy manifests without a fingerprint are accepted.
+    cached_fp = manifest.get("fingerprint") or {}
+    if cached_fp:
+        from vtlib.cache import input_content_hash
+        strict_fields = {
+            "demucs_model": None if args.no_separate_vocals else args.demucs_model,
+            "phrase_level": not args.no_phrase_level,
+            "input_sha256": input_content_hash(input_path),
+        }
+        mismatched = [k for k, v in strict_fields.items()
+                      if v is not None and cached_fp.get(k) is not None and cached_fp[k] != v]
+        if mismatched:
+            print(f"ERROR: dub cache fingerprint mismatch ({', '.join(mismatched)}); "
+                  "cached audio was built under different settings - re-run the pipeline "
+                  "once (without --update) to rebuild the cache", file=sys.stderr)
+            return 2
+        for k, v in {"ducking": not args.no_duck,
+                     "original_volume": args.original_volume}.items():
+            if cached_fp.get(k) is not None and cached_fp[k] != v:
+                log(f"  Note: {k} differs from the cached run ({cached_fp[k]}); "
+                    "re-applying the current value on rebuild", verbose)
 
     try:
         device, dtype = device_and_dtype(args.device)
@@ -682,9 +745,40 @@ def run_update(args) -> int:
 
         # Place the units on the timeline exactly as a normal run does (tempo match
         # on by default; a unit never overwrites another).
-        full_wav, sr, placements = place_dub_units(
-            chunk_audios, unit_starts, unit_ends, unit_next, total_duration, verbose,
-            tempo_match=not args.no_tempo_match, max_tempo_shift=args.max_tempo_shift)
+        def assemble(audios):
+            return place_dub_units(
+                audios, unit_starts, unit_ends, unit_next, total_duration, verbose,
+                tempo_match=not args.no_tempo_match, max_tempo_shift=args.max_tempo_shift,
+                allow_extreme_tempo=args.allow_extreme_tempo)
+
+        full_wav, sr, placements = assemble(chunk_audios)
+
+        # --update-qa: track QA over the assembled track, as in a normal run. The
+        # report lands in the quality sidecar; failing units are re-translated and
+        # re-synthesized, then the track is rebuilt through the same assemble.
+        track_qa_report = None
+        if qa_on:
+            upd_slots = [max(0.3, nxt - st - PLACEMENT_GAP)
+                         for st, nxt in zip(unit_starts, unit_next)]
+            (full_wav, sr, translated, placements, _all_passed,
+             track_qa_report) = step_track_qa(
+                full_wav, sr, chunk_audios, translated,
+                [(u.get("record") or {}).get("source", "") for u in plan["units"]],
+                placements, (source_language, args.language), args.speaker, ref_audio,
+                assemble, translate_model_path, ASR_MODEL_PATH,
+                (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH), device, dtype, verbose,
+                fast_flags=[bool(u.get("_fast") or (u.get("record") or {}).get("fast"))
+                            for u in plan["units"]],
+                phrase_level=not args.no_phrase_level, slots=upd_slots,
+                max_tempo_shift=args.max_tempo_shift if not args.no_tempo_match else 0.0,
+                unit_speakers=None if is_clone else [u["speaker"] for u in plan["units"]],
+                asr_model=qa_asr,
+                ref_text=None)
+            for u, text in zip(plan["units"], translated):
+                u["text"] = text
+            if not _all_passed:
+                log("  WARNING: track QA could not verify all units; using best effort",
+                    verbose)
 
         full_wav, dub_wav, bed_wav = mix_dub_over_original(
             full_wav, sr, vocals_path, background_path,
@@ -725,6 +819,7 @@ def run_update(args) -> int:
             if measured_mix and "input_i" in measured_mix:
                 target_lufs = float(measured_mix["input_i"])
         if target_lufs is not None:
+            target_lufs = max(LOUDNORM_TARGET_RANGE[0], min(LOUDNORM_TARGET_RANGE[1], target_lufs))
             normalize_loudness(translated_wav, target_lufs, sr, verbose)
 
         _finalize_dub_stem(dub_stem_tmp, output_path, target_lufs, sr, verbose)
@@ -733,8 +828,13 @@ def run_update(args) -> int:
         quality_metrics = measure_audio_quality(np.asarray(final_wav, dtype=np.float32),
                                                 final_sr, verbose)
         del final_wav
+        if track_qa_report is not None:
+            quality_metrics["track_qa"] = track_qa_report
         if final_verification is not None:
             quality_metrics["final_track_verification"] = final_verification
+        quality_metrics["quality_status"] = (
+            "not_checked" if final_verification is None
+            else "passed" if final_verification.get("passed") else "failed")
         quality_path = output_path.parent / (output_path.stem + ".quality.json")
         quality_path.write_text(json.dumps(quality_metrics, ensure_ascii=False, indent=2),
                                 encoding="utf-8")
@@ -744,6 +844,7 @@ def run_update(args) -> int:
         # Rewrite the translated sidecar + subtitles to match the rebuilt track. The
         # sidecar's start/end stay the source slot so a later --update can diff it.
         chunk_ranges = [tuple(u["slot"]) for u in plan["units"]]
+        failed_units = set((final_verification or {}).get("failed_units") or [])
         unit_info = []
         for k, u in enumerate(plan["units"]):
             rec = u.get("record") or {}
@@ -758,7 +859,9 @@ def run_update(args) -> int:
                 "drift_s": round(p["drift"], 3),
                 "fast_pace": bool(u.get("_fast", rec.get("fast", False))),
                 "condensed": int(rec.get("condensed", 0)),
-                "translation_qa_failed": False, "terminology": [],
+                # Only meaningful when --update-qa ran the final gate; without it
+                # there is no verification evidence, so this stays False.
+                "translation_qa_failed": (k + 1) in failed_units, "terminology": [],
                 "speaker": u["speaker"], "translation_mode": "update",
                 **unit_cache_refs(k, u["text"], u["speaker"], u["slot"], None),
             })
@@ -776,14 +879,14 @@ def run_update(args) -> int:
         step_mux(input_path, translated_wav, output_path, temp_dir, source_language,
                  args.language, verbose, subtitle_path)
 
+        if _strict_qa_failed(args, final_verification):
+            log("FAILED (--strict-qa): final-track verification did not pass; "
+                "output and sidecars were still written", verbose)
+            return 1
         log("Done.", verbose)
         return 0
     finally:
-        if args.keep_temp:
-            log(f"Keeping temp dir: {temp_dir}", verbose)
-        else:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            log("Temp dir removed.", verbose)
+        _cleanup_temp_dir(temp_dir, args.keep_temp, verbose)
 
 
 # Media extensions accepted in --folder batch mode (mirrors ALLOWED_UPLOAD_EXTENSIONS
@@ -1001,7 +1104,7 @@ def run_one(args) -> int:
     log(f"Output: {output_path}", verbose)
 
     # Resolve the translation model: --translate-model can be a subdirectory name
-    # under models/ or an absolute/relative path. Default: Qwen3-8B.
+    # under models/ or an absolute/relative path. Default: Hy-MT3-1.8B.
     translate_model_path = _resolve_translate_model(args)
     if translate_model_path is None:
         return 2
@@ -1033,6 +1136,7 @@ def run_one(args) -> int:
         background_path: Path | None = None  # music/effects stem kept under the dub
 
         # Separate vocals from accompaniment for better ASR accuracy (unless disabled)
+        separation_failed = False
         if not args.no_separate_vocals:
             log("  Separating vocals using Demucs...", verbose)
             try:
@@ -1046,6 +1150,7 @@ def run_one(args) -> int:
                 background_path = accompaniment_path
                 log(f"  Using vocals file for transcription", verbose)
             except Exception as e:
+                separation_failed = True
                 log(f"  WARNING: Vocal separation failed: {e}", verbose)
                 log(f"  Falling back to original audio", verbose)
 
@@ -1128,17 +1233,21 @@ def run_one(args) -> int:
         max_shift = args.max_tempo_shift if not args.no_tempo_match else 0.0
         is_clone = str(args.speaker).strip().lower() == "clone"
 
-        # Optional: measure the TTS speaker's real chars/sec on a probe line so the slot
+        # Measure the TTS speaker's real chars/sec on a probe line so the slot
         # capacities reflect the voice that will speak the lines (adds one TTS load/
-        # synthesis cycle).
+        # synthesis cycle). On by default, including Clone (probed through the
+        # voice-clone path with the reference audio/transcript); --no-calibrate-tts-rate
+        # falls back to the static per-language estimate.
         measured_rate: float | None = None
-        if args.calibrate_tts_rate and not is_clone:
+        if not args.no_calibrate_tts_rate:
             log("  Calibrating TTS speaking rate ...", verbose)
             cal_model = _load_tts_model(TTS_MODEL_PATH, BASE_TTS_MODEL_PATH, args.speaker,
                                         device, dtype, verbose)
             if cal_model is not None:
-                measured_rate = calibrate_chars_per_second(cal_model, args.speaker,
-                                                           args.language, verbose)
+                measured_rate = calibrate_chars_per_second(
+                    cal_model, args.speaker, args.language, verbose,
+                    ref_audio=str(audio_path) if is_clone else None,
+                    ref_text=source_text if is_clone else None)
                 del cal_model
                 _free_model()
 
@@ -1235,6 +1344,9 @@ def run_one(args) -> int:
             max_tempo_shift=max_shift,
             unit_speakers=unit_speakers,
             asr_model=qa_asr,
+            # Clone: the reference audio's transcript enables the in-context
+            # cloning path (x_vector_only is the lower-quality fallback).
+            ref_text=source_text if is_clone else None,
         )
         # Units that produced no audio are dropped; keep everything else aligned.
         units = [units[i] for i in kept_idx]
@@ -1263,7 +1375,8 @@ def run_one(args) -> int:
         def assemble(audios):
             return place_dub_units(audios, unit_starts, unit_ends, unit_next, total_duration,
                                    verbose, tempo_match=tempo_match,
-                                   max_tempo_shift=args.max_tempo_shift)
+                                   max_tempo_shift=args.max_tempo_shift,
+                                   allow_extreme_tempo=args.allow_extreme_tempo)
 
         full_wav, sr, placements = assemble(chunk_audios)
 
@@ -1271,8 +1384,9 @@ def run_one(args) -> int:
         # plays: units that don't match are re-translated with feedback (no longer than
         # before), re-synthesized, and the track is rebuilt. This is the last chance to
         # fix the translation before it goes out.
+        track_qa_report = None
         if not args.no_qa:
-            (full_wav, sr, translated, placements, all_passed) = step_track_qa(
+            (full_wav, sr, translated, placements, all_passed, track_qa_report) = step_track_qa(
                 full_wav, sr, chunk_audios, translated, chunks, placements,
                 (source_language, args.language), args.speaker, ref_audio, assemble,
                 translate_model_path, ASR_MODEL_PATH,
@@ -1282,6 +1396,7 @@ def run_one(args) -> int:
                 slots=slots, max_tempo_shift=max_shift,
                 unit_speakers=unit_speakers,
                 asr_model=qa_asr,
+                ref_text=source_text if is_clone else None,
             )
             if not all_passed:
                 log("  WARNING: track QA could not verify all chunks; using best effort",
@@ -1334,6 +1449,10 @@ def run_one(args) -> int:
                         background_path=background_path, source_language=source_language,
                         target_language=args.language, total_duration=total_duration,
                         input_path=input_path,
+                        demucs_model=None if args.no_separate_vocals else args.demucs_model,
+                        max_tempo_shift=max_shift, phrase_level=not args.no_phrase_level,
+                        qa_mode="verify" if not args.no_qa else "off",
+                        ducking=not args.no_duck, original_volume=args.original_volume,
                         verbose=verbose) is not None:
                     dubcache_rel = f"{output_path.stem}.dubcache"
             except Exception as e:  # noqa: BLE001
@@ -1384,8 +1503,16 @@ def run_one(args) -> int:
         final_wav, final_sr = sf.read(str(translated_wav), dtype="float32", always_2d=False)
         quality_metrics = measure_audio_quality(np.asarray(final_wav, dtype=np.float32), final_sr, verbose)
         del final_wav
+        quality_metrics["separated"] = background_path is not None
+        if separation_failed:
+            quality_metrics["separation"] = "failed_fallback_to_original_audio"
+        if track_qa_report is not None:
+            quality_metrics["track_qa"] = track_qa_report
         if final_verification is not None:
             quality_metrics["final_track_verification"] = final_verification
+        quality_metrics["quality_status"] = (
+            "not_checked" if final_verification is None
+            else "passed" if final_verification.get("passed") else "failed")
         log(f"  Audio quality: peak={quality_metrics['peak_dbfs']:.1f} dBFS, "
             f"RMS={quality_metrics['rms_dbfs']:.1f} dBFS, "
             f"crest={quality_metrics['crest_factor_db']:.1f} dB, "
@@ -1405,7 +1532,8 @@ def run_one(args) -> int:
                 log("  No speaker segments found, using single speaker mode", verbose)
 
         # Write timestamps sidecar
-        step_write_timestamps(asr_result, output_path, verbose, speaker_segments=speaker_segments)
+        step_write_timestamps(asr_result, output_path, verbose, speaker_segments=speaker_segments,
+                              repaired_runs=n_repaired)
         
         # Write translated-text sidecar (for subtitles). kept_idx maps the kept units
         # back to their pre-filter positions, so translation-QA failures and terminology
@@ -1422,6 +1550,13 @@ def run_one(args) -> int:
                     term_by_chunk.setdefault(int(head.split()[1]), []).append(flag.split(":", 1)[1].strip())
                 except (ValueError, IndexError):
                     pass
+        track_qa_by_unit = {}
+        if track_qa_report:
+            for u in track_qa_report.get("units", []):
+                if isinstance(u.get("unit"), int) and 1 <= u["unit"] <= len(kept_idx):
+                    track_qa_by_unit[u["unit"] - 1] = {
+                        "track_qa_wer": u.get("wer"), "track_qa_cer": u.get("cer"),
+                        "track_qa_passed": u.get("passed")}
         unit_info = []
         for k, (orig_i, u, p, m) in enumerate(zip(kept_idx, units, placements, unit_meta)):
             spk = unit_speakers[k] if unit_speakers and k < len(unit_speakers) else args.speaker
@@ -1430,9 +1565,16 @@ def run_one(args) -> int:
                 "source": u.text, "words": [u.first, u.last],
                 "dub_start": round(p["start"], 3), "dub_end": round(p["end"], 3),
                 "speed": round(p["speed"], 3), "natural_s": round(p["natural"], 3),
-                "drift_s": round(p["drift"], 3), "fast_pace": bool(m and m.get("fast")),
+                "drift_s": round(p["drift"], 3),
+                "fast_pace": bool(m and m.get("fast")),
                 "condensed": 1 if orig_i in condensed_set
                              else (int(m.get("condensed", 0)) if m else 0),
+                # ASR round-trip evidence from the speech-QA loop (kept version).
+                "speech_qa_wer": m.get("wer") if m else None,
+                "speech_qa_cer": m.get("cer") if m else None,
+                "speech_qa_similarity": m.get("similarity") if m else None,
+                "speech_qa_verified": bool(m and m.get("verified")),
+                **track_qa_by_unit.get(k, {}),
                 "translation_qa_failed": orig_i in qa_failed_set,
                 "terminology": term_by_chunk.get(orig_i, []),
                 # Source terms the glossary could not verify that this unit mentions
@@ -1470,18 +1612,18 @@ def run_one(args) -> int:
         
         # Mux
         step_mux(input_path, translated_wav, output_path, temp_dir, source_language, args.language, verbose, subtitle_path)
-        
+
+        if _strict_qa_failed(args, final_verification):
+            log("FAILED (--strict-qa): final-track verification did not pass; "
+                "output and sidecars were still written", verbose)
+            return 1
         # Final cleanup
         log("Done.", verbose)
         return 0
     finally:
         # Never leave a background diarization worker running (e.g. after an error).
         cancel_diarization(diar_job)
-        if args.keep_temp:
-            log(f"Keeping temp dir: {temp_dir}", verbose)
-        else:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            log("Temp dir removed.", verbose)
+        _cleanup_temp_dir(temp_dir, args.keep_temp, verbose)
 
 
 if __name__ == "__main__":

@@ -163,11 +163,150 @@ def test_cleanup_skips_active_jobs() -> None:
             shutil.rmtree(active, ignore_errors=True)
 
 
+def _make_upload_job(job_id: str, job_dir: Path, *, output_exists: bool = True,
+                     input_path: Path | None = None) -> dict:
+    """Register a fake upload job and build its on-disk layout."""
+    input_path = input_path if input_path is not None else job_dir / "input_movie.mkv"
+    input_path.write_bytes(b"src")
+    output_path = job_dir / "movie.translated.mkv"
+    if output_exists:
+        output_path.write_bytes(b"dub")
+    cache_dir = job_dir / "movie.translated.dubcache"
+    cache_dir.mkdir(exist_ok=True)
+    (cache_dir / "unit_000000.wav").write_bytes(b"unit")
+    (job_dir / "movie.translated.timestamps.json").write_text("{}")
+    job = {"status": "done", "input_path": str(input_path),
+           "output_path": str(output_path), "job_dir": str(job_dir)}
+    with app._JOB_LOCK:
+        app.JOBS[job_id] = job
+    return job
+
+
+def test_cleanup_successful_job_temps() -> None:
+    print("successful-job temp cleanup:")
+    with tempfile.TemporaryDirectory() as td:
+        job_dir = Path(td) / "qwen3_ui_fake"
+        job_dir.mkdir()
+        job = _make_upload_job("cleanup-ok", job_dir)
+        app._cleanup_successful_job_temps("cleanup-ok")
+        check("uploaded input removed on success", not Path(job["input_path"]).exists())
+        check("dubcache removed on success",
+              not (job_dir / "movie.translated.dubcache").exists())
+        check("translated output kept for download",
+              Path(job["output_path"]).is_file())
+        check("downloadable sidecar kept",
+              (job_dir / "movie.translated.timestamps.json").is_file())
+        with app._JOB_LOCK:
+            app.JOBS.pop("cleanup-ok", None)
+
+        # Missing output -> nothing is trusted as successful, nothing deleted.
+        job_dir2 = Path(td) / "qwen3_ui_missing"
+        job_dir2.mkdir()
+        job = _make_upload_job("cleanup-missing", job_dir2, output_exists=False)
+        app._cleanup_successful_job_temps("cleanup-missing")
+        check("missing output: input kept", Path(job["input_path"]).is_file())
+        check("missing output: dubcache kept",
+              (job_dir2 / "movie.translated.dubcache").is_dir())
+        with app._JOB_LOCK:
+            app.JOBS.pop("cleanup-missing", None)
+
+        # Local-file job: the input lives outside the job dir and must survive.
+        outside = Path(td) / "original.mkv"
+        outside.write_bytes(b"src")
+        job_dir3 = Path(td) / "qwen3_ui_local"
+        job_dir3.mkdir()
+        job = _make_upload_job("cleanup-local", job_dir3, input_path=outside)
+        app._cleanup_successful_job_temps("cleanup-local")
+        check("local-file input outside job dir is never deleted", outside.is_file())
+        check("job-dir dubcache still cleaned", not (job_dir3 / "movie.translated.dubcache").exists())
+        with app._JOB_LOCK:
+            app.JOBS.pop("cleanup-local", None)
+
+        # Input and output are the same path: the result must survive.
+        job_dir4 = Path(td) / "qwen3_ui_same"
+        job_dir4.mkdir()
+        same = job_dir4 / "movie.translated.mkv"
+        same.write_bytes(b"dub")
+        with app._JOB_LOCK:
+            app.JOBS["cleanup-same"] = {"status": "done", "input_path": str(same),
+                                        "output_path": str(same), "job_dir": str(job_dir4)}
+        app._cleanup_successful_job_temps("cleanup-same")
+        check("output is never deleted, even when input == output", same.is_file())
+        with app._JOB_LOCK:
+            app.JOBS.pop("cleanup-same", None)
+
+    app._cleanup_successful_job_temps("no-such-job")  # unknown job: no-op, no raise
+    check("unknown job is a no-op", "no-such-job" not in app.JOBS)
+
+
+def test_run_translation_success_cleans_temps() -> None:
+    print("_run_translation cleans temp files only on success:")
+    old_popen = app.subprocess.Popen
+
+    def run_with_rc(job_id: str, job_dir: Path, rc: int) -> None:
+        input_path = job_dir / "input_movie.mkv"
+        input_path.write_bytes(b"src")
+        output_path = job_dir / "movie.translated.mkv"
+        output_path.write_bytes(b"dub")
+        cache_dir = job_dir / "movie.translated.dubcache"
+        cache_dir.mkdir(exist_ok=True)
+        (cache_dir / "unit_000000.wav").write_bytes(b"unit")
+        with app._JOB_LOCK:
+            app.JOBS[job_id] = {"status": "queued", "log": [], "last_line": "",
+                                "progress": {}, "created_at": 0.0,
+                                "input_path": str(input_path),
+                                "output_path": str(output_path),
+                                "job_dir": str(job_dir), "stop_requested": False,
+                                "proc": None, "error": None, "argv": []}
+
+        class _FakePopen:
+            def __init__(self, argv, **kwargs):
+                self.stdout = ["[pipeline] Done."]
+                self.returncode = None
+
+            def wait(self, timeout=None):
+                self.returncode = rc
+                return rc
+
+        app.subprocess.Popen = _FakePopen
+        try:
+            app._run_translation(job_id, input_path, output_path, "Uncle_Fu",
+                                 "Russian", None, True, 30.0, False, False, None,
+                                 False, None)
+        finally:
+            app.subprocess.Popen = old_popen
+
+    with tempfile.TemporaryDirectory() as td:
+        ok_dir = Path(td) / "ok"
+        ok_dir.mkdir()
+        run_with_rc("rt-ok", ok_dir, 0)
+        with app._JOB_LOCK:
+            check("rc 0 -> status done", app.JOBS["rt-ok"]["status"] == "done",
+                  str(app.JOBS["rt-ok"].get("status")))
+            app.JOBS.pop("rt-ok", None)
+        check("rc 0: uploaded input removed", not (ok_dir / "input_movie.mkv").exists())
+        check("rc 0: dubcache removed", not (ok_dir / "movie.translated.dubcache").exists())
+        check("rc 0: output kept", (ok_dir / "movie.translated.mkv").is_file())
+
+        fail_dir = Path(td) / "fail"
+        fail_dir.mkdir()
+        run_with_rc("rt-fail", fail_dir, 1)
+        with app._JOB_LOCK:
+            check("rc 1 -> status error", app.JOBS["rt-fail"]["status"] == "error",
+                  str(app.JOBS["rt-fail"].get("status")))
+            app.JOBS.pop("rt-fail", None)
+        check("rc 1: input kept for retry/debugging",
+              (fail_dir / "input_movie.mkv").is_file())
+        check("rc 1: dubcache kept", (fail_dir / "movie.translated.dubcache").is_dir())
+
+
 def main() -> int:
     test_markup_markers()
     test_keyboard_and_a11y_wiring()
     test_open_folder_route()
     test_cleanup_skips_active_jobs()
+    test_cleanup_successful_job_temps()
+    test_run_translation_success_cleans_temps()
     print()
     if FAILURES:
         print(f"{len(FAILURES)} check(s) FAILED: {FAILURES}")

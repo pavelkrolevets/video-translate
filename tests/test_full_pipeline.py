@@ -214,12 +214,15 @@ def _clean_previous_outputs(output_path: Path, input_path: Path) -> None:
 
 
 def test_full_pipeline(input_path: Path, output_path: Path | None = None,
-                       verbose: bool = True) -> tuple[bool, dict]:
+                       verbose: bool = True,
+                       translate_model: Path | None = None) -> tuple[bool, dict]:
     """Run the full pipeline and verify each stage.
-    
-    Returns:
-        Tuple of (success, metrics_dict)
+
+    `translate_model` overrides the translation model (models/ subdir name or
+    path, resolved the same way as pipeline.py's --translate-model); the
+    default is vtlib.config.TRANSLATE_MODEL_PATH.
     """
+    translate_path = translate_model or TRANSLATE_MODEL_PATH
     results = {
         "stages": {},
         "checks": {},
@@ -399,9 +402,9 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             slots = [max(0.3, u.next_start - u.start - PLACEMENT_GAP) for u in units]
 
             # Load translation model
-            trans_tok = AutoTokenizer.from_pretrained(str(TRANSLATE_MODEL_PATH))
+            trans_tok = AutoTokenizer.from_pretrained(str(translate_path))
             trans_model = AutoModelForCausalLM.from_pretrained(
-                str(TRANSLATE_MODEL_PATH), device_map=device, dtype=dtype
+                str(translate_path), device_map=device, dtype=dtype
             )
 
             # Per-unit slot capacities (mirrors pipeline.py): what the voice can say
@@ -457,7 +460,7 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             translated, chunk_audios, kept_idx, unit_meta = step_speech_qa(
                 translated, chunks, (asr_result.language or "en", DEFAULT_LANGUAGE),
                 DEFAULT_SPEAKER, None,
-                TRANSLATE_MODEL_PATH, ASR_MODEL_PATH,
+                translate_path, ASR_MODEL_PATH,
                 (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH),
                 device, dtype, verbose,
                 brief=brief,
@@ -864,8 +867,19 @@ def main() -> int:
                    help="Output video file (default: tests/outputs/test_speech_rate.translated.mkv)")
     p.add_argument("--verbose", "-v", action="store_true",
                    help="Print progress messages")
-    
+    p.add_argument("--translate-model", type=str, default=None, metavar="NAME",
+                   help="Translation model: a directory under models/ or an absolute "
+                        f"path (default: {TRANSLATE_MODEL_PATH.name})")
     args = p.parse_args()
+
+    translate_model = None
+    if args.translate_model:
+        tm = Path(args.translate_model).expanduser()
+        if not tm.is_absolute():
+            tm = (Path(__file__).resolve().parent.parent / "models" / tm).resolve()
+        if not (tm / "config.json").exists():
+            p.error(f"translation model not found at: {tm}")
+        translate_model = tm
     
     # Default input
     if args.input is None:
@@ -882,7 +896,8 @@ def main() -> int:
     
     # Run the test
     t_start = time.time()
-    success, results = test_full_pipeline(args.input, args.output, args.verbose or True)
+    success, results = test_full_pipeline(args.input, args.output, args.verbose or True,
+                                          translate_model=translate_model)
     elapsed = time.time() - t_start
     
     # Print summary

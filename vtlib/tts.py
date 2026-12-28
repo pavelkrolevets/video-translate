@@ -14,7 +14,7 @@ from .text import _split_into_phrases, _split_by_comma
 
 def _tts_generate(tts_model, text: str, speaker: str, language: str,
                   ref_audio: str | None, use_clone: bool,
-                  instruct: str | None = None) -> tuple[np.ndarray | None, int]:
+                  instruct: str | None = None, ref_text: str | None = None) -> tuple[np.ndarray | None, int]:
     """Call the Qwen3-TTS model to synthesize one text, returning (wav, sr) or (None, 0).
 
     Uses generate_voice_clone (with the reference audio) when `use_clone`, otherwise
@@ -22,12 +22,22 @@ def _tts_generate(tts_model, text: str, speaker: str, language: str,
     unemotional delivery by default (`instruct` or config.NEUTRAL_INSTRUCT, e.g.
     config.FAST_PACE_INSTRUCT for fast passages); voice cloning has no instruct
     parameter and copies the source delivery.
+
+    Clone with a `ref_text` (the transcript of the reference audio) uses the
+    in-context cloning path; `x_vector_only_mode=True` is only the fallback when
+    no transcript is available - upstream documents it as reducing clone quality.
     """
     if use_clone:
-        results, srate = tts_model.generate_voice_clone(
-            text=[text], language=[language], ref_audio=ref_audio,
-            x_vector_only_mode=True, non_streaming_mode=True,
-        )
+        if ref_text:
+            results, srate = tts_model.generate_voice_clone(
+                text=[text], language=[language], ref_audio=ref_audio, ref_text=ref_text,
+                x_vector_only_mode=False, non_streaming_mode=True,
+            )
+        else:
+            results, srate = tts_model.generate_voice_clone(
+                text=[text], language=[language], ref_audio=ref_audio,
+                x_vector_only_mode=True, non_streaming_mode=True,
+            )
     else:
         results, srate = tts_model.generate_custom_voice(
             text=[text], speaker=[speaker], language=[language],
@@ -64,7 +74,8 @@ def synthesize_units(tts_model, texts: list[str], speaker: str, language: str,
                      batch_size: int = TTS_BATCH_SIZE, phrase_level: bool = True,
                      verbose: bool = True,
                      speakers: list[str] | None = None,
-                     phrase_timings: list | None = None) -> list[tuple[np.ndarray, int] | None]:
+                     phrase_timings: list | None = None,
+                     ref_text: str | None = None) -> list[tuple[np.ndarray, int] | None]:
     """Synthesize dubbing units: batched TTS calls, optional per-unit style instruction.
 
     Units longer than PHRASE_SPLIT_CHARS are synthesized phrase by phrase (when
@@ -97,7 +108,8 @@ def synthesize_units(tts_model, texts: list[str], speaker: str, language: str,
     def _one(k: int) -> None:
         i, p, ins, spk = jobs[k]
         try:
-            wav, sr = _tts_generate(tts_model, p, spk, language, ref_audio, clone, ins or None)
+            wav, sr = _tts_generate(tts_model, p, spk, language, ref_audio, clone,
+                                    ins or None, ref_text=ref_text)
             results[k] = (wav, sr) if wav is not None else None
         except Exception as e:  # noqa: BLE001
             log(f"    WARNING: TTS synthesis failed for unit {i + 1}: {e}", verbose)
@@ -130,10 +142,17 @@ def synthesize_units(tts_model, texts: list[str], speaker: str, language: str,
     if phrase_timings is not None:
         phrase_timings[:] = [None] * len(texts)
     for i in range(len(texts)):
+        n_jobs = sum(1 for job in jobs if job[0] == i)
         parts = [(results[k], jobs[k][1]) for k, job in enumerate(jobs)
                  if job[0] == i and results[k] is not None]
         if not parts:
+            if n_jobs:
+                log(f"    WARNING: unit {i + 1}: all {n_jobs} phrase(s) failed", verbose)
             continue
+        if len(parts) < n_jobs:
+            log(f"    WARNING: unit {i + 1}: {len(parts)}/{n_jobs} phrases synthesized; "
+                f"joining the remaining phrase(s) (missing phrase audio is not "
+                f"re-synthesized here - speech QA verifies the joined unit)", verbose)
         (w0, sr), _ = parts[0]
         gap = np.zeros(int(0.12 * sr), dtype=np.float32)
         pieces: list[np.ndarray] = []
@@ -155,17 +174,26 @@ def synthesize_units(tts_model, texts: list[str], speaker: str, language: str,
 
 
 def calibrate_chars_per_second(tts_model, speaker: str, language: str,
-                               verbose: bool = True) -> float | None:
+                                verbose: bool = True,
+                                ref_audio: str | None = None,
+                                ref_text: str | None = None) -> float | None:
     """Measure the speaker's actual spoken chars/sec on a fixed probe line.
 
     Synthesizes config.TTS_RATE_PROBE_TEXT once and returns len(text)/duration of
-    the trimmed audio. Used by --calibrate-tts-rate to replace the static
-    LANG_CHARS_PER_SECOND estimate when computing per-unit slot capacities,
-    so capacities reflect the voice that will actually speak the lines.
+    the trimmed audio. Used by the (now default) rate calibration to replace the
+    static LANG_CHARS_PER_SECOND estimate when computing per-unit slot capacities,
+    so capacities reflect the voice that will actually speak the lines. In Clone
+    mode the probe is synthesized through the voice-clone path with the
+    reference audio/transcript.
     """
     text = TTS_RATE_PROBE_TEXT
+    is_clone = str(speaker).strip().lower() == "clone"
     try:
-        wav, sr = _tts_generate(tts_model, text, speaker, language, None, False, NEUTRAL_INSTRUCT)
+        if is_clone:
+            wav, sr = _tts_generate(tts_model, text, speaker, language, ref_audio,
+                                    True, None, ref_text=ref_text)
+        else:
+            wav, sr = _tts_generate(tts_model, text, speaker, language, None, False, NEUTRAL_INSTRUCT)
     except Exception as e:  # noqa: BLE001
         log(f"  WARNING: TTS rate calibration failed ({e}); using static rate estimate", verbose)
         return None

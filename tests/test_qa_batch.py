@@ -482,6 +482,38 @@ def test_maybe_condense() -> None:
                                              "English", "Russian", "", "cpu", False, 3, 7)
         check("lexical fallback rejects a failing candidate",
               not condensed and text == long)
+
+        # 8. Over-budget candidate rejected even when the meaning gate passes
+        # (a barely-shorter line is no better than the full line at placement).
+        tr._generate = lambda *a, **k: "z" * (budget + 20)  # noqa: ARG005
+        tr._embedding_similarity = lambda chunk, cand, device: 0.99  # noqa: ARG005
+        text, condensed = tr._maybe_condense(None, None, "source", long, cap,
+                                             "English", "Russian", "", "cpu", False, 3, 7)
+        check("over-budget candidate rejected despite passing gate",
+              not condensed and text == long, f"condensed={condensed}")
+
+        # 9. Greedy attempt over budget, sampled retry within budget and passing.
+        calls = []
+        def _greedy_then_sampled(*a, **k):  # noqa: ARG001
+            calls.append(bool(k.get("temperature")))
+            return "z" * (budget + 20) if not k.get("temperature") else "z" * budget
+        tr._generate = _greedy_then_sampled
+        tr._embedding_similarity = lambda chunk, cand, device: 0.90  # noqa: ARG005
+        text, condensed = tr._maybe_condense(None, None, "source", long, cap,
+                                             "English", "Russian", "", "cpu", False, 3, 7)
+        check("sampled retry accepted when greedy attempt is over budget",
+              condensed and text == "z" * budget and calls == [False, True],
+              f"condensed={condensed} calls={calls}")
+
+        # 10. Chained compressions: each gate-passing pass shortens the line
+        # until it fits the budget.
+        lengths = iter([budget + 30, budget + 10, budget])
+        tr._generate = lambda *a, **k: "z" * next(lengths)  # noqa: ARG001,ARG005
+        tr._embedding_similarity = lambda chunk, cand, device: 0.90  # noqa: ARG005
+        text, condensed = tr._maybe_condense(None, None, "source", long, cap,
+                                             "English", "Russian", "", "cpu", False, 3, 7)
+        check("chained compressions reach the budget",
+              condensed and text == "z" * budget, f"condensed={condensed}")
     finally:
         tr._generate, tr._embedding_similarity, tr._backtranslate, tr._text_similarity = real
 

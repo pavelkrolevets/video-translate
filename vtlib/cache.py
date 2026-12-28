@@ -72,6 +72,39 @@ def input_fingerprint(input_path) -> dict:
     return {"path": str(Path(input_path)), "size": st.st_size, "mtime": st.st_mtime}
 
 
+def input_content_hash(input_path) -> str | None:
+    """SHA-256 over the input file's bytes (None on any read error).
+
+    Path/size/mtime alone miss in-place re-encodes with identical metadata; the
+    content hash is the fingerprint field that catches those.
+    """
+    try:
+        h = hashlib.sha256()
+        with open(input_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def build_fingerprint(*, demucs_model=None, max_tempo_shift=None, phrase_level=None,
+                      qa_mode=None, ducking=None, original_volume=None,
+                      input_hash=None) -> dict:
+    """Run-settings fingerprint stored in the manifest under "fingerprint".
+
+    Recorded for every setting that shapes the cached unit audio or stems. Update
+    mode refuses a cache whose *synthesis-affecting* fields (Demucs model, phrase
+    level, input content hash) differ; mix-time fields (ducking, original volume,
+    tempo cap, QA mode) are re-applied on rebuild and only warn. Legacy manifests
+    without a fingerprint are accepted as-is.
+    """
+    fp = {"demucs_model": demucs_model, "max_tempo_shift": max_tempo_shift,
+          "phrase_level": phrase_level, "qa_mode": qa_mode, "ducking": ducking,
+          "original_volume": original_volume, "input_sha256": input_hash}
+    return {k: v for k, v in fp.items() if v is not None}
+
+
 def _unit_wav_name(k: int) -> str:
     return f"unit_{k:06d}.wav"
 
@@ -97,7 +130,7 @@ def unit_cache_refs(k: int, text: str, speaker: str, slot: tuple[float, float],
 def build_manifest(*, units, translated, chunk_audios, placements, unit_meta,
                    slots, chunk_ranges, unit_speakers, speaker, vocals_path,
                    background_path, source_language, target_language,
-                   total_duration, input_record=None) -> dict:
+                   total_duration, input_record=None, fingerprint=None) -> dict:
     """Assemble the manifest dict (no disk I/O) so it can be tested model-free."""
     unit_records = []
     n = len(translated)
@@ -125,6 +158,11 @@ def build_manifest(*, units, translated, chunk_audios, placements, unit_meta,
             "natural_s": round(float(meta.get("natural", len(wav) / max(1, wav_sr))), 3),
             "fast": bool(meta.get("fast", False)),
             "condensed": int(meta.get("condensed", 0)),
+            # ASR round-trip evidence for the kept version (None when the QA
+            # loops did not verify it); read-only, never part of the hashes.
+            "qa": {"wer": meta.get("wer"), "cer": meta.get("cer"),
+                   "similarity": meta.get("similarity"),
+                   "verified": bool(meta.get("verified", False))},
             "phrases": meta.get("phrases"),
             "placement": {
                 "start": round(float(p.get("start", slot[0])), 3),
@@ -148,13 +186,17 @@ def build_manifest(*, units, translated, chunk_audios, placements, unit_meta,
     }
     if input_record is not None:
         manifest["input"] = input_record
+    if fingerprint:
+        manifest["fingerprint"] = fingerprint
     return manifest
 
 
 def write_dub_cache(cache_dir: Path, *, units, translated, chunk_audios, placements,
                     unit_meta, slots, chunk_ranges, unit_speakers, speaker,
                     vocals_path, background_path, source_language, target_language,
-                    total_duration, input_path=None, verbose) -> Path | None:
+                    total_duration, input_path=None, verbose,
+                    demucs_model=None, max_tempo_shift=None, phrase_level=None,
+                    qa_mode=None, ducking=None, original_volume=None) -> Path | None:
     """Persist the dubbing cache for `cache_dir`. Returns the manifest path, or None.
 
     Writes one WAV per kept unit (the synthesized dub audio, natural pace, before
@@ -174,7 +216,12 @@ def write_dub_cache(cache_dir: Path, *, units, translated, chunk_audios, placeme
         vocals_path=vocals_path, background_path=background_path,
         source_language=source_language, target_language=target_language,
         total_duration=total_duration,
-        input_record=input_fingerprint(input_path) if input_path is not None else None)
+        input_record=input_fingerprint(input_path) if input_path is not None else None,
+        fingerprint=build_fingerprint(
+            demucs_model=demucs_model, max_tempo_shift=max_tempo_shift,
+            phrase_level=phrase_level, qa_mode=qa_mode, ducking=ducking,
+            original_volume=original_volume,
+            input_hash=input_content_hash(input_path) if input_path is not None else None))
 
     written = 0
     try:

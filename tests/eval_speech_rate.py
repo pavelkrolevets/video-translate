@@ -627,6 +627,27 @@ def main() -> int:
     out_json = args.json or run / "speech_rate_report.json"
     out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     print(f"\nWrote {out_json}")
+
+    # Hard gates: the eval must fail, not just report, when the run lost content
+    # or the dub ASR cannot hear it back. (Quality warnings beyond these stay
+    # report-only so a single slow tier does not mask a usable run.)
+    failures: list[str] = []
+    if log["exit_code"] not in (None, 0):
+        failures.append(f"pipeline exit code {log['exit_code']}")
+    for ti, pt in sorted(per_tier.items()):
+        if pt.get("truncated_chunks"):
+            failures.append(f"tier {ti} ({pt['name']}): {pt['truncated_chunks']} "
+                            f"truncated chunk(s), {pt.get('truncated_s', 0):.1f}s cut off")
+        if not args.no_asr:
+            if pt.get("dub_cer") is not None and pt["dub_cer"] > 0.30:
+                failures.append(f"tier {ti} ({pt['name']}): dub CER {pt['dub_cer']:.0%} > 30%")
+            if pt.get("dub_recall") is not None and pt["dub_recall"] < 0.70:
+                failures.append(f"tier {ti} ({pt['name']}): dub recall {pt['dub_recall']:.0%} < 70%")
+    if failures:
+        print("\nEVAL FAILED:")
+        for f in failures:
+            print(f"  - {f}")
+        return 1
     return 0
 
 

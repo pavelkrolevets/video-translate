@@ -309,8 +309,8 @@ def _hard_split(sentence: str, max_chars: int) -> list[str]:
 def clean_translation(text: str) -> str:
     """Strip thinking blocks, wrapping quotes, markdown fences, and whitespace."""
     text = text.strip()
-    # Remove chain-of-thought blocks emitted by thinking-mode models
-    # (e.g. Qwen3-8B), including blocks truncated by the token limit.
+    # Remove chain-of-thought blocks emitted by thinking-mode models,
+    # including blocks truncated by the token limit.
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
     text = re.sub(r"<think>.*", "", text, flags=re.DOTALL)
     # Remove markdown code fences.
@@ -371,11 +371,63 @@ def _dice_on_ngrams(a: str, b: str, n: int = 3) -> float:
 
 def _text_similarity(a: str, b: str) -> float:
     """Combined similarity: 60% word overlap + 40% character n-gram Dice.
-    
+
     Word overlap catches paraphrases and word-order swaps; the n-gram term
     catches affixial / morphology differences that word overlap misses.
+    Kept for translation QA (back-translation overlap); speech QA uses the
+    order-sensitive WER/CER metrics below instead.
     """
     return 0.6 * _jaccard(_words(a), _words(b)) + 0.4 * _dice_on_ngrams(a, b)
+
+
+def _edit_distance(a: list, b: list) -> int:
+    """Levenshtein distance between two token/character sequences."""
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        cur = [i]
+        for j, y in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x != y)))
+        prev = cur
+    return prev[-1]
+
+
+def _word_tokens(text: str) -> list[str]:
+    """Ordered, duplicate-preserving word tokens (lowercase, punctuation stripped)."""
+    return re.findall(r"[\w']+", text.lower())
+
+
+def _word_error_rate(reference: str, hypothesis: str) -> float:
+    """Word error rate: (substitutions + deletions + insertions) / reference words.
+
+    Order- and duplicate-sensitive, unlike the set-based _text_similarity. Returns
+    0.0 when both are empty, 1.0 when the reference is empty but the hypothesis
+    is not, and 1.0 when the hypothesis is empty but the reference is not.
+    """
+    ref, hyp = _word_tokens(reference), _word_tokens(hypothesis)
+    if not ref:
+        return 0.0 if not hyp else 1.0
+    return _edit_distance(ref, hyp) / len(ref)
+
+
+def _char_error_rate(reference: str, hypothesis: str) -> float:
+    """Character error rate over punctuation-stripped, whitespace-collapsed text."""
+    def _norm(text: str) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", text.lower())).strip()
+    ref, hyp = _norm(reference), _norm(hypothesis)
+    if not ref:
+        return 0.0 if not hyp else 1.0
+    return _edit_distance(list(ref), list(hyp)) / len(ref)
+
+
+def _qa_metrics(reference: str, hypothesis: str) -> dict:
+    """ASR round-trip evidence for one unit: WER/CER (primary) + similarity."""
+    return {"wer": round(_word_error_rate(reference, hypothesis), 4),
+            "cer": round(_char_error_rate(reference, hypothesis), 4),
+            "similarity": round(_text_similarity(reference, hypothesis), 4)}
 
 def _chars_per_second(language: str) -> float:
     """Return the assumed maximum spoken rate (chars/sec) for a language name."""
@@ -421,8 +473,12 @@ def _split_by_comma(text: str, max_chars: int) -> list[str]:
             continue
         while len(part) > max_chars:
             mid = len(part) // 2
-            result.append(part[:mid].strip())
-            part = part[mid:].strip()
+            # Cut at the last word boundary at or before mid, never mid-word.
+            cut = part.rfind(" ", 0, mid + 1)
+            if cut <= 0:
+                cut = mid
+            result.append(part[:cut].strip())
+            part = part[cut:].strip()
         if part:
             result.append(part)
     return result if result else [text]

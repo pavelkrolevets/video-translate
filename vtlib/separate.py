@@ -14,12 +14,36 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from .config import DEFAULT_AUDIO_SR, DEMUCS_MODEL
+from .config import DEFAULT_AUDIO_SR, DEMUCS_MODEL, DEMUCS_TIMEOUT_SECONDS
 from .util import log
 
 
+def _check_stem(path: Path, input_duration: float, name: str) -> None:
+    """Validate a Demucs stem: present, readable, duration-matched, and non-silent.
+
+    A zero-byte or wrong-length stem from a partially failed separation must not
+    reach ASR/the mix silently - raise so the caller falls back to the original.
+    """
+    if not path.exists() or path.stat().st_size == 0:
+        raise RuntimeError(f"Demucs did not produce a usable {name} stem: {path}")
+    info = sf.info(str(path))
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise RuntimeError(f"Demucs {name} stem is unreadable: {path}")
+    duration = info.frames / info.samplerate
+    if input_duration > 0 and not (0.5 * input_duration <= duration <= 1.5 * input_duration):
+        raise RuntimeError(
+            f"Demucs {name} stem duration {duration:.1f}s does not match the input "
+            f"({input_duration:.1f}s): {path}")
+    wav, _sr = sf.read(str(path), dtype="float32", always_2d=False)
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    if len(wav) == 0 or not np.isfinite(wav).all() or float(np.sqrt(np.mean(wav ** 2))) <= 1e-6:
+        raise RuntimeError(f"Demucs {name} stem is silent: {path}")
+
+
 def separate_vocals(audio_path: Path, output_dir: Path, model: str = DEMUCS_MODEL,
-                    verbose: bool = True) -> tuple[Path, Path]:
+                    verbose: bool = True,
+                    timeout: float | None = None) -> tuple[Path, Path]:
     """Separate audio into vocals and accompaniment using Demucs.
 
     Args:
@@ -70,7 +94,12 @@ def separate_vocals(audio_path: Path, output_dir: Path, model: str = DEMUCS_MODE
         ]
 
         log(f"  $ {' '.join(cmd)}", verbose)
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    timeout=timeout if timeout is not None else DEMUCS_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(
+                f"Demucs timed out after {timeout if timeout is not None else DEMUCS_TIMEOUT_SECONDS:.0f}s")
 
         if result.returncode != 0:
             raise RuntimeError(f"Demucs failed: {result.stderr}")
@@ -98,6 +127,14 @@ def separate_vocals(audio_path: Path, output_dir: Path, model: str = DEMUCS_MODE
 
         if not accompaniment_path.exists():
             raise RuntimeError(f"Demucs did not produce accompaniment file: {accompaniment_path}")
+
+        try:
+            input_info = sf.info(str(audio_path))
+            input_duration = input_info.frames / input_info.samplerate if input_info.samplerate else 0.0
+        except Exception:  # noqa: BLE001
+            input_duration = 0.0
+        _check_stem(vocals_path, input_duration, "vocals")
+        _check_stem(accompaniment_path, input_duration, "accompaniment")
 
         log(f"  Separation complete: {vocals_path.name}, {accompaniment_path.name}", verbose)
 

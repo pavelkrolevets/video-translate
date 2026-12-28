@@ -13,7 +13,7 @@ ASR_MODEL_PATH = MODELS_DIR / "Qwen3-ASR-1.7B"
 
 TTS_MODEL_PATH = MODELS_DIR / "Qwen3-TTS-12Hz-1.7B-CustomVoice"
 
-TRANSLATE_MODEL_PATH = MODELS_DIR / "Qwen3-8B"
+TRANSLATE_MODEL_PATH = MODELS_DIR / "Hy-MT3-1.8B"
 
 FORCED_ALIGNER_MODEL_PATH = MODELS_DIR / "Qwen3-ForcedAligner-0.6B"
 
@@ -169,7 +169,13 @@ LOUDNORM_PEAK_LIMIT_DBFS = -2.0
 
 SPEECH_QA_MAX_ATTEMPTS = 2          # total synthesis attempts per chunk before giving up
 
-SPEECH_QA_MIN_SIMILARITY = 0.60    # minimum round-trip similarity for a chunk to pass
+SPEECH_QA_MIN_SIMILARITY = 0.60    # legacy round-trip similarity floor (kept for reporting)
+# Speech/track QA pass on the ASR round-trip error rates against the intended
+# text (order-sensitive, unlike the set-based similarity): a unit is misheard
+# when its WER or CER exceeds these ceilings. Calibrate per speech-rate tier
+# with tests/eval_speech_rate.py before tightening further.
+SPEECH_QA_MAX_WER = 0.35
+SPEECH_QA_MAX_CER = 0.25
 
 LOUDNORM_TARGET_RANGE = (-32.0, -13.0)  # clamp auto-matched target LUFS to a sane range
 
@@ -290,6 +296,9 @@ FINAL_TRACK_MIN_SIMILARITY = 0.55
 
 # Demucs vocal separation
 DEMUCS_MODEL = "mdx_extra"  # default model: MDX Extra challenge winner, great quality
+# Wall-clock cap on the Demucs subprocess; a hung separation falls back to the
+# original audio instead of blocking the run indefinitely.
+DEMUCS_TIMEOUT_SECONDS = 3600
 
 # Speaker diarization (DiariZen via isolated sub-environment)
 # DiariZen is installed into .venv-diarizen by install_dependencies.sh;

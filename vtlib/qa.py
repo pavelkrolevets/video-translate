@@ -12,13 +12,19 @@ import torch
 from .config import (SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY, DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
                      FINAL_QA_MAX_ATTEMPTS, TEMPO_MAX_SHIFT, FIT_COMFORT_SPEED, FIT_MAX_ROUNDS,
                      FAST_PACE_INSTRUCT, QUESTION_INSTRUCT, FINAL_TRACK_MIN_COVERAGE,
-                     FINAL_TRACK_MIN_SIMILARITY)
+                     FINAL_TRACK_MIN_SIMILARITY, SPEECH_QA_MAX_WER, SPEECH_QA_MAX_CER)
 from .util import log
 from .translate import (_load_translation_model, _generate_batch,
                         _retry_translation_messages)
 from .tts import _load_tts_model, synthesize_units
 from .asr import _load_asr_model, _transcribe_audio, _transcribe_batch, _fix_chunk_glue
-from .text import _text_similarity
+from .text import _text_similarity, _qa_metrics
+
+
+def _qa_passes(metrics: dict | None) -> bool:
+    """True when an ASR round-trip meets the WER/CER ceilings (unverified = fail)."""
+    return bool(metrics) and metrics["wer"] <= SPEECH_QA_MAX_WER \
+        and metrics["cer"] <= SPEECH_QA_MAX_CER
 
 
 def _release() -> None:
@@ -43,6 +49,7 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                    max_tempo_shift: float = TEMPO_MAX_SHIFT,
                    unit_speakers: list[str] | None = None,
                    asr_model=None,
+                   ref_text: str | None = None,
                    ) -> tuple[list[str], list[tuple[np.ndarray, int]], list[int], list[dict]]:
     """Synthesize each unit, verify it, and fit it into its time slot; retry what fails.
 
@@ -74,8 +81,9 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
 
     Returns (texts, audios, kept_indices, meta): units that produced no audio are
     dropped, so kept_indices maps the returned lists back to the input positions;
-    meta[k] describes returned unit k: {"fast", "natural", "condensed", "similarity",
-    "phrases"}.
+    meta[k] describes returned unit k: {"fast", "natural", "condensed", "wer", "cer",
+    "similarity", "verified", "phrases"}. `wer`/`cer`/`similarity` are the ASR
+    round-trip evidence for the kept version (None when verification did not run).
     """
     source_lang, target_lang = langs
     n = len(translated)
@@ -97,7 +105,7 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
     cur_phrases: list[list | None] = [None] * n
     heard = [""] * n
     condensed = [0] * n
-    # Best version per unit: (key, text, audio, fast, similarity, condensed, phrases)
+    # Best version per unit: (key, text, audio, fast, metrics, condensed, phrases)
     best: list[tuple | None] = [None] * n
     rounds = (1 + FIT_MAX_ROUNDS) if slots else (SPEECH_QA_MAX_ATTEMPTS if verify else 1)
     todo = [i for i in range(n) if cur_text[i].strip()]
@@ -124,7 +132,7 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                                        ref_audio, instructs=[_instruct_for(i, cur_fast[i]) for i in todo],
                                        phrase_level=phrase_level, verbose=verbose,
                                        speakers=[unit_speakers[i] for i in todo] if unit_speakers else None,
-                                       phrase_timings=ph)
+                                       phrase_timings=ph, ref_text=ref_text)
             for i, res, p in zip(todo, results, ph):
                 cur_audio[i] = res
                 if res is not None:
@@ -140,7 +148,7 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                                                target_lang, ref_audio, instructs=[fast_instruct] * len(refast),
                                                phrase_level=phrase_level, verbose=verbose,
                                                speakers=[unit_speakers[i] for i in refast] if unit_speakers else None,
-                                               phrase_timings=ph2)
+                                               phrase_timings=ph2, ref_text=ref_text)
                     for i, res, p in zip(refast, results, ph2):
                         if res is not None and len(res[0]) / res[1] < dur(i):
                             cur_audio[i] = res
@@ -159,7 +167,7 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                                                instructs=[_instruct_for(i, cur_fast[i]) for i in again],
                                                phrase_level=phrase_level, verbose=verbose,
                                                speakers=[unit_speakers[i] for i in again] if unit_speakers else None,
-                                               phrase_timings=ph3)
+                                               phrase_timings=ph3, ref_text=ref_text)
                     for i, res, p in zip(again, results, ph3):
                         if res is not None and len(res[0]) / res[1] < dur(i):
                             cur_audio[i] = res
@@ -172,22 +180,23 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
         # one padded generate per batch instead of one model call per unit. A
         # caller-shared ASR model is used as-is (never freed here); otherwise one is
         # loaded for the round and freed afterwards.
-        sims: dict[int, float] = {}
+        metrics: dict[int, dict] = {}
         if verify:
             asr = asr_model
             owned = asr is None
             if owned:
                 asr = _load_asr_model(asr_model_path, device, dtype, verbose)
                 if asr is None:
-                    log("  WARNING: ASR model failed to load — skipping verification this round", verbose)
+                    log("  WARNING: ASR model failed to load — units this round stay "
+                        "unverified (kept, not counted as verified)", verbose)
             if asr is not None:
                 try:
                     todo_audio = [i for i in todo if cur_audio[i] is not None]
                     if todo_audio:
                         log(f"  transcribing {len(todo_audio)} unit(s) back ...", verbose)
                         heard_texts = _transcribe_batch(asr,
-                                                        [cur_audio[i] for i in todo_audio],
-                                                        target_lang, verbose)
+                                                         [cur_audio[i] for i in todo_audio],
+                                                         target_lang, verbose)
                         for i, text in zip(todo_audio, heard_texts):
                             heard[i] = text
                             log(f"  [chunk {i+1}/{n}] ASR heard: {text[:120]!r}", verbose)
@@ -197,24 +206,27 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                         _release()
                 for i in todo:
                     if cur_audio[i] is not None:
-                        sims[i] = _text_similarity(cur_text[i], heard[i]) if heard[i] else 0.0
+                        metrics[i] = _qa_metrics(cur_text[i], heard[i])
 
-        # 3) Score: heard correctly? fits its slot? Keep each unit's best version.
+        # 3) Score: heard correctly (WER/CER ceilings)? fits its slot? Keep best.
         misheard: list[int] = []
         too_long: list[int] = []
         for i in todo:
             if cur_audio[i] is None:
                 continue
-            sim = sims.get(i)
-            if sim is not None:
-                log(f"  [chunk {i+1}/{n}] round-trip similarity: {sim:.2f}", verbose)
-            asr_ok = sim is None or sim >= SPEECH_QA_MIN_SIMILARITY
+            m = metrics.get(i)
+            if m is not None:
+                log(f"  [chunk {i+1}/{n}] round-trip WER={m['wer']:.2%} CER={m['cer']:.2%} "
+                    f"similarity={m['similarity']:.2f}", verbose)
+            asr_ok = _qa_passes(m)
             fits = need(i) <= max_speedup
-            key = (asr_ok, fits, -max(0.0, need(i) - max_speedup), sim if sim is not None else 1.0)
+            # Verified-and-pass ranks first; among verified, lower WER wins.
+            key = (asr_ok, fits, -max(0.0, need(i) - max_speedup),
+                   -(m["wer"] if m is not None else 1.0))
             if best[i] is None or key > best[i][0]:
-                best[i] = (key, cur_text[i], cur_audio[i], cur_fast[i], sim, condensed[i],
+                best[i] = (key, cur_text[i], cur_audio[i], cur_fast[i], m, condensed[i],
                            cur_phrases[i])
-            if not asr_ok:
+            if m is not None and not asr_ok:
                 misheard.append(i)
             elif not fits:
                 too_long.append(i)
@@ -270,14 +282,17 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
     meta: list[dict | None] = [None] * n
     for i in range(n):
         if best[i] is not None:
-            key, text, audio, fast, sim, cnd, phr = best[i]
+            key, text, audio, fast, m, cnd, phr = best[i]
             cur_text[i], cur_audio[i] = text, audio
             passed += bool(key[0] and key[1])
             meta[i] = {"fast": fast, "natural": len(audio[0]) / audio[1], "condensed": cnd,
-                       "similarity": sim, "phrases": phr}
+                       "wer": m["wer"] if m else None, "cer": m["cer"] if m else None,
+                       "similarity": m["similarity"] if m else None,
+                       "verified": m is not None, "phrases": phr}
         elif cur_audio[i] is not None:
             meta[i] = {"fast": cur_fast[i], "natural": dur(i), "condensed": condensed[i],
-                       "similarity": None, "phrases": cur_phrases[i]}
+                       "wer": None, "cer": None, "similarity": None,
+                       "verified": False, "phrases": cur_phrases[i]}
     kept_idx = [i for i in range(n) if cur_audio[i] is not None]
     log(f"Speech QA: {passed}/{n} unit(s) {'verified' if verify else 'synthesized'}"
         f"{' and fitting' if slots else ''}, {len(kept_idx) - passed} kept as best effort", verbose)
@@ -310,7 +325,8 @@ def step_track_qa(
     max_tempo_shift: float = TEMPO_MAX_SHIFT,
     unit_speakers: list[str] | None = None,
     asr_model=None,
-) -> tuple[np.ndarray, int, list[str], list[dict], bool]:
+    ref_text: str | None = None,
+) -> tuple[np.ndarray, int, list[str], list[dict], bool, dict]:
     """Verify the assembled track with an ASR round-trip; retry units that don't match.
 
     A retry must not undo the fit from step_speech_qa: a re-translation longer than
@@ -327,12 +343,15 @@ def step_track_qa(
     the ASR model: `asr_model`, when given, is a caller-loaded model shared across
     the QA stages; it is used as-is and never freed here (the caller owns it).
 
-    Returns (full_wav, sr, translated, placements, all_passed).
+    Returns (full_wav, sr, translated, placements, all_passed, report): report
+    describes the last round's per-unit WER/CER evidence (always populated, not
+    only on failure) so the quality sidecar can show what survived placement.
     """
     source_lang, target_lang = langs
     n = len(translated)
     all_passed = False
     fast_flags = fast_flags or [False] * n
+    report: dict = {"attempts": 0, "units": []}
 
     for attempt in range(1, FINAL_QA_MAX_ATTEMPTS + 1):
         log(f"Track QA round {attempt}/{FINAL_QA_MAX_ATTEMPTS}: "
@@ -374,14 +393,19 @@ def step_track_qa(
                 del asr
                 _release()
 
-        # 2) Score each unit: intended text vs. what was actually heard.
+        # 2) Score each unit: intended text vs. what was actually heard (WER/CER).
         failed: list[int] = []
+        report = {"attempts": attempt, "units": []}
         for i, (text, heard) in enumerate(zip(translated, heard_text)):
             if not text.strip():
                 continue
-            score = _text_similarity(text, heard) if heard else 0.0
-            log(f"  [chunk {i+1}/{n}] round-trip similarity: {score:.2f}", verbose)
-            if score < SPEECH_QA_MIN_SIMILARITY:
+            m = _qa_metrics(text, heard)
+            report["units"].append({"unit": i + 1, "wer": m["wer"], "cer": m["cer"],
+                                    "similarity": m["similarity"], "passed": _qa_passes(m),
+                                    "heard": heard[:120]})
+            log(f"  [chunk {i+1}/{n}] round-trip WER={m['wer']:.2%} CER={m['cer']:.2%} "
+                f"similarity={m['similarity']:.2f}", verbose)
+            if not _qa_passes(m):
                 failed.append(i)
 
         if not failed:
@@ -440,7 +464,8 @@ def step_track_qa(
             results = synthesize_units(tts_model, [retry_text[i] for i in idx], speaker, target_lang,
                                        ref_audio, instructs=[_tqa_instruct(i) for i in idx],
                                        phrase_level=phrase_level, verbose=verbose,
-                                       speakers=[unit_speakers[i] for i in idx] if unit_speakers else None)
+                                       speakers=[unit_speakers[i] for i in idx] if unit_speakers else None,
+                                       ref_text=ref_text)
             max_speedup = 1.0 + max(0.0, max_tempo_shift)
             for i, res in zip(idx, results):
                 # Text and audio are committed together, so the sidecars never drift
@@ -465,7 +490,7 @@ def step_track_qa(
 
         full_wav, sr, placements = assemble(chunk_audios)
 
-    return full_wav, sr, translated, placements, all_passed
+    return full_wav, sr, translated, placements, all_passed, report
 
 
 def _word_coverage(expected: str, heard: str) -> float:
@@ -506,18 +531,21 @@ def step_verify_final_track(
 
       - coverage: fraction of the expected words actually heard - a cut-off,
         dropped, or garbled dub loses words here;
-      - similarity: overall text match between the expected and the heard text.
+      - WER/CER: order-sensitive error rates of the whole heard track against the
+        intended translation (similarity is reported for reference only).
 
-    When either gate fails, every unit's placement window is transcribed too, to
-    localize the failure to specific units ("unit 23 cut off"). Read-only: repairs
-    happen in step_speech_qa / step_track_qa; this gate reports what survived to
-    the final track. The pipeline merges the report into the quality sidecar.
+    Every unit's placement window is always transcribed too, to localize failures
+    to specific units ("unit 23 cut off"). Read-only: repairs happen in
+    step_speech_qa / step_track_qa; this gate reports what survived to the final
+    track. The pipeline merges the report into the quality sidecar and, under
+    --strict-qa, fails the run when `passed` is False.
     """
     source_lang, target_lang = langs
     expected_full = " ".join(t for t in translated if t.strip())
     report: dict = {"expected_chars": len(expected_full), "units": []}
     if not expected_full.strip():
         report["error"] = "no translated text to verify"
+        report["passed"] = False
         return report
 
     # A caller-shared ASR model is used as-is (never freed here); otherwise one is
@@ -528,54 +556,65 @@ def step_verify_final_track(
         asr = _load_asr_model(asr_model_path, device, dtype, verbose)
         if asr is None:
             report["error"] = "ASR model failed to load"
+            report["passed"] = False
             return report
     try:
         # 1) Whole track in one pass (the ASR library chunks long audio internally).
         heard_full = _transcribe_audio(asr, np.asarray(dub_wav, dtype=np.float32),
                                        sr, target_lang, verbose)
         heard_full = _fix_chunk_glue(heard_full)
+        whole = _qa_metrics(expected_full, heard_full)
         report["heard_chars"] = len(heard_full)
         report["coverage"] = round(_word_coverage(expected_full, heard_full), 4)
-        report["similarity"] = round(_text_similarity(expected_full, heard_full), 4)
+        report["wer"] = whole["wer"]
+        report["cer"] = whole["cer"]
+        report["similarity"] = whole["similarity"]
         report["heard_preview"] = heard_full[:200]
         log(f"  heard: {heard_full[:160]!r}", verbose)
 
-        ok = report["coverage"] >= min_coverage and report["similarity"] >= min_similarity
-        if not ok:
-            # 2) Localize the failure: transcribe each unit where it plays (batched).
-            windows: list[tuple[int, np.ndarray]] = []
-            for i, (text, p) in enumerate(zip(translated, placements)):
-                if not text.strip():
-                    continue
-                s = max(0, int(round((p["start"] - 0.05) * sr)))
-                e = min(int(round((p["end"] + 0.1) * sr)), len(dub_wav))
-                if e <= s:
-                    continue
-                windows.append((i, np.asarray(dub_wav[s:e], dtype=np.float32)))
-            if windows:
-                heard_windows = _transcribe_batch(asr, [(w, sr) for _, w in windows],
-                                                  target_lang, verbose)
-                for (i, _), heard in zip(windows, heard_windows):
-                    p = placements[i]
-                    sim = _text_similarity(translated[i], heard) if heard else 0.0
-                    report["units"].append({"unit": i + 1, "start": round(p["start"], 2),
-                                            "end": round(p["end"], 2), "similarity": round(sim, 4),
-                                            "passed": sim >= SPEECH_QA_MIN_SIMILARITY,
-                                            "heard": heard[:120]})
+        # 2) Always localize per unit: transcribe each unit where it plays (batched),
+        #    so a passing whole-track score still shows any weak unit windows.
+        windows: list[tuple[int, np.ndarray]] = []
+        for i, (text, p) in enumerate(zip(translated, placements)):
+            if not text.strip():
+                continue
+            s = max(0, int(round((p["start"] - 0.05) * sr)))
+            e = min(int(round((p["end"] + 0.1) * sr)), len(dub_wav))
+            if e <= s:
+                continue
+            windows.append((i, np.asarray(dub_wav[s:e], dtype=np.float32)))
+        if windows:
+            heard_windows = _transcribe_batch(asr, [(w, sr) for _, w in windows],
+                                              target_lang, verbose)
+            for (i, _), heard in zip(windows, heard_windows):
+                p = placements[i]
+                m = _qa_metrics(translated[i], heard)
+                report["units"].append({"unit": i + 1, "start": round(p["start"], 2),
+                                        "end": round(p["end"], 2), "wer": m["wer"],
+                                        "cer": m["cer"], "similarity": m["similarity"],
+                                        "passed": _qa_passes(m), "heard": heard[:120]})
     finally:
         if owned:
             del asr
             _release()
 
-    failed = [u["unit"] for u in report["units"] if not u["passed"]]
+    failed = [u["unit"] for u in report.get("units", []) if not u["passed"]]
     report["failed_units"] = failed
-    report["passed"] = bool(ok and not failed)
-    log(f"Final-track verification: coverage={report['coverage']:.0%} of expected text heard, "
-        f"similarity={report['similarity']:.2f}"
+    # min_similarity is retained for call compatibility; the decision uses
+    # coverage + WER/CER ceilings (similarity is a set-overlap proxy).
+    report["passed"] = bool(
+        report.get("coverage", 0.0) >= min_coverage
+        and report.get("wer", 1.0) <= SPEECH_QA_MAX_WER
+        and report.get("cer", 1.0) <= SPEECH_QA_MAX_CER
+        and not failed)
+    log(f"Final-track verification: coverage={report.get('coverage', 0.0):.0%} of expected "
+        f"text heard, WER={report.get('wer', 1.0):.2%} CER={report.get('cer', 1.0):.2%} "
+        f"similarity={report.get('similarity', 0.0):.2f}"
         + (f"; failed unit window(s): {failed}" if failed else ""), verbose)
     if not report["passed"]:
         log(f"  WARNING: the translated track does not fully carry the translation "
-            f"(coverage < {min_coverage:.0%} or similarity < {min_similarity:.2f}"
+            f"(coverage < {min_coverage:.0%}, WER > {SPEECH_QA_MAX_WER:.0%}, or "
+            f"CER > {SPEECH_QA_MAX_CER:.0%}"
             + (f"; suspect unit(s): {failed}" if failed else "")
             + " - some dubbing was likely cut off or garbled)", verbose)
     return report

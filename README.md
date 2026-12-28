@@ -3,7 +3,7 @@
 Voice-translate an MKV video end-to-end using local Qwen models:
 
 ```
-MKV video → extract audio → Qwen3-ASR (transcribe) → Qwen3-8B (translate)
+MKV video → extract audio → Qwen3-ASR (transcribe) → Hy-MT3-1.8B (translate)
          → Qwen3-TTS CustomVoice (synthesize) → mux back into MKV
 ```
 
@@ -25,7 +25,7 @@ All models run **locally** (Apple Silicon MPS / CPU). No external API calls.
 | 2 | Vocal separation (optional) | `Demucs` | vocals + accompaniment stems |
 | 3 | Speaker diarization (optional) | `DiariZen` | speaker segments |
 | 4 | Transcription | `Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B` | text + word-level timestamps |
-| 5 | Translation | `Qwen3-8B` (chat template, greedy) | Russian text (context windows + QA gate) |
+| 5 | Translation | `Hy-MT3-1.8B` (chat template, greedy) | Russian text (context windows + QA gate) |
 | 6 | Speech synthesis | `Qwen3-TTS` CustomVoice (named speaker) or Base (Clone) | per-unit WAV fitted to its slot |
 | 7 | Timestamps | sidecar JSON | `<stem>.timestamps.json` |
 | 8 | Mux | `ffmpeg` (`-c:v copy`) | `<stem>.translated.mkv` next to the input (input untouched) |
@@ -57,7 +57,7 @@ Downloaded snapshots are copied into `models/` so the pipeline does not depend o
 
 ```bash
 huggingface-cli download Qwen/Qwen3-ASR-1.7B                  --local-dir models/Qwen3-ASR-1.7B
-huggingface-cli download Qwen/Qwen3-8B                        --local-dir models/Qwen3-8B
+huggingface-cli download tencent/Hy-MT3-1.8B                 --local-dir models/Hy-MT3-1.8B
 huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-1.7B-CustomVoice
 huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-Base        --local-dir models/Qwen3-TTS-12Hz-1.7B-Base
 huggingface-cli download Qwen/Qwen3-ForcedAligner-0.6B        --local-dir models/Qwen3-ForcedAligner-0.6B
@@ -68,12 +68,12 @@ huggingface-cli download Qwen/Qwen3-ForcedAligner-0.6B        --local-dir models
 | Model | Purpose | Size |
 |-------|---------|------|
 | `Qwen3-ASR-1.7B` | ASR transcription | ~4.4 GB |
-| `Qwen3-8B` | Translation | ~15 GB |
+| `Hy-MT3-1.8B` | Translation | ~3.6 GB |
 | `Qwen3-TTS-12Hz-1.7B-CustomVoice` | TTS (named speakers) | ~4.2 GB |
 | `Qwen3-TTS-12Hz-1.7B-Base` | TTS (Clone voice) | ~4.2 GB |
 | `Qwen3-ForcedAligner-0.6B` | Word-level timestamps | ~1.7 GB |
 
-Models are git-ignored. Other translation models can be selected with `--translate-model` (the UI offers Qwen3-14B, Qwen3-32B and TowerInstruct-7B).
+Models are git-ignored. Other translation models can be selected with `--translate-model` (the UI offers Qwen3-14B, TowerInstruct-7B and Hy-MT3-7B).
 
 ## Requirements
 
@@ -135,7 +135,7 @@ Incremental updates (see above)
 
 Translation
 --translate-model N  Translation model: a directory under models/ or an absolute path
-                     (default: Qwen3-8B)
+                     (default: Hy-MT3-1.8B)
 --no-full-context    Translate chunk by chunk (legacy path) instead of full-context windows
 --glossary FILE      JSON object of terms pinned in every prompt, e.g. {"lighthouse": "маяк"}
 --no-qa              Skip all QA gates (back-translation, speech/track round-trips,
@@ -209,7 +209,7 @@ Models load **one stage at a time** and are explicitly freed (`del` + `gc.collec
 1. **Extract & separate** — `ffmpeg` to 16 kHz mono WAV; Demucs splits vocals/accompaniment.
 2. **Transcribe** — Qwen3-ASR with the forced aligner (language auto-detected, word-level timestamps).
 3. **Dubbing units** — the transcript splits into **whole sentences** (long ones at a comma or pause, short fragments merged into a neighbour); each unit's *slot* is the time until the next unit starts.
-4. **Translate** — Qwen3-8B translates the whole transcript **in context windows** (≤2500 source chars each; sequential windows see the previous window's translations for continuity), parsed back into per-unit chunks. An auto-built glossary (≤20 recurring terms, back-translation checked) is pinned into every prompt; a review pass fixes grammar and word choice; an embedding QA gate (pass ≥ 0.80) triggers back-translation retries. `--no-full-context` uses the legacy per-chunk path.
+4. **Translate** — Hy-MT3-1.8B translates the whole transcript **in context windows** (≤2500 source chars each; sequential windows see the previous window's translations for continuity), parsed back into per-unit chunks. An auto-built glossary (≤20 recurring terms, back-translation checked) is pinned into every prompt; a review pass fixes grammar and word choice; an embedding QA gate (pass ≥ 0.80) triggers back-translation retries. `--no-full-context` uses the legacy per-chunk path.
 5. **Synthesize & fit** — Qwen3-TTS renders each unit (several per call; `Clone` mode uses the Base model with the original track as reference audio). Audio needing more than ×1.15 of its slot is re-synthesized at fast pace; whatever still overflows is sped up at placement (≤ `--max-tempo-shift`) and pushed if needed — **text is never rewritten to fit**. A unit is never dropped for lack of room: when the cap would push it past the end of the media, placement ratchets the tempo cap up automatically (to ≤ 3.6×) so very fast source speech stays complete instead of silent. Unless `--no-qa`, each unit is transcribed back and re-translated with feedback if misheard.
 6. **Assemble & mix** — units are placed at their source start times and never overwrite each other (drift + push); tempo matching follows the source pacing. Subtitles (embedded by default) follow the dub. The track is loudness-normalized to the original with an exact gain plus a peak limiter (≤ −2 dBFS), then a final ASR gate scores the finished dub (word coverage ≥ 0.75, similarity ≥ 0.55) into the quality sidecar (`final_track_verification`).
 7. **Sidecars & mux** — `<stem>.timestamps.json` (word/segment timing) and `<stem>.translated.json` (per unit: `text`, `source`, source timing, `dub_start`/`dub_end`, `speed`, `drift`, fast pace, `translation_mode`, and the stable `id` + content hashes that `--update` diffs). `ffmpeg` muxes the dub as the primary AAC track with the original copied alongside, then atomically moves it to the output path.
@@ -230,7 +230,7 @@ Everything test-related lives in `tests/`; generated artifacts go to `tests/outp
 
 ```bash
 ./run_tests.sh                                  # full suite (asks which translation model to test)
-./run_tests.sh --model Qwen3-8B                 # test a single model
+./run_tests.sh --model Hy-MT3-1.8B              # test a single model
 ./run_tests.sh --structural-only                # structural checks only (no model loading)
 make test                                       # pipeline smoke test on tests/test_speech_rate.mkv
 make test-models                                # all translation models (skips the menu)

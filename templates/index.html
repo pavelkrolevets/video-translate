@@ -95,6 +95,11 @@
   .secondary-btn:active:not(:disabled) { transform: translateY(1px); }
   .secondary-btn:disabled { opacity: .5; cursor: not-allowed; }
   .secondary-btn.accent-warning { border-color: #6b5230; color: var(--warn); }
+  .model-select-row { display: flex; gap: 8px; align-items: stretch; }
+  .model-select-row select { flex: 1; min-width: 0; }
+  .model-select-row .secondary-btn { flex: 0 0 auto; }
+  .secondary-btn.danger { border-color: #6b3030; color: var(--danger); }
+  .secondary-btn.danger.armed { background: rgba(255, 123, 123, .12); }
   #download-models-btn { margin-top: 10px; width: 100%; }
   .run-row { display: flex; gap: 10px; margin-top: 12px; }
   .run-row .secondary-btn { flex: 1; }
@@ -295,6 +300,7 @@
   .modal-close:hover { color: var(--text); background: var(--panel-2); }
   .modal-body { padding: 18px; }
   .modal-size { margin-top: 4px; font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+  .modal-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
   .modal-log {
     max-height: 160px; margin-top: 12px; border: 1px solid var(--border-soft);
     border-radius: 10px;
@@ -509,9 +515,13 @@
       </div>
       <div class="field">
         <label for="translate_model">Translation model</label>
-        <select id="translate_model" data-tip="The model used for translation. The default (Qwen3-8B) ships with the app.">
-          <option value="" selected>Default (Qwen3-8B)</option>
-        </select>
+        <div class="model-select-row">
+          <select id="translate_model" data-tip="The model used for translation. The default (Hy-MT3-1.8B) ships with the app.">
+            <option value="" selected>Default (Hy-MT3-1.8B)</option>
+          </select>
+          <button id="remove-model-btn" class="secondary-btn small danger" type="button" style="display:none"
+                  data-tip="Delete the selected model's files from models/ to free disk space. The model can be downloaded again.">🗑 Remove</button>
+        </div>
         <div id="model-status" style="margin-top: 6px; font-size: 11px; color: var(--muted);">
           <span id="model-status-txt">Model: Default (auto)</span>
         </div>
@@ -666,6 +676,14 @@
         </div>
         <div class="modal-size" id="modal-size"></div>
         <div class="log modal-log" id="modal-log"></div>
+        <div class="modal-actions">
+          <button id="download-pause-btn" class="secondary-btn small" type="button"
+                  data-tip="Pause the download. Partial files are kept; Resume continues from where it stopped.">⏸ Pause</button>
+          <button id="download-resume-btn" class="secondary-btn small" type="button" style="display:none"
+                  data-tip="Resume the paused download from where it stopped.">▶ Resume</button>
+          <button id="download-cancel-btn" class="secondary-btn small danger" type="button"
+                  data-tip="Stop the download. Partial files are kept, so a later download resumes from where it stopped.">✕ Cancel</button>
+        </div>
         <div class="error-text" id="modal-error" style="display:none"></div>
       </div>
     </div>
@@ -1357,6 +1375,7 @@
   // Load available translation models into the dropdown.
   function modelOptionText(m) {
     if (m.downloaded) return m.label + ' (downloaded)';
+    if (m.paused) return m.label + ` (paused ${m.percent || 0}%)`;
     if (m.downloading) {
       const pct = m.percent || 0;
       return m.label + (pct > 0 ? ` (downloading ${pct}%)` : ' (downloading…)');
@@ -1429,6 +1448,7 @@
         sel.value = '';
       }
       sel.addEventListener('change', () => {
+        disarmRemoveModel();
         updateTranslateBtn();
         updateSelectedModelActions();
       });
@@ -1456,12 +1476,32 @@
     return !!(m && m.downloaded);
   }
 
-  // Show/hide the download button for the selected model.
+  // Small remove button beside the dropdown: only a downloaded, non-downloading
+  // model can be deleted. Two-step confirm (like Clean up temp files) - a
+  // single click arms it, a second click deletes, and any selection change
+  // disarms it again.
+  const REMOVE_MODEL_LABEL = '🗑 Remove';
+  let removeArmed = false;
+  let removeArmTimer = null;
+  function disarmRemoveModel() {
+    removeArmed = false;
+    if (removeArmTimer) { clearTimeout(removeArmTimer); removeArmTimer = null; }
+    const removeBtn = document.getElementById('remove-model-btn');
+    if (removeBtn) {
+      removeBtn.classList.remove('armed');
+      removeBtn.textContent = REMOVE_MODEL_LABEL;
+      removeBtn.disabled = false;
+    }
+  }
+
+  // Show/hide the download and remove buttons for the selected model.
   function updateSelectedModelActions() {
     const sel = document.getElementById('translate_model');
     const btn = document.getElementById('download-model-btn');
+    const removeBtn = document.getElementById('remove-model-btn');
     const statusTxt = document.getElementById('model-status-txt');
     if (!sel || !btn || !statusTxt) return;
+    if (!removeArmed) disarmRemoveModel();
 
     const name = sel.value;
     const models = window._translationModels || [];
@@ -1473,6 +1513,8 @@
     let text = 'Model: ';
     if (!name) {
       text += 'Default (auto)';
+    } else if (m && m.paused) {
+      text += `${m.label} (paused ${pct}%)`;
     } else if (downloading) {
       text += `${m.label} (downloading ${pct}%)`;
     } else if (downloaded) {
@@ -1490,6 +1532,9 @@
       btn.style.display = name && !downloaded ? 'inline-block' : 'none';
       btn.textContent = '⬇ Download model';
       btn.disabled = false;
+    }
+    if (removeBtn) {
+      removeBtn.style.display = name && downloaded && !downloading ? 'inline-block' : 'none';
     }
     // Warn next to Translate instead of failing mid-run after an upload.
     const warn = document.getElementById('translate-warning');
@@ -1530,6 +1575,7 @@
     const log = document.getElementById('modal-log');
     if (log) { log.innerHTML = ''; _logCache.delete(log); }
     updateModalProgress(0, '', '');
+    updateDownloadControls('running');
     openModal(modal);
   }
 
@@ -1571,21 +1617,70 @@
     if (titleEl) titleEl.textContent = title;
   }
 
+  // Pause / cancel / resume controls for the active download job. Pausing
+  // SIGSTOPs the download subprocess (partial files kept); resuming a
+  // paused job SIGCONTs it, resuming a cancelled/errored job restarts a
+  // fresh job that picks up the partial files. Cancel SIGTERMs it.
+  let currentDownloadJobId = null;
+  let currentDownloadModelName = '';
+
+  function updateDownloadControls(status) {
+    const pauseBtn = document.getElementById('download-pause-btn');
+    const resumeBtn = document.getElementById('download-resume-btn');
+    const cancelBtn = document.getElementById('download-cancel-btn');
+    if (!pauseBtn || !resumeBtn || !cancelBtn) return;
+    pauseBtn.style.display = status === 'running' ? 'inline-block' : 'none';
+    resumeBtn.style.display = status === 'paused' ? 'inline-block' : 'none';
+    cancelBtn.style.display = ['queued', 'running', 'paused'].includes(status)
+      ? 'inline-block' : 'none';
+  }
+
+  async function controlDownload(action) {
+    const jobId = currentDownloadJobId;
+    if (!jobId) return;
+    const err = document.getElementById('modal-error');
+    try {
+      const res = await fetch(`/download-models/${action}/${jobId}`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        if (err) { err.textContent = data.error || `Failed to ${action} download`; err.style.display = 'block'; }
+        return;
+      }
+      if (err) err.style.display = 'none';
+      // Resuming a cancelled/errored job restarts it under a new job_id.
+      if (data.job_id && data.job_id !== jobId) {
+        currentDownloadJobId = data.job_id;
+        if (currentDownloadModelName) pollModelDownload(data.job_id, currentDownloadModelName);
+        else pollAllModelsDownload(data.job_id);
+      }
+    } catch (e) {
+      if (err) { err.textContent = String(e); err.style.display = 'block'; }
+    }
+  }
+
+  document.getElementById('download-pause-btn')?.addEventListener('click', () => controlDownload('pause'));
+  document.getElementById('download-resume-btn')?.addEventListener('click', () => controlDownload('resume'));
+  document.getElementById('download-cancel-btn')?.addEventListener('click', () => controlDownload('cancel'));
+
   // Poll a download job's status, updating the modal and the dropdown labels.
   let modelDownloadPolling = null;
   function pollModelDownload(jobId, modelName) {
+    currentDownloadJobId = jobId;
+    currentDownloadModelName = modelName;
     if (modelDownloadPolling) modelDownloadPolling.cancel();
     modelDownloadPolling = pollUntil(
       async () => (await fetch('/download-models/status/' + jobId)).json(),
       async (data) => {
         const m = (window._translationModels || []).find((x) => x.name === modelName);
         if (m) {
-          m.downloading = data.status === 'running' || data.status === 'queued';
+          m.downloading = ['running', 'queued', 'paused'].includes(data.status);
+          m.paused = data.status === 'paused';
           m.percent = data.percent || 0;
         }
         updateModelOptions();
         updateSelectedModelActions();
-        if (data.status === 'running' || data.status === 'queued') {
+        updateDownloadControls(data.status);
+        if (['running', 'queued', 'paused'].includes(data.status)) {
           const pct = data.percent || 0;
           const sizeStr = data.total > 0
             ? `${formatSize(data.downloaded)} / ${formatSize(data.total)}`
@@ -1601,6 +1696,11 @@
           updateModalProgress(100, '', '');
           setModalDone(true, 'Download complete');
           if (btn) { btn.disabled = false; btn.textContent = 'Re-download model'; }
+        } else if (data.status === 'cancelled') {
+          setModalDone(false, 'Download cancelled');
+          const err = document.getElementById('modal-error');
+          if (err) { err.style.display = 'none'; }
+          if (btn) { btn.disabled = false; btn.textContent = '⬇ Download model'; }
         } else {
           setModalDone(false, 'Download failed');
           const err = document.getElementById('modal-error');
@@ -1708,13 +1808,16 @@
 
   // Poll an "all models" download job (used by the Download all models button).
   function pollAllModelsDownload(jobId) {
+    currentDownloadJobId = jobId;
+    currentDownloadModelName = '';
     if (downloadPolling) downloadPolling.cancel();
     downloadPolling = pollUntil(
       async () => (await fetch('/download-models/status/' + jobId)).json(),
       async (data) => {
         // Keep the dropdown labels in sync with the job's per-model state.
         await refreshDownloadStates();
-        if (data.status === 'running' || data.status === 'queued') {
+        updateDownloadControls(data.status);
+        if (['running', 'queued', 'paused'].includes(data.status)) {
           const pct = data.percent || 0;
           const sizeStr = data.total > 0
             ? `${formatSize(data.downloaded)} / ${formatSize(data.total)}`
@@ -1731,6 +1834,9 @@
           setModalDone(true, 'Models downloaded');
           downloadBtn.textContent = 'Models downloaded ✓';
           await refreshModelsStatus();
+        } else if (data.status === 'cancelled') {
+          setModalDone(false, 'Download cancelled');
+          downloadBtn.textContent = '⬇️ Download all models';
         } else {
           setModalDone(false, 'Download failed');
           const err = document.getElementById('modal-error');
@@ -1760,6 +1866,50 @@
     const name = selectedTranslationModel();
     if (!name) return;
     startSelectedModelDownload();
+  });
+
+  const removeModelBtn = document.getElementById('remove-model-btn');
+  if (removeModelBtn) removeModelBtn.addEventListener('click', async () => {
+    const name = selectedTranslationModel();
+    if (!name) return;
+    if (!removeArmed) {
+      removeArmed = true;
+      removeModelBtn.classList.add('armed');
+      removeModelBtn.textContent = '⚠️ Sure? Click again';
+      removeArmTimer = setTimeout(disarmRemoveModel, 3000);
+      return;
+    }
+    clearTimeout(removeArmTimer);
+    removeArmed = false;
+    removeModelBtn.disabled = true;
+    removeModelBtn.textContent = 'Removing…';
+    try {
+      const res = await fetch('/translation-models/remove', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        errorText.textContent = data.error || `Failed to remove '${name}'.`;
+        errorText.style.display = 'block';
+        disarmRemoveModel();
+        return;
+      }
+      errorText.style.display = 'none';
+      // Fall back to the default model and refresh the dropdown state.
+      const sel = document.getElementById('translate_model');
+      if (sel && sel.value === name) sel.value = '';
+      pendingTranslateModel = '';
+      saveSettings();
+      await refreshDownloadStates();
+      await refreshModelsStatus();
+      updateSelectedModelActions();
+    } catch (err) {
+      errorText.textContent = 'Failed to remove model: ' + err;
+      errorText.style.display = 'block';
+      disarmRemoveModel();
+    }
   });
 
   const cleanupBtn = document.getElementById('cleanup-btn');

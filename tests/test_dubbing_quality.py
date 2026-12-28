@@ -456,8 +456,11 @@ def evaluate(original_path: Path, translated_path: Path, dub_path: Path | None =
     passing_coverage = "error" not in cov and cov.get("event_coverage", 0) >= COVERAGE_MIN
     passing_tempo = "error" not in tempo and \
         tempo.get("onset_median_dev_s", 1e9) <= TEMPO_ONSET_DEV_MAX
+    # source_frame_energy_ratio is a linear ratio, so the dB tolerance converts
+    # to a multiplicative band: 10^(+-3/20 dB) = 0.71..1.41 (not 1.0 +- 3/20).
+    _energy_band = 10 ** (ENERGY_RATIO_TOLERANCE_DB / 20.0)
     passing_energy = "error" not in energy and \
-        abs(energy.get("source_frame_energy_ratio", 0) - 1.0) <= ENERGY_RATIO_TOLERANCE_DB / 20.0
+        1.0 / _energy_band <= energy.get("source_frame_energy_ratio", 0) <= _energy_band
 
     passing_signals = [passing_clipping, passing_peak, passing_loudness,
                        passing_alignment, passing_coverage, passing_tempo, passing_energy]
