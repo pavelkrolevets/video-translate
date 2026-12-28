@@ -447,6 +447,16 @@ if [ -f "tests/test_auto_update.py" ]; then
   echo
 fi
 
+# --- Model-partial tests (model-free: incomplete-download detection - a dir
+# holding only .incomplete partials reports status "partial" with a static
+# percent so the UI offers a resume that continues where it stopped). No GPU.
+if [ -f "tests/test_model_partial.py" ]; then
+  echo "Running model-partial tests..."
+  stage_begin "Model-partial tests"
+  if "$PY" tests/test_model_partial.py; then stage_end 0; else stage_end 1; fi
+  echo
+fi
+
 # --- Tempo-shift tests (model-free: the --max-tempo-shift CLI ceiling raised to 4.0
 # for very fast source speech, the placement stretch it unlocks past the old x1.30
 # cap, the --allow-extreme-tempo gating of the tail ratchet/catch-up caps, and the

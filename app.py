@@ -100,6 +100,25 @@ def models_present() -> bool:
     return all(_model_dir_complete(models_dir / name) for name in MODELS)
 
 
+def _model_dir_partial(d: Path) -> bool:
+    """Return True if a model directory holds a partial (incomplete) download.
+
+    Any file on disk - including snapshot_download's ``.incomplete`` partials -
+    but not a complete model set. This distinguishes "never started" (no dir or
+    empty) from "interrupted mid-download", which a re-run resumes from where
+    it stopped instead of starting over.
+    """
+    if not d.is_dir() or _model_dir_complete(d):
+        return False
+    try:
+        for _root, _dirs, files in os.walk(d):
+            if files:
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def list_translation_models() -> list[str]:
     """List subdirectories under models/ that look like a causal-LM translation model.
 
@@ -212,10 +231,20 @@ def get_available_translation_models() -> list[dict]:
         local_dir = models_dir / local_name
         downloaded = _model_dir_complete(local_dir)
         dl = _model_download_state(local_name)
+        partial = not downloaded and _model_dir_partial(local_dir)
+        percent = dl["percent"]
         if downloaded:
             status = "downloaded"
         elif dl["downloading"]:
             status = "paused" if dl.get("paused") else "downloading"
+        elif partial:
+            status = "partial"
+            # No active job: report the static progress of the partial files
+            # (including .incomplete partials) so the UI can offer a resume.
+            total = _remote_repo_size(repo_id)
+            if total > 0:
+                percent = min(100, round(_model_dir_bytes(local_dir, include_incomplete=True)
+                                         * 100 / total))
         else:
             status = "available"
         out.append({
@@ -226,7 +255,8 @@ def get_available_translation_models() -> list[dict]:
             "downloaded": downloaded,
             "downloading": dl["downloading"],
             "paused": bool(dl.get("paused")),
-            "percent": dl["percent"],
+            "partial": partial,
+            "percent": percent,
             "status": status,
         })
     return out
@@ -237,15 +267,20 @@ _REMOTE_SIZE_CACHE: dict[str, int] = {}
 _REMOTE_SIZE_LOCK = threading.Lock()
 
 
-def _model_dir_bytes(d: Path) -> int:
-    """Total on-disk size of a model directory (bytes), ignoring .incomplete files."""
+def _model_dir_bytes(d: Path, include_incomplete: bool = False) -> int:
+    """Total on-disk size of a model directory (bytes).
+
+    By default ``.incomplete`` partial files are ignored; pass
+    ``include_incomplete=True`` to count them, for progress reporting of an
+    interrupted download (snapshot_download resumes from those bytes).
+    """
     total = 0
     try:
         for root, _dirs, files in os.walk(d):
             if ".cache" in root:
                 continue
             for fn in files:
-                if fn.endswith(".incomplete") or ".incomplete." in fn:
+                if not include_incomplete and (fn.endswith(".incomplete") or ".incomplete." in fn):
                     continue
                 try:
                     total += (Path(root) / fn).stat().st_size
@@ -832,7 +867,15 @@ def _run_download(job_id: str, only: list[str] | None = None) -> None:
                 if _model_dir_complete(target):
                     _log(f"[skip] {local_name} already present")
                     continue
-                _log(f"[download] {repo_id} -> models/{local_name}")
+                if _model_dir_partial(target):
+                    total = repo_totals.get(local_name, 0)
+                    pct = (min(100, round(_model_dir_bytes(target, include_incomplete=True)
+                                          * 100 / total)) if total > 0 else None)
+                    _log(f"[resume] {repo_id} -> models/{local_name}"
+                         + (f" (partial download, resuming from {pct}%)" if pct is not None
+                            else " (partial download, resuming)"))
+                else:
+                    _log(f"[download] {repo_id} -> models/{local_name}")
                 target.mkdir(parents=True, exist_ok=True)
                 try:
                     _download_one(job_id, local_name, repo_id, target)
@@ -1863,11 +1906,17 @@ def download_subtitles(job_id: str):
 
 @app.route("/models-status")
 def models_status():
-    """Report whether every model snapshot is present, and which are missing."""
+    """Report whether every model snapshot is present, and which are missing.
+
+    ``partial`` lists the missing models that already hold partial files from an
+    interrupted download - a re-download resumes those from where they stopped.
+    """
     missing = [name for name in MODELS if not _model_dir_complete(PROJECT_ROOT / "models" / name)]
     return jsonify({
         "present": len(missing) == 0,
         "missing": missing,
+        "partial": [name for name in missing
+                    if _model_dir_partial(PROJECT_ROOT / "models" / name)],
         "total": len(MODELS),
     })
 

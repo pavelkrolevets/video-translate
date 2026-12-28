@@ -1109,15 +1109,20 @@
     downloadBtn.style.display = show ? 'block' : 'none';
   }
 
-  function setModelsStatus(present, missing) {
+  function setModelsStatus(present, missing, partial) {
     if (present) {
       modelsStatusText.className = 'models-status ok';
       modelsStatusText.textContent = '✅ All models downloaded';
+      downloadBtn.textContent = '⬇️ Download all models';
       showDownloadBtn(false);
     } else {
       const n = (missing || []).length;
+      const p = (partial || []).length;
       modelsStatusText.className = 'models-status missing';
-      modelsStatusText.textContent = `⚠️ ${n} model${n === 1 ? '' : 's'} missing`;
+      modelsStatusText.textContent = p
+        ? `⚠️ ${p} model${p === 1 ? '' : 's'} partially downloaded — resume to continue where it stopped`
+        : `⚠️ ${n} model${n === 1 ? '' : 's'} missing`;
+      downloadBtn.textContent = p ? '▶ Resume downloads' : '⬇️ Download all models';
       showDownloadBtn(true);
     }
   }
@@ -1510,6 +1515,7 @@
     const downloading = !!(m && m.downloading);
     const pct = (m && m.percent) || 0;
 
+    const partial = !!(m && m.partial && !downloading && !downloaded);
     let text = 'Model: ';
     if (!name) {
       text += 'Default (auto)';
@@ -1519,6 +1525,8 @@
       text += `${m.label} (downloading ${pct}%)`;
     } else if (downloaded) {
       text += `${m.label} (downloaded)`;
+    } else if (partial) {
+      text += `${m.label} (partially downloaded${pct ? ` ${pct}%` : ''})`;
     } else {
       text += `${m ? m.label : name} (not downloaded)`;
     }
@@ -1530,7 +1538,7 @@
       btn.disabled = true;
     } else {
       btn.style.display = name && !downloaded ? 'inline-block' : 'none';
-      btn.textContent = '⬇ Download model';
+      btn.textContent = partial ? '▶ Resume download' : '⬇ Download model';
       btn.disabled = false;
     }
     if (removeBtn) {
@@ -1540,7 +1548,9 @@
     const warn = document.getElementById('translate-warning');
     if (warn) {
       if (name && !downloaded && !downloading) {
-        warn.textContent = `⚠️ ${m ? m.label : name} is not downloaded — use Download model above, or switch to the default.`;
+        warn.textContent = partial
+          ? `⚠️ ${m ? m.label : name} is only partially downloaded${pct ? ` (${pct}%)` : ''} — use Resume download above to continue where it stopped, or switch to the default.`
+          : `⚠️ ${m ? m.label : name} is not downloaded — use Download model above, or switch to the default.`;
         warn.style.display = 'block';
       } else {
         warn.style.display = 'none';
@@ -1606,7 +1616,7 @@
     try {
       const res = await fetch('/models-status');
       const data = await res.json();
-      if (res.ok) setModelsStatus(data.present, data.missing);
+      if (res.ok) setModelsStatus(data.present, data.missing, data.partial);
     } catch (_) { /* keep the last-rendered state */ }
   }
 
@@ -1735,6 +1745,11 @@
     const btn = document.getElementById('download-model-btn');
     if (btn) btn.disabled = true;
     openDownloadModal(name);
+    const selModel = (window._translationModels || []).find((x) => x.name === name);
+    if (selModel && selModel.partial) {
+      const title = document.getElementById('modal-title');
+      if (title) title.textContent = `Resuming ${name}…`;
+    }
 
     try {
       const res = await fetch('/download-models', {
