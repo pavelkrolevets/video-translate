@@ -58,6 +58,10 @@ def test_parser() -> None:
           _parse_numbered_translation("1. A\n2) B", 2) == {1: "A", 2: "B"})
     check("bracketed index",
           _parse_numbered_translation("[1]: A\n[2]: B", 2) == {1: "A", 2: "B"})
+    check("bare bracketed index (mirrors input numbering)",
+          _parse_numbered_translation("[1] A\n[2] B", 2) == {1: "A", 2: "B"})
+    check("bare bracketed one-line output",
+          _parse_numbered_translation("[1] A [2] B", 2) == {1: "A", 2: "B"})
     check("missing index -> None", _parse_numbered_translation("1: a\n3: b", 2) is None)
     check("duplicated index -> None", _parse_numbered_translation("1: a\n1: b\n2: c", 2) is None)
     check("out-of-range index -> None", _parse_numbered_translation("1: a\n2: b\n7: c", 2) is None)
@@ -65,6 +69,13 @@ def test_parser() -> None:
     check("preamble before the first number is ignored",
           _parse_numbered_translation("Here you go:\n1: a", 1) == {1: "a"})
     check("empty output -> None", _parse_numbered_translation("", 1) is None)
+    check("all segments on one line",
+          _parse_numbered_translation("1: Privet 2: Mir 3: Spasibo", 3)
+          == {1: "Privet", 2: "Mir", 3: "Spasibo"},
+          repr(_parse_numbered_translation("1: Privet 2: Mir 3: Spasibo", 3)))
+    check("one-line output with wrapped continuation",
+          _parse_numbered_translation("1: Privet 2: Mir\ncontinued here", 2)
+          == {1: "Privet", 2: "Mir continued here"})
 
 
 def test_scan_parser() -> None:
@@ -91,6 +102,8 @@ def test_scan_parser() -> None:
           parsed == {1: "more text"} and missing == [], f"{parsed!r} {missing!r}")
     check("empty output -> nothing parsed, all missing",
           _scan_numbered_translation("", 2) == ({}, [1, 2]))
+    check("one-line output salvaged whole",
+          _scan_numbered_translation("1: Privet 2: Mir", 2) == ({1: "Privet", 2: "Mir"}, []))
     # The salvager must never disagree with the strict parser on what is complete.
     for raw, n in [("1: a\n2: b", 2), ("**1:** a\nb", 1), ("1. a\n2) b", 2),
                    ("[1]: a\n[2]: b", 2), ("Here you go:\n1: a", 1)]:

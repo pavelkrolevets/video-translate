@@ -1105,7 +1105,27 @@ def _safe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
     return new, condensed
 
 
-_NUM_PREFIX_RE = re.compile(r"^\s*\**\[?(\d+)\]?\**\s*[:.)]\s*(.*)$")
+# A segment prefix: "1:", "1.", "1)", "[1]:", or a bare "[1]" (the model
+# often mirrors the input's "[N]" numbering style, with no separator).
+_NUM_PREFIX_RE = re.compile(
+    r"^\s*(?:\**\[(\d+)\]\**\s*[:.)]?|\**\[?(\d+)\]?\**\s*[:.)])\s*(.*)$")
+# A numbered prefix in the middle of a line: the model sometimes puts every
+# segment on one space-separated line ("1: ... 2: ... 3: ...") instead of
+# one segment per line.
+_MIDLINE_NUM_RE = re.compile(r"\s+(?=\**\[\d+\]|\**\[?\d+\]?[\*\s]*[:.)]\s)")
+
+
+def _numbered_lines(raw: str) -> list[str]:
+    """Split raw output into per-segment lines, expanding one-line outputs.
+
+    Lines holding more than one numbered segment are split at each mid-line
+    prefix so the parsers below see one segment per line regardless of
+    whether the model honoured the line-break instruction.
+    """
+    out: list[str] = []
+    for line in raw.splitlines():
+        out.extend(_MIDLINE_NUM_RE.split(line))
+    return out
 
 
 def _parse_numbered_translation(raw: str, expected: int) -> dict[int, str] | None:
@@ -1119,16 +1139,16 @@ def _parse_numbered_translation(raw: str, expected: int) -> dict[int, str] | Non
     """
     parsed: dict[int, str] = {}
     last: int | None = None
-    for line in raw.splitlines():
+    for line in _numbered_lines(raw):
         line = line.strip()
         if not line:
             continue
         m = _NUM_PREFIX_RE.match(line)
         if m:
-            idx = int(m.group(1))
+            idx = int(m.group(1) or m.group(2))
             if not 1 <= idx <= expected or idx in parsed:
                 return None
-            parsed[idx] = m.group(2).strip().strip("*").strip()
+            parsed[idx] = m.group(3).strip().strip("*").strip()
             last = idx
         elif last is not None:
             parsed[last] = (parsed[last] + " " + line).strip()
@@ -1152,15 +1172,15 @@ def _scan_numbered_translation(raw: str, expected: int) -> tuple[dict[int, str],
     """
     raw_parsed: dict[int, str] = {}
     last: int | None = None
-    for line in raw.splitlines():
+    for line in _numbered_lines(raw):
         line = line.strip()
         if not line:
             continue
         m = _NUM_PREFIX_RE.match(line)
         if m:
-            idx = int(m.group(1))
+            idx = int(m.group(1) or m.group(2))
             if 1 <= idx <= expected and idx not in raw_parsed:
-                raw_parsed[idx] = m.group(2).strip().strip("*").strip()
+                raw_parsed[idx] = m.group(3).strip().strip("*").strip()
                 last = idx
             else:
                 last = None  # garbage line: continuations after it are orphaned
@@ -1218,8 +1238,10 @@ def _full_context_messages(segments: list[str], tail: list[str], glossary: dict[
         "- Use well-established, commonly used words; never invent a word or use one "
         "that does not exist in the language\n"
         "- Write it as natural spoken dialogue, not written prose\n"
-        "- Output EXACTLY ONE LINE per segment, in the form \"N: translation\", where N is "
-        "the segment number from the input\n"
+        "- Output EXACTLY ONE LINE per segment, numbered with the segment number "
+        "from the input followed by a colon, one segment per line (never two "
+        "segments on one line). No sample lines: translate the segments, do not "
+        "copy any example wording.\n"
         "- Do not merge segments, do not split a segment across lines, do not skip or "
         "renumber segments\n"
         "- Do not add comments, explanations, or preamble"
@@ -1234,7 +1256,9 @@ def _full_context_messages(segments: list[str], tail: list[str], glossary: dict[
             "---PREVIOUS TRANSLATION (context for continuity; do not re-translate it)---\n"
             + "\n".join(tail) + "\n\n"
         )
-    user += f"Output the {target_lang} translation as \"N: translation\", one line per segment."
+    user += (f"Output the {target_lang} translation numbered by segment, one segment "
+             f"per line, each line starting with its segment number and a colon. "
+             f"Translate every segment; output nothing else.")
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
