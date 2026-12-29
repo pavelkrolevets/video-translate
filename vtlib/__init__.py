@@ -15,7 +15,7 @@ Main entry points:
 
 # Import public API from submodules
 from .config import *
-from .util import log, run_cmd
+from .util import log, run_cmd, model_dir_missing_files
 from .text import *
 from .chunking import (
     get_lang_chars_per_second,
@@ -61,7 +61,7 @@ __all__ = [
     "DEMUCS_MODEL", "DIARIZATION_MODEL", "DIARIZATION_MODEL_DIARIZEN", "DIARIZATION_BACKEND",
     
     # Utilities
-    "log", "run_cmd",
+    "log", "run_cmd", "model_dir_missing_files",
     
     # Adaptive chunking
     "get_lang_chars_per_second", "estimate_text_speech_rate", "calculate_optimal_chunk_size", "chunk_text",

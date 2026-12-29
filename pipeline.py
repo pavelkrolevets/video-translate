@@ -28,9 +28,11 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -47,7 +49,7 @@ from vtlib import (
     PER_SPEAKER_VOICES, ORIGINAL_DUCK_DEPTH,
 
     # Utilities
-    log,
+    log, model_dir_missing_files,
 
     # Media I/O
     step_extract_audio, probe_duration,
@@ -63,7 +65,7 @@ from vtlib import (
     measure_audio_quality,
 
     # Translation
-    step_translate,
+    step_translate, _load_translation_model,
 
     # ASR transcription
     step_transcribe, normalize_source_language,
@@ -85,7 +87,6 @@ from vtlib import (
 )
 
 from qwen_asr import Qwen3ASRModel
-from transformers import AutoTokenizer, AutoModelForCausalLM
 from vtlib.asr import _load_asr_model
 from vtlib.translate import _free_embedding_model
 from vtlib.track import place_dub_units, _read_mono
@@ -171,14 +172,27 @@ def _resolve_translate_model(args):
     --translate-model is a subdirectory name under models/ or an absolute/relative
     path; the default is the configured Qwen3 model. Shared by a normal run and
     --update-qa (whose speech-QA loop may re-translate misheard units).
+
+    The snapshot is validated up front (config, full weights and tokenizer
+    files): a partially downloaded model - e.g. weights present but
+    tokenizer.json still missing - must fail here, before the ASR and TTS
+    calibration stages, instead of crashing inside AutoTokenizer at load time.
     """
     if not args.translate_model:
-        return TRANSLATE_MODEL_PATH
-    tm = Path(args.translate_model).expanduser()
-    if not tm.is_absolute():
-        tm = (MODELS_DIR / tm).resolve()
-    if not (tm / "config.json").exists():
-        print(f"ERROR: translation model not found at: {tm}", file=sys.stderr)
+        tm = TRANSLATE_MODEL_PATH
+    else:
+        tm = Path(args.translate_model).expanduser()
+        if not tm.is_absolute():
+            tm = (MODELS_DIR / tm).resolve()
+    missing = model_dir_missing_files(tm)
+    if missing:
+        if not (tm / "config.json").exists():
+            print(f"ERROR: translation model not found at: {tm}", file=sys.stderr)
+        else:
+            print(f"ERROR: translation model at {tm} is incomplete - missing: "
+                  f"{', '.join(missing)}. Resume or re-download it "
+                  f"(web UI: 'Resume download', or huggingface-cli download into {tm}) "
+                  f"before running.", file=sys.stderr)
         return None
     return tm
 
@@ -495,6 +509,54 @@ def _cleanup_temp_dir(temp_dir: Path, keep_temp: bool, verbose: bool) -> None:
     else:
         shutil.rmtree(temp_dir, ignore_errors=True)
         log("Temp dir removed.", verbose)
+
+
+class _StageTimer:
+    """Sequential stage timings for one run, written as a sidecar JSON.
+
+    begin() closes the previous stage, so foreground stages sum to the wall
+    clock (minus the small un-timed tail). Overlapping work - the background
+    diarization, which runs while translation/TTS proceed - is recorded with
+    mark() instead, so its entry reports its own elapsed time without
+    double-counting foreground stages.
+    """
+
+    def __init__(self):
+        self.stages: dict[str, float] = {}
+        self._t0 = time.monotonic()
+        self._cur: str | None = None
+        self._start = 0.0
+
+    def begin(self, name: str) -> None:
+        self._close()
+        self._cur, self._start = name, time.monotonic()
+
+    def mark(self, name: str, seconds: float) -> None:
+        self.stages[name] = round(seconds, 3)
+
+    def _close(self) -> None:
+        if self._cur is not None:
+            self.stages[self._cur] = round(time.monotonic() - self._start, 3)
+            self._cur = None
+
+    def finish(self) -> dict[str, float]:
+        self._close()
+        self.stages["total"] = round(time.monotonic() - self._t0, 3)
+        return dict(self.stages)
+
+    def write(self, path: Path) -> None:
+        """Write {stages, total} as JSON next to the output (best effort)."""
+        try:
+            path.write_text(json.dumps({"stages": self.finish()}, ensure_ascii=False,
+                                       indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _record_diarize_elapsed(timer: _StageTimer, started_at: float | None) -> None:
+    """Record background diarization's elapsed time once, when it is collected."""
+    if started_at is not None and "diarize_elapsed" not in timer.stages:
+        timer.mark("diarize_elapsed", time.monotonic() - started_at)
 
 
 def _strict_qa_failed(args, final_verification) -> bool:
@@ -943,6 +1005,46 @@ def _write_checkpoint(path: Path, folder: Path, args, completed: list[str]) -> N
     }, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+# Persistent per-folder progress record, unlike the checkpoint it is KEPT after
+# a successful batch, so picking the folder again shows what is done, what
+# failed, and which intermediate (dubcache) directories live inside it.
+STATE_NAME = ".translate_state.json"
+STATE_VERSION = 1
+
+
+def _batch_temp_files(folder: Path, completed: list[str]) -> list[str]:
+    """Intermediate artifacts the batch left inside `folder` for done files.
+
+    run_one's working temp dir is system temp and removed in `finally`; the
+    only intermediates that persist next to the sources are the per-unit
+    dubcaches (`<stem>.translated.dubcache/`, kept for --update).
+    """
+    out = []
+    for name in completed:
+        cache = Path(name).stem + ".translated.dubcache"
+        if (folder / cache).is_dir():
+            out.append(cache)
+    return sorted(out)
+
+
+def _write_state(path: Path, folder: Path, args, completed: list[str],
+                 failures: list[str], total: int) -> None:
+    """Atomically rewrite the in-folder state file (tmp file + rename)."""
+    payload = {
+        "version": STATE_VERSION,
+        "folder": str(folder),
+        "updated_at": round(time.time(), 3),
+        "total": total,
+        "done": list(completed),
+        "failed": list(failures),
+        "options": _batch_options_fingerprint(args),
+        "temp_files": _batch_temp_files(folder, completed),
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _batch_output_for(path: Path) -> Path:
     """Where a batch run writes `path`'s dub: next to the original, like run_one."""
     return path.with_name(path.stem + ".translated.mkv")
@@ -973,8 +1075,11 @@ def run_batch(args) -> int:
 
     verbose = args.verbose
     ckpt_path = folder / CHECKPOINT_NAME
-    completed: list[str] = []
+    state_path = folder / STATE_NAME
     if args.resume:
+        # Validate the checkpoint (existence, folder, options) but do NOT trust
+        # its completed list: a file is done only when its <stem>.translated.mkv
+        # actually sits next to it (the output may have been deleted since).
         if not ckpt_path.exists():
             print(f"ERROR: --resume: no checkpoint ({CHECKPOINT_NAME}) in {folder}; "
                   "run without --resume to start a fresh batch", file=sys.stderr)
@@ -991,15 +1096,12 @@ def run_batch(args) -> int:
             print("ERROR: --resume: checkpoint was created with different options "
                   "(speaker/language/...); start a fresh run instead", file=sys.stderr)
             return 2
-        completed = [str(n) for n in data.get("completed", [])]
 
     all_files = collect_media_files(folder)
-    # Already translated = recorded in the checkpoint (resume) or the dubbed
-    # output already exists next to the source (e.g. a previous clean batch,
-    # which removed its checkpoint). Keep folder order for the checkpoint.
-    done_names = set(completed)
-    completed = [p.name for p in all_files
-                 if p.name in done_names or _already_translated(p)]
+    # Reconcile on every run: done means the dubbed output exists next to the
+    # source. The checkpoint/state files only record what a previous run
+    # believed; an output deleted since then must be re-translated.
+    completed = [p.name for p in all_files if _already_translated(p)]
     files = [p for p in all_files if p.name not in set(completed)]
     if not files:
         if not all_files:
@@ -1007,6 +1109,7 @@ def run_batch(args) -> int:
             return 2
         log(f"All {len(all_files)} file(s) in {folder} already translated — "
             f"nothing to do", verbose)
+        _write_state(state_path, folder, args, completed, [], len(all_files))
         ckpt_path.unlink(missing_ok=True)
         return 0
 
@@ -1016,6 +1119,7 @@ def run_batch(args) -> int:
     _write_checkpoint(ckpt_path, folder, args, completed)
 
     failures: list[str] = []
+    _write_state(state_path, folder, args, completed, failures, len(all_files))
     for path in files:
         # Position among ALL media files in the folder, not just the ones
         # still to do, so progress always reads as e.g. 4/5.
@@ -1037,6 +1141,8 @@ def run_batch(args) -> int:
             _write_checkpoint(ckpt_path, folder, args, completed)
             print(f"[batch done {pos}/{len(all_files)}] {path.name}", flush=True)
             log(f"  Wrote {_batch_output_for(path)}", verbose)
+        # Keep the in-folder state current after every file, win or lose.
+        _write_state(state_path, folder, args, completed, failures, len(all_files))
 
     print(f"Batch finished: {len(completed)}/{len(all_files)} "
           f"file(s) translated", flush=True)
@@ -1123,6 +1229,9 @@ def run_one(args) -> int:
             return 2
         log(f"User glossary: {len(user_glossary)} term(s) from {args.glossary}", verbose)
 
+    timer = _StageTimer()  # written as <output stem>.stage-timings.json in finally
+    diar_started_at: float | None = None  # monotonic start of the background diarize job
+
     # --- temp dir ---------------------------------------------------------
     temp_dir = Path(tempfile.mkdtemp(prefix="qwen3_asr_tss_"))
     log(f"Temp dir: {temp_dir}", verbose)
@@ -1131,6 +1240,7 @@ def run_one(args) -> int:
     try:
         # --- Stage 1: Audio extraction + vocal separation + diarization + ASR ---
         log("Stage 1: Extracting audio and transcribing ...", verbose)
+        timer.begin("extract")
         original_audio_path = step_extract_audio(input_path, temp_dir, verbose)
         audio_path = original_audio_path     # voice track: ASR, diarization, clone reference
         background_path: Path | None = None  # music/effects stem kept under the dub
@@ -1138,6 +1248,7 @@ def run_one(args) -> int:
         # Separate vocals from accompaniment for better ASR accuracy (unless disabled)
         separation_failed = False
         if not args.no_separate_vocals:
+            timer.begin("separate")
             log("  Separating vocals using Demucs...", verbose)
             try:
                 vocals_path, accompaniment_path = separate_vocals(
@@ -1161,6 +1272,7 @@ def run_one(args) -> int:
             backend = args.diarization_backend or DIARIZATION_BACKEND
             log(f"  Performing speaker diarization ({backend}) in the background ...", verbose)
             try:
+                diar_started_at = time.monotonic()
                 diar_job = start_diarization(
                     audio_path, num_speakers=args.num_speakers, backend=backend,
                     work_dir=temp_dir / "diarize",
@@ -1172,6 +1284,7 @@ def run_one(args) -> int:
 
         # Load ASR model. max_new_tokens caps the transcript of each <=180 s chunk; the
         # library default (512) silently drops the end of a chunk of continuous speech.
+        timer.begin("asr")
         asr_model = Qwen3ASRModel.from_pretrained(
             str(ASR_MODEL_PATH),
             forced_aligner=str(FORCED_ALIGNER_MODEL_PATH),
@@ -1198,6 +1311,7 @@ def run_one(args) -> int:
         
         # --- Stage 2: Dubbing units + translation --------------------------------
         log("Stage 2: Chunking and translating ...", verbose)
+        timer.begin("chunking")
         video_duration = probe_duration(input_path)
 
         # Dubbing units are whole sentences. The aligner drops punctuation, so it is
@@ -1240,6 +1354,7 @@ def run_one(args) -> int:
         # falls back to the static per-language estimate.
         measured_rate: float | None = None
         if not args.no_calibrate_tts_rate:
+            timer.begin("calibrate")
             log("  Calibrating TTS speaking rate ...", verbose)
             cal_model = _load_tts_model(TTS_MODEL_PATH, BASE_TTS_MODEL_PATH, args.speaker,
                                         device, dtype, verbose)
@@ -1259,11 +1374,17 @@ def run_one(args) -> int:
         rate_base = measured_rate if measured_rate else _chars_per_second(args.language)
         capacities = [max(20.0, s * rate_base * BUDGET_SAFETY_FACTOR) for s in slots]
 
-        # Load translation model
-        trans_tok = AutoTokenizer.from_pretrained(str(translate_model_path))
-        trans_model = AutoModelForCausalLM.from_pretrained(
-            str(translate_model_path), dtype=dtype, device_map=device
-        )
+        # Load translation model (the snapshot was validated in
+        # _resolve_translate_model; _load_translation_model still guards
+        # against a snapshot that became incomplete mid-run).
+        timer.begin("translate")
+        trans_model, trans_tok = _load_translation_model(translate_model_path, device,
+                                                          dtype, verbose)
+        if trans_model is None or trans_tok is None:
+            print(f"ERROR: could not load translation model from {translate_model_path}; "
+                  "check the snapshot is complete (see the missing-files check above).",
+                  file=sys.stderr)
+            return 2
         log(f"  Translation model on: {trans_model.device}", verbose)
         
         # Translate chunks (full-context by default; --no-full-context for the legacy
@@ -1287,6 +1408,7 @@ def run_one(args) -> int:
         # when the system has the headroom for it: a QA retry can load the translation
         # model beside it, so residency is guarded by free memory. Without the
         # headroom the QA steps load and free the ASR model themselves.
+        timer.begin("qa_asr_load")
         qa_asr = None
         if not args.no_qa and _resident_qa_asr_fits():
             qa_asr = _load_asr_model(ASR_MODEL_PATH, device, dtype, verbose)
@@ -1298,6 +1420,7 @@ def run_one(args) -> int:
 
         # --- Stage 3: TTS synthesis + speech QA ----------------------------------
         log("Stage 3: Synthesizing translated speech ...", verbose)
+        timer.begin("speech_qa")
         ref_audio = str(audio_path) if is_clone else None
         
         if is_clone:
@@ -1316,6 +1439,7 @@ def run_one(args) -> int:
                 except Exception as e:
                     log(f"  WARNING: diarization failed ({e}); using a single voice", verbose)
                     speaker_segments = []
+                _record_diarize_elapsed(timer, diar_started_at)
                 diar_job = None
             else:
                 log("  --per-speaker-voices: diarization unavailable; using a single voice", verbose)
@@ -1358,6 +1482,7 @@ def run_one(args) -> int:
 
         # --- Stage 4: Assemble and mux -----------------------------------------
         log("Stage 4: Assembling final track ...", verbose)
+        timer.begin("assemble")
 
         total_duration = max(video_duration, (chunk_ranges[-1][1] if chunk_ranges else 0.0))
         log(f"  video duration: {video_duration:.2f}s | total track: {total_duration:.2f}s", verbose)
@@ -1386,6 +1511,7 @@ def run_one(args) -> int:
         # fix the translation before it goes out.
         track_qa_report = None
         if not args.no_qa:
+            timer.begin("track_qa")
             (full_wav, sr, translated, placements, all_passed, track_qa_report) = step_track_qa(
                 full_wav, sr, chunk_audios, translated, chunks, placements,
                 (source_language, args.language), args.speaker, ref_audio, assemble,
@@ -1406,6 +1532,7 @@ def run_one(args) -> int:
         # original dialogue, the separated background (music/effects) stays at full
         # level, and the original voice sits --original-volume under the dub (ducked
         # while the dub plays unless --no-duck).
+        timer.begin("mix")
         full_wav, dub_wav, bed_wav = mix_dub_over_original(
             full_wav, sr, audio_path, background_path,
             voice_volume=max(0.0, args.original_volume) / 100.0,
@@ -1419,6 +1546,7 @@ def run_one(args) -> int:
         # in the QA loops above; the report goes into the quality sidecar.
         final_verification = None
         if not args.no_qa:
+            timer.begin("verify")
             final_verification = step_verify_final_track(
                 dub_wav, sr, translated, placements,
                 (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose,
@@ -1430,6 +1558,7 @@ def run_one(args) -> int:
             del qa_asr
             _free_model()
 
+        timer.begin("cache_and_loudness")
         # Persist the per-run dubbing cache (per-unit dub audio + vocal/accompaniment
         # stems + a manifest with content hashes over each unit's editable fields) so a
         # later `--update` can re-synthesize only the units that changed instead of
@@ -1523,10 +1652,12 @@ def run_one(args) -> int:
         quality_path.write_text(json.dumps(quality_metrics, ensure_ascii=False, indent=2), encoding="utf-8")
         log(f"Wrote quality metrics: {quality_path}", verbose)
 
+        timer.begin("sidecars")
         # Collect the background speaker diarization (single-speaker fallback on failure).
         # Already collected in Stage 3 when --per-speaker-voices waited for it.
         if diar_job is not None:
             speaker_segments = finish_diarization(diar_job, verbose)
+            _record_diarize_elapsed(timer, diar_started_at)
             diar_job = None
             if not speaker_segments:
                 log("  No speaker segments found, using single speaker mode", verbose)
@@ -1611,6 +1742,7 @@ def run_one(args) -> int:
                 phrase_timings=[m.get("phrases") if m else None for m in unit_meta])
         
         # Mux
+        timer.begin("mux")
         step_mux(input_path, translated_wav, output_path, temp_dir, source_language, args.language, verbose, subtitle_path)
 
         if _strict_qa_failed(args, final_verification):
@@ -1621,6 +1753,9 @@ def run_one(args) -> int:
         log("Done.", verbose)
         return 0
     finally:
+        # Stage timings next to the output (best effort: never mask a run result).
+        timer.write(output_path.parent / (output_path.stem + ".stage-timings.json"))
+        log(f"Wrote stage timings: {output_path.parent / (output_path.stem + '.stage-timings.json')}", verbose)
         # Never leave a background diarization worker running (e.g. after an error).
         cancel_diarization(diar_job)
         _cleanup_temp_dir(temp_dir, args.keep_temp, verbose)

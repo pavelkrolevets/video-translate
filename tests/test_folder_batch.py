@@ -294,7 +294,9 @@ def test_folder_info_endpoint() -> None:
         (folder / "notes.txt").write_bytes(b"x")            # not media
         (folder / "a.translated.mkv").write_bytes(b"x")     # batch output -> excluded
 
-        # a.mkv is done via an output file next to it; c.wav via the checkpoint.
+        # a.mkv is done via an output file next to it. c.wav is listed in the
+        # checkpoint but has NO output file: picking the folder re-checks the
+        # actual translated files, so it counts as remaining again.
         ckpt = {"version": 1, "folder": str(folder),
                 "completed": ["c.wav"], "options": {"language": "Russian"}}
         (folder / ".translate_checkpoint.json").write_text(
@@ -305,12 +307,12 @@ def test_folder_info_endpoint() -> None:
               str(resp.status_code))
         data = resp.get_json()
         check("total counts media only", data.get("total") == 3, str(data))
-        check("done counts output file + checkpoint entry",
-              data.get("done") == 2, str(data))
-        check("remaining is total - done", data.get("remaining") == 1, str(data))
+        check("done counts actual outputs only, not checkpoint claims",
+              data.get("done") == 1, str(data))
+        check("remaining is total - done", data.get("remaining") == 2, str(data))
         flags = {f["name"]: f["done"] for f in data.get("files", [])}
         check("per-file done flags",
-              flags == {"a.mkv": True, "b.mp4": False, "c.wav": True}, str(flags))
+              flags == {"a.mkv": True, "b.mp4": False, "c.wav": False}, str(flags))
         cp = data.get("checkpoint", {})
         check("checkpoint reported as valid",
               cp.get("exists") and cp.get("valid") and cp.get("completed") == 1,
@@ -400,9 +402,129 @@ def test_ui_folder_plumbing() -> None:
     check("page has the folder info line",
           'id="folder-meta"' in html and 'id="folder-info"' in html
           and "refreshFolderInfo" in html)
-    check("page has the resume-batch button wired to submitRun(true)",
-          'id="resume-folder-btn"' in html and "submitRun(true)" in html)
+    check("page has the resume-batch button (resume only with a valid checkpoint)",
+          'id="resume-folder-btn"' in html and "lastFolderInfo" in html
+          and "checkpoint.valid" in html)
     check("page submits the resume flag", "form.append('resume', 'true')" in html)
+
+
+def test_batch_state_file() -> None:
+    print("batch state file (.translate_state.json in the folder):")
+    with tempfile.TemporaryDirectory() as td:
+        folder = Path(td)
+        for name in ("z.mkv", "a.mkv", "m.mp4"):
+            (folder / name).write_bytes(b"x")
+
+        args, code, err = parse(["--folder", str(folder)])
+        assert code == 0, err
+        results = {"a.mkv": 1}
+
+        def stub_run_one(a) -> int:
+            rc = results.get(str(a.input.name), 0)
+            if rc == 0:  # simulate run_one's outputs next to the source
+                (folder / (a.input.stem + ".translated.mkv")).write_bytes(b"dub")
+                (folder / (a.input.stem + ".translated.dubcache")).mkdir()
+            return rc
+
+        old_run_one = pipeline.run_one
+        pipeline.run_one = stub_run_one
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = pipeline.run_batch(args)
+        finally:
+            pipeline.run_one = old_run_one
+
+        check("batch with a failure returns 1", rc == 1, f"rc={rc}")
+        state_path = folder / ".translate_state.json"
+        check("state file written inside the folder", state_path.is_file(), str(state_path))
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        check("state records done files", state.get("done") == ["m.mp4", "z.mkv"], str(state))
+        check("state records the failure", len(state.get("failed", [])) == 1
+              and state["failed"][0].startswith("a.mkv"), str(state))
+        check("state lists in-folder temp files (dubcaches)",
+              state.get("temp_files") == ["m.translated.dubcache", "z.translated.dubcache"],
+              str(state))
+        check("checkpoint kept after a failure",
+              (folder / ".translate_checkpoint.json").exists())
+
+        # Finish the batch without --resume: a.mkv is retried (no output yet),
+        # the state file persists and the checkpoint is removed on success.
+        results.clear()
+        pipeline.run_one = stub_run_one
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = pipeline.run_batch(args)
+        finally:
+            pipeline.run_one = old_run_one
+        check("second run completes", rc == 0, f"rc={rc}")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        check("state persists after a clean batch with all done",
+              sorted(state.get("done", [])) == ["a.mkv", "m.mp4", "z.mkv"]
+              and state.get("failed") == [], str(state))
+        check("checkpoint removed on success",
+              not (folder / ".translate_checkpoint.json").exists())
+
+        # A stale checkpoint claiming a.mkv done (output deleted) must not
+        # skip re-translating it: done-ness is reconciled against outputs.
+        (folder / "a.translated.mkv").unlink()
+        ckpt = {"version": 1, "folder": str(folder.resolve()),
+                "completed": ["a.mkv", "m.mp4", "z.mkv"], "options": None}
+        # Options must match a real run's fingerprint or --resume refuses.
+        args2, code, err = parse(["--folder", str(folder), "--resume"])
+        assert code == 0, err
+        ckpt["options"] = pipeline._batch_options_fingerprint(args2)
+        (folder / ".translate_checkpoint.json").write_text(
+            json.dumps(ckpt), encoding="utf-8")
+        seen = []
+        def stub2(a) -> int:
+            seen.append(str(a.input.name))
+            (folder / (a.input.stem + ".translated.mkv")).write_bytes(b"dub")
+            return 0
+        pipeline.run_one = stub2
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = pipeline.run_batch(args2)
+        finally:
+            pipeline.run_one = old_run_one
+        check("stale checkpoint entry is re-translated, others skipped",
+              rc == 0 and seen == ["a.mkv"], f"rc={rc} seen={seen}")
+
+
+def test_folder_info_state() -> None:
+    print("UI /folder-info state reconciliation:")
+    client = app.app.test_client()
+    with tempfile.TemporaryDirectory() as td:
+        folder = Path(td)
+        (folder / "a.mkv").write_bytes(b"x")
+        (folder / "b.mp4").write_bytes(b"x")
+        # State claims both done, but only b.mp4 has an output: a.mkv must
+        # show as remaining and the state as stale.
+        state = {"version": 1, "folder": str(folder), "updated_at": 123.0,
+                 "total": 2, "done": ["a.mkv", "b.mp4"], "failed": ["a.mkv: boom"],
+                 "options": None, "temp_files": ["b.translated.dubcache"]}
+        (folder / ".translate_state.json").write_text(json.dumps(state), encoding="utf-8")
+        (folder / "b.translated.mkv").write_bytes(b"dub")
+        resp = client.get("/folder-info", query_string={"path": str(folder)})
+        data = resp.get_json()
+        check("done reconciled against outputs", data.get("done") == 1, str(data))
+        flags = {f["name"]: f["done"] for f in data.get("files", [])}
+        check("per-file flags reconcile", flags == {"a.mkv": False, "b.mp4": True}, str(flags))
+        st = data.get("state", {})
+        check("state reported valid", st.get("exists") and st.get("valid"), str(st))
+        check("state done/failed/temp_files echoed",
+              st.get("done") == 2 and st.get("failed") == ["a.mkv: boom"]
+              and st.get("temp_files") == ["b.translated.dubcache"], str(st))
+        check("state flagged stale when an output is missing", st.get("stale") is True, str(st))
+
+        # Create the missing output: state is no longer stale.
+        (folder / "a.translated.mkv").write_bytes(b"dub")
+        resp = client.get("/folder-info", query_string={"path": str(folder)})
+        data = resp.get_json()
+        check("state not stale once outputs exist",
+              data.get("state", {}).get("stale") is False and data.get("done") == 2, str(data))
 
 
 def main() -> int:
@@ -411,6 +533,8 @@ def main() -> int:
     test_batch_loop()
     test_ui_folder_route()
     test_folder_info_endpoint()
+    test_batch_state_file()
+    test_folder_info_state()
     test_ui_folder_plumbing()
     print()
     if FAILURES:

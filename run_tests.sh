@@ -338,6 +338,15 @@ if [ -f "tests/test_translation_fit.py" ]; then
   echo
 fi
 
+# --- Translation-guard unit tests (model-free: deterministic glossary/number
+# violation detection, targeted fix, and fast-path blocking). No GPU.
+if [ -f "tests/test_translation_guards.py" ]; then
+  echo "Running translation-guard unit tests..."
+  stage_begin "Translation-guard unit tests"
+  if "$PY" tests/test_translation_guards.py; then stage_end 0; else stage_end 1; fi
+  echo
+fi
+
 # --- Batched-QA unit tests (model-free: the batched generation and transcription
 # helpers the QA loops use, against stub models). No GPU.
 if [ -f "tests/test_qa_batch.py" ]; then
@@ -454,6 +463,25 @@ if [ -f "tests/test_model_partial.py" ]; then
   echo "Running model-partial tests..."
   stage_begin "Model-partial tests"
   if "$PY" tests/test_model_partial.py; then stage_end 0; else stage_end 1; fi
+  echo
+fi
+
+# --- Translate-model-resolve tests (model-free: a snapshot with weights but
+# no tokenizer files is rejected up front, before the ASR/TTS stages). No GPU.
+if [ -f "tests/test_translate_model_resolve.py" ]; then
+  echo "Running translate-model-resolve tests..."
+  stage_begin "Translate-model-resolve tests"
+  if "$PY" tests/test_translate_model_resolve.py; then stage_end 0; else stage_end 1; fi
+  echo
+fi
+
+# --- Stage-timings tests (model-free: _StageTimer sequential + overlapping
+# diarization recording, and reading the .stage-timings.json sidecar back into
+# per-model metrics). No GPU.
+if [ -f "tests/test_stage_timings.py" ]; then
+  echo "Running stage-timings tests..."
+  stage_begin "Stage-timings tests"
+  if "$PY" tests/test_stage_timings.py; then stage_end 0; else stage_end 1; fi
   echo
 fi
 

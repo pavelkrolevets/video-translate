@@ -19,8 +19,10 @@ Each discovered model is checked at two levels:
               translate a short English prompt into Russian; the decoded
               output must be non-empty. Each tested model's results are
               written to its own subdirectory tests/outputs/<name>/
-              (translated.txt, translated.json, metrics.json,
-              pipeline.log — the full pipeline log of the end-to-end run —
+              (translated.txt, translated.json, metrics.json — including the
+               per-stage timings read from the pipeline's .stage-timings.json
+               sidecar —
+               pipeline.log — the full pipeline log of the end-to-end run —
               and translated.mkv: the test clip translated end to end with
               that model, with the original audio mixed underneath at 60%
               volume)
@@ -385,6 +387,23 @@ def write_model_output(name: str, prompt: str, text: str, seconds: float,
         )
 
 
+def _read_stage_timings(video_out: Path) -> dict:
+    """Stage durations (seconds) from the pipeline's .stage-timings.json sidecar.
+
+    pipeline.py writes <output stem>.stage-timings.json next to the output on
+    every run; reading it here turns the per-model video check from a bare
+    total into a measured stage breakdown. Returns {} when the sidecar is
+    absent or unreadable (e.g. a run that failed before writing it).
+    """
+    path = video_out.with_name(f"{video_out.stem}.stage-timings.json")
+    try:
+        stages = json.load(open(path, encoding="utf-8")).get("stages", {})
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return {}
+    return {str(k): round(float(v), 3) for k, v in stages.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
 def run_pipeline_video(model_dir: Path, video_out: Path) -> tuple[bool, str, dict]:
     """Translate the bundled test clip end to end with `model_dir` as the
     translation model, writing the result to `video_out`.
@@ -411,11 +430,13 @@ def run_pipeline_video(model_dir: Path, video_out: Path) -> tuple[bool, str, dic
         (video_out.parent / "pipeline.log").write_text(output, encoding="utf-8")
     except OSError:
         pass
+    stages = _read_stage_timings(video_out)
     if proc.returncode != 0:
         tail = [line for line in output.splitlines() if line.strip()]
-        return False, tail[-1] if tail else f"pipeline exited with code {proc.returncode}", {}
+        return False, tail[-1] if tail else f"pipeline exited with code {proc.returncode}", \
+            {"stages": stages}
     if not video_out.exists() or video_out.stat().st_size == 0:
-        return False, "pipeline produced no output file", {}
+        return False, "pipeline produced no output file", {"stages": stages}
     
     # Parse QA gate scores from the pipeline log. The translation QA gate logs
     # "QA pass/fail (lexical: ..., embedding: X.XX)" per candidate and the fast
@@ -432,6 +453,7 @@ def run_pipeline_video(model_dir: Path, video_out: Path) -> tuple[bool, str, dic
         "qa_gate_scores": qa_scores,
         "qa_retries": qa_retries,
         "qa_passes": qa_passes,
+        "stages": stages,
     }
     return True, f"translated {TEST_INPUT.name} -> {video_out.name}", metrics
 
@@ -649,6 +671,9 @@ def run(structural_only: bool, only: list[str] | None) -> int:
             if not v_ok:
                 model_ok = False
             print(f"  [{v_status}] video ({vdt:.1f}s): {v_detail}", flush=True)
+            if v_metrics.get("stages"):
+                ranked = sorted(v_metrics["stages"].items(), key=lambda kv: -kv[1])
+                print("  [stages] " + ", ".join(f"{k} {s:.1f}s" for k, s in ranked), flush=True)
 
             # Verify the translated track is aligned with the source timing.
             if v_ok:

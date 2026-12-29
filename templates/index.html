@@ -986,30 +986,39 @@
   const folderInfo = document.getElementById('folder-info');
   const resumeFolderBtn = document.getElementById('resume-folder-btn');
   let runActive = false;
+  let lastFolderInfo = null;
 
   // Ask the server what the picked folder holds: how many media files, how
-  // many are already translated, and whether a checkpoint allows resuming.
+  // many are already translated, and what progress state lives inside it.
+  // The server reconciles done-ness against the actual .translated.mkv
+  // outputs on every call, so a deleted output shows as remaining again.
   async function refreshFolderInfo() {
     if (!selectedFolder) { folderMeta.style.display = 'none'; return; }
     try {
       const res = await fetch('/folder-info?path=' + encodeURIComponent(selectedFolder));
       const data = await res.json();
       if (!res.ok || !selectedFolder) { folderMeta.style.display = 'none'; return; }
+      lastFolderInfo = data;
       folderMeta.style.display = 'flex';
       const plural = data.total === 1 ? '' : 's';
       folderInfo.textContent = data.remaining > 0
         ? `🎬 ${data.total} video file${plural}` +
           (data.done ? `, ${data.done} translated` : '') + `, ${data.remaining} remaining`
         : `🎬 all ${data.total} file${plural} translated ✓`;
+      // Offer a resume whenever some files are done and some remain; --resume
+      // needs a valid checkpoint, so fall back to a fresh run (which skips
+      // done outputs itself) when there is only the state file / outputs.
       resumeFolderBtn.style.display =
-        (data.checkpoint && data.checkpoint.valid && data.remaining > 0 && !runActive)
+        (data.done > 0 && data.remaining > 0 && !runActive)
           ? 'inline-block' : 'none';
     } catch (_) {
       folderMeta.style.display = 'none';
     }
   }
 
-  resumeFolderBtn.addEventListener('click', () => submitRun(true));
+  resumeFolderBtn.addEventListener('click', () =>
+    submitRun(!!(lastFolderInfo && lastFolderInfo.checkpoint
+      && lastFolderInfo.checkpoint.valid)));
 
   // --- per-file checklist (folder jobs) ---------------------------------------
   // During a folder run /folder-info reports which files already have an

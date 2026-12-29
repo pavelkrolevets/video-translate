@@ -63,11 +63,26 @@ def test_partial_detection() -> None:
         single = root / "single"
         _write(single / "config.json", 10)
         _write(single / "model.safetensors", 5000)
+        _write(single / "tokenizer_config.json", 10)
+        _write(single / "tokenizer.json", 10)
         check("complete single-file dir is not partial", not app._model_dir_partial(single))
+
+        # Regression (Hy-MT3-7B crash): weights complete but tokenizer.json
+        # still downloading must NOT report as complete.
+        no_tok = root / "no_tokenizer"
+        _write(no_tok / "config.json", 10)
+        _write(no_tok / "model.safetensors", 5000)
+        _write(no_tok / "tokenizer_config.json", 10)
+        check("weights-complete but tokenizer-missing dir is not complete",
+              not app._model_dir_complete(no_tok))
+        check("weights-complete but tokenizer-missing dir is partial",
+              app._model_dir_partial(no_tok))
 
         sharded = root / "sharded"
         _write(sharded / "config.json", 10)
         _write(sharded / "model.safetensors.index.json", 10)
+        _write(sharded / "tokenizer_config.json", 10)
+        _write(sharded / "tokenizer.json", 10)
         _write(sharded / "model-00001-of-00002.safetensors", 10)
         check("sharded dir missing a shard is partial", app._model_dir_partial(sharded))
         _write(sharded / "model-00002-of-00002.safetensors", 10)
@@ -108,6 +123,8 @@ def test_available_translation_models() -> None:
             _write(root / "models" / "Fake-Partial" / "model.safetensors.abc.incomplete", 300)
             _write(root / "models" / "Fake-Complete" / "config.json", 10)
             _write(root / "models" / "Fake-Complete" / "model.safetensors", 900)
+            _write(root / "models" / "Fake-Complete" / "tokenizer_config.json", 10)
+            _write(root / "models" / "Fake-Complete" / "tokenizer.json", 10)
             by_name = {m["name"]: m for m in app.get_available_translation_models()}
             p = by_name["Fake-Partial"]
             check("partial model reports status partial", p["status"] == "partial", str(p))
@@ -141,6 +158,8 @@ def test_models_status_partial() -> None:
         try:
             _write(root / "models" / "Done" / "config.json", 10)
             _write(root / "models" / "Done" / "model.safetensors", 100)
+            _write(root / "models" / "Done" / "tokenizer_config.json", 10)
+            _write(root / "models" / "Done" / "tokenizer.json", 10)
             _write(root / "models" / "Partial" / "model.safetensors.abc.incomplete", 50)
             data = app.app.test_client().get("/models-status").get_json()
             check("present is false when models are missing", data["present"] is False, str(data))

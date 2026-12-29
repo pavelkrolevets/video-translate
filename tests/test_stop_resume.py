@@ -70,6 +70,15 @@ def read_ckpt(folder: Path):
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
 
+def _make_output(folder: Path, name: str) -> None:
+    """Simulate run_one's result: the dubbed output next to the source.
+
+    Done-ness is reconciled against these outputs, not the checkpoint, so
+    success stubs must create them or a resume would re-process the file.
+    """
+    (folder / (Path(name).stem + ".translated.mkv")).write_bytes(b"done")
+
+
 def test_cli_resume_guard() -> None:
     print("--resume argument guard:")
     args, code, err = parse(["--resume"])
@@ -93,6 +102,7 @@ def test_checkpoint_lifecycle() -> None:
 
         def stub(a) -> int:
             seen.append(str(a.input.name))
+            _make_output(folder, str(a.input.name))
             # Snapshot the checkpoint as it looks after each completed file.
             data = read_ckpt(folder)
             snapshots.append(list(data["completed"]) if data else None)
@@ -248,6 +258,7 @@ def test_stop_then_resume() -> None:
             seen1.append(name)
             if name == "c.mkv":
                 raise KeyboardInterrupt
+            _make_output(folder, name)
             return 0
 
         old = pipeline.run_one
@@ -280,6 +291,7 @@ def test_stop_then_resume() -> None:
 
         def stub_resume(a) -> int:
             seen2.append(str(a.input.name))
+            _make_output(folder, str(a.input.name))
             return 0
 
         pipeline.run_one = stub_resume
@@ -338,6 +350,8 @@ def test_resume_edge_cases() -> None:
             check("nothing was processed on the refused resume", seen == [], str(seen))
 
             # Everything already completed -> nothing to do, checkpoint removed.
+            _make_output(folder, "a.mkv")
+            _make_output(folder, "b.mkv")
             pipeline._write_checkpoint(ckpt_path(folder), folder.resolve(), args,
                                        ["a.mkv", "b.mkv"])
             rargs, code, err = parse(["--folder", str(folder), "--resume"])
@@ -351,6 +365,10 @@ def test_resume_edge_cases() -> None:
             check("no file processed when there is nothing to resume", seen == [], str(seen))
 
             # A failing file keeps the checkpoint so resume can retry it.
+            # (Remove the outputs from the previous sub-case, else the batch
+            # would correctly see nothing to do.)
+            for n in ("a.mkv", "b.mkv"):
+                (folder / (Path(n).stem + ".translated.mkv")).unlink(missing_ok=True)
             pipeline._write_checkpoint(ckpt_path(folder), folder.resolve(), args, [])
 
             def stub_fail(a) -> int:

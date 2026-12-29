@@ -25,6 +25,8 @@ from pathlib import Path
 
 from flask import Flask, render_template, request, jsonify, send_file, abort
 
+from vtlib.util import model_dir_missing_files
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 VENV_PYTHON = PROJECT_ROOT / ".venv" / "bin" / "python"
 PIPELINE = PROJECT_ROOT / "pipeline.py"
@@ -69,29 +71,12 @@ DEFAULT_TRANSLATE_MODEL = "Hy-MT3-1.8B"
 def _model_dir_complete(d: Path) -> bool:
     """Return True if a model directory looks like a complete download.
 
-    A complete model dir has config.json and a full set of weights: either a
-    single model.safetensors, or a sharded layout whose index references
-    every shard file that is actually present on disk.
+    Completeness is config + full weights + a usable tokenizer, via
+    vtlib.util.model_dir_missing_files - weights alone must not report a
+    snapshot as complete when its tokenizer files are still downloading
+    (that state crashed the pipeline inside AutoTokenizer).
     """
-    if not d.is_dir():
-        return False
-    if not (d / "config.json").exists():
-        return False
-    if (d / "model.safetensors").exists():
-        return True
-    index_path = d / "model.safetensors.index.json"
-    if not index_path.exists():
-        return False
-    try:
-        with open(index_path, encoding="utf-8") as f:
-            weight_map = json.load(f).get("weight_map", {})
-    except (json.JSONDecodeError, OSError):
-        return False
-    shard_files = {v for v in weight_map.values() if isinstance(v, str)}
-    if not shard_files:
-        return False
-    # Every shard referenced by the index must be present on disk.
-    return all((d / s).is_file() for s in shard_files)
+    return not model_dir_missing_files(d)
 
 
 def models_present() -> bool:
@@ -2653,8 +2638,8 @@ def folder_info():
 
     # Short cache: the checklist polls every ~2.4s and the scan stats every
     # output; a 2s window keeps the cost down without hiding a just-finished
-    # file for long. The key includes the checkpoint's mtime/size as well -
-    # overwriting an existing checkpoint does not change the directory mtime.
+    # file for long. The key includes the checkpoint/state file mtime/size as
+    # well - overwriting an existing file does not change the directory mtime.
     try:
         folder_mtime = folder.stat().st_mtime
     except OSError:
@@ -2664,18 +2649,23 @@ def folder_info():
         ckpt_sig = (_ckpt_stat.st_mtime, _ckpt_stat.st_size)
     except OSError:
         ckpt_sig = (0.0, 0)
+    try:
+        _state_stat = (folder / ".translate_state.json").stat()
+        state_sig = (_state_stat.st_mtime, _state_stat.st_size)
+    except OSError:
+        state_sig = (0.0, 0)
     cached = _FOLDER_INFO_CACHE.get(str(folder))
-    if cached and time.time() - cached[0] < 2.0 and cached[1] == (folder_mtime, ckpt_sig):
+    if cached and time.time() - cached[0] < 2.0 \
+            and cached[1] == (folder_mtime, ckpt_sig, state_sig):
         return jsonify(cached[2])
 
     media = [p for p in sorted(folder.iterdir())
              if p.is_file() and p.suffix.lower() in ALLOWED_UPLOAD_EXTENSIONS
              and not p.name.endswith(".translated.mkv")]
 
-    # pipeline.CHECKPOINT_NAME, hardcoded because pipeline.py pulls in the
-    # whole ML stack and cannot be imported from the web app.
+    # pipeline.CHECKPOINT_NAME / STATE_NAME, hardcoded because pipeline.py
+    # pulls in the whole ML stack and cannot be imported from the web app.
     ckpt_path = folder / ".translate_checkpoint.json"
-    completed: set[str] = set()
     ckpt = {"exists": False, "valid": False, "completed": 0, "options": None}
     if ckpt_path.exists():
         ckpt["exists"] = True
@@ -2686,18 +2676,45 @@ def folder_info():
         if (isinstance(data, dict) and data.get("version") == 1
                 and data.get("folder") == str(folder)):
             ckpt["valid"] = True
-            completed = {str(n) for n in data.get("completed", [])}
-            ckpt["completed"] = len(completed)
+            ckpt["completed"] = len({str(n) for n in data.get("completed", [])})
             ckpt["options"] = data.get("options")
 
+    # Reconcile on every pick: done means the <stem>.translated.mkv actually
+    # sits next to the source. The checkpoint/state files record what a
+    # previous run believed; an output deleted since then is not done.
     files = []
     done = 0
     for p in media:
-        is_done = (p.with_name(p.stem + ".translated.mkv").exists()
-                   or p.name in completed)
+        is_done = p.with_name(p.stem + ".translated.mkv").exists()
         if is_done:
             done += 1
         files.append({"name": p.name, "done": is_done})
+
+    # Persistent in-folder state (kept even after a clean batch, unlike the
+    # checkpoint): done/failed lists, options, and the intermediate
+    # (dubcache) directories the batch left inside the folder.
+    state_path = folder / ".translate_state.json"
+    state = {"exists": False, "valid": False, "done": 0, "failed": [],
+             "total": None, "updated_at": None, "temp_files": [], "stale": False}
+    if state_path.exists():
+        state["exists"] = True
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if (isinstance(data, dict) and data.get("version") == 1
+                and data.get("folder") == str(folder)):
+            state["valid"] = True
+            state_done = {str(n) for n in data.get("done", [])}
+            state["done"] = len(state_done)
+            state["failed"] = [str(f) for f in data.get("failed", [])]
+            state["total"] = data.get("total")
+            state["updated_at"] = data.get("updated_at")
+            state["temp_files"] = [str(t) for t in data.get("temp_files", [])]
+            # Stale when the state claims a file is done but its output is gone.
+            state["stale"] = any(
+                not (folder / (Path(name).stem + ".translated.mkv")).exists()
+                for name in state_done)
 
     payload = {
         "folder": str(folder),
@@ -2706,8 +2723,9 @@ def folder_info():
         "remaining": len(media) - done,
         "files": files,
         "checkpoint": ckpt,
+        "state": state,
     }
-    _FOLDER_INFO_CACHE[str(folder)] = (time.time(), (folder_mtime, ckpt_sig), payload)
+    _FOLDER_INFO_CACHE[str(folder)] = (time.time(), (folder_mtime, ckpt_sig, state_sig), payload)
     return jsonify(payload)
 
 

@@ -864,7 +864,8 @@ def _translation_messages(chunk: str, prev_chunks: list[str], glossary: dict[str
 
 def _review_messages(chunk: str, translation: str, glossary: dict[str, str],
                      source_lang: str, target_lang: str,
-                     brief: str = "", risky_terms: list[str] | None = None) -> list[dict]:
+                     brief: str = "", risky_terms: list[str] | None = None,
+                     pinned_violations: list[str] | None = None) -> list[dict]:
     """Build review messages for the review step.
 
     `risky_terms` names the source terms the glossary could not verify (every
@@ -894,6 +895,11 @@ def _review_messages(chunk: str, translation: str, glossary: dict[str, str],
             f"{', '.join(risky_terms)}. Render each with an established equivalent, a "
             f"transliteration, or a short periphrasis - never with an invented word.\n"
         )
+    if pinned_violations:
+        system += (
+            "\n\nThe translation below has these exact errors - fix every one of them:\n- "
+            + "\n- ".join(pinned_violations) + "\n"
+        )
     rules = (
         "\n\nRules:\n"
         f"- The source text is:\n{chunk}\n"
@@ -921,6 +927,183 @@ def _review_messages(chunk: str, translation: str, glossary: dict[str, str],
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
+
+def _normalize_number_token(token: str) -> str:
+    """Normalize one digit token for source/translation comparison.
+
+    Thousands separators (space, comma, dot, apostrophe) and decimal-separator
+    choice (3.5 vs 3,5) are presentation only; the value is what must survive
+    translation. A single separator followed by exactly three digits and at
+    most three digits before it is a thousands separator, otherwise it is a
+    decimal point.
+    """
+    token = re.sub(r"[\s\u00a0']", "", token)
+    seps = [c for c in token if c in ".,"]
+    if "." in token and "," in token:
+        decimal = token.rfind(",") > token.rfind(".") and "," or "."
+        for sep in (".", ","):
+            if sep != decimal:
+                token = token.replace(sep, "")
+        return token.replace(decimal, ".")
+    if seps:
+        sep, head, tail = seps[0], token.split(seps[0])[0], token.split(seps[0])[-1]
+        if len(tail) == 3 and tail.isdigit() and head.isdigit() and len(head) <= 3:
+            return token.replace(sep, "")
+        return token.replace(sep, ".")
+    return token
+
+
+def _number_tokens(text: str) -> list[str]:
+    """Normalized digit tokens of a text, time-of-day values excluded.
+
+    Clock times legitimately change form (2:30 pm -> 14:30), so they are not
+    checked; every other number (dates, quantities, percentages, years) is
+    expected to survive verbatim apart from separator presentation.
+    """
+    text = re.sub(r"\d{1,2}:\d{2}(?::\d{2})?", " ", text)
+    # A number is digits with at most one decimal separator, plus thousands
+    # groups of exactly three digits separated by space/comma/dot/apostrophe;
+    # requiring the thousands group keeps "1,000 3.5" two numbers, not one.
+    return [_normalize_number_token(m.group(0)) for m in re.finditer(
+        r"(?<!\d)(?:\d{1,3}(?:[ ,'\u00a0.]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?!\d)", text)]
+
+
+def _glossary_violations(source: str, translation: str, glossary: dict[str, str]) -> list[tuple[str, str]]:
+    """Pinned glossary terms the translation renders wrongly or drops.
+
+    A term counts only when it actually occurs in the source chunk. The
+    rendering counts as present when any of its words appears in the
+    translation under inflection (shared case-insensitive prefix of at least
+    four characters, e.g. маяк/маяка) or, for short words, verbatim. Prompts
+    can only *ask* the model to use the pinned rendering; this check is what
+    makes the pin binding, and it costs no model call.
+    """
+    if not glossary or not source.strip() or not translation.strip():
+        return []
+    trans_words = re.findall(r"[\w'’-]+", translation)
+    out: list[tuple[str, str]] = []
+    for term, rendering in glossary.items():
+        if not re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", source, re.IGNORECASE):
+            continue
+        present = False
+        for word in re.findall(r"[\w'’-]+", rendering):
+            if len(word) < 3:
+                present = present or word.casefold() in {w.casefold() for w in trans_words}
+            else:
+                prefix = word.casefold()[:4]
+                present = present or any(w.casefold().startswith(prefix) for w in trans_words)
+            if present:
+                break
+        if not present:
+            out.append((term, rendering))
+    return out
+
+
+def _translation_violations(source: str, translation: str,
+                            glossary: dict[str, str] | None = None) -> list[str]:
+    """Deterministic hard errors in a translation: wrong pinned terms, lost or
+    invented numbers. Human-readable, one entry per error.
+
+    These are facts a prompt can state but a small model can still break
+    (42 -> 24, "lighthouse" -> фонарь) while embedding similarity stays high
+    because the rest of the sentence matches. Spelled-out numbers (сто for
+    100) count as missing here; the fix pass may restore digits, but a
+    candidate that still spells them out is kept rather than rejected.
+    """
+    out: list[str] = []
+    for term, rendering in _glossary_violations(source, translation, glossary or {}):
+        out.append(f"{term!r} must be rendered as {rendering!r}")
+    from collections import Counter
+    src_counts, dst_counts = Counter(_number_tokens(source)), Counter(_number_tokens(translation))
+    for num in dict.fromkeys(_number_tokens(source)):
+        if dst_counts[num] < src_counts[num]:
+            out.append(f"number {num!r} from the source is missing")
+    for num in dict.fromkeys(_number_tokens(translation)):
+        if dst_counts[num] > src_counts.get(num, 0):
+            out.append(f"number {num!r} was invented (not in the source)")
+    return out
+
+
+def _fix_violations_messages(source: str, translation: str, violations: list[str],
+                             source_lang: str, target_lang: str, brief: str = "") -> list[dict]:
+    """Re-translation prompt naming the deterministic violations to fix."""
+    system = (
+        f"You are a professional dubbing translator. Your previous {target_lang} translation "
+        f"has these exact errors:\n- " + "\n- ".join(violations) + "\n"
+        f"Re-translate the source into natural, fluent spoken {target_lang}, fixing every "
+        f"listed error and changing nothing else that is correct. Output ONLY the corrected "
+        f"{target_lang} translation."
+    )
+    if brief:
+        system += (
+            "\n\n---CONTEXT BRIEF (what the whole video is about; go with it, do not lose it)---\n"
+            f"{brief}\n"
+        )
+    user = (
+        f"---SOURCE TEXT ({source_lang}):\n{source}\n\n"
+        f"---YOUR PREVIOUS OUTPUT (errors above):\n{translation}\n\n"
+        f"Re-translate, fixing the errors. No explanations."
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _fix_violations(trans_model, trans_tok, source: str, translation: str,
+                    source_lang: str, target_lang: str, device, verbose: bool,
+                    brief: str = "", glossary: dict[str, str] | None = None) -> tuple[str, bool]:
+    """One sampled attempt to clear deterministic violations; keep it only if it helps.
+
+    The candidate wins when it strictly reduces the violation count (and, when
+    the embedding model is already loaded, does not lower semantic similarity
+    by more than TERM_FIX_TOLERANCE - the embedder is not loaded just for
+    this). Otherwise the input translation is returned unchanged, so a failed
+    fix never makes a dub worse.
+    """
+    if not translation.strip():
+        return translation, False
+    before = _translation_violations(source, translation, glossary)
+    if not before:
+        return translation, False
+    messages = _fix_violations_messages(source, translation, before, source_lang,
+                                        target_lang, brief)
+    cand = (_generate(trans_model, trans_tok, messages, device,
+                      DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
+                      temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P) or "").strip()
+    if not cand:
+        return translation, False
+    after = _translation_violations(source, cand, glossary)
+    if len(after) >= len(before):
+        log(f"    violation fix did not help ({len(after)} vs {len(before)} violations); "
+            "keeping previous translation", verbose)
+        return translation, False
+    if _embed_state["model"] is not None:
+        old_sim = _embedding_similarity(source, translation, device)
+        new_sim = _embedding_similarity(source, cand, device)
+        if old_sim is not None and new_sim is not None and new_sim < old_sim - TERM_FIX_TOLERANCE:
+            log("    violation fix lowered semantic similarity; keeping previous translation", verbose)
+            return translation, False
+    log(f"    violation fix: {len(before)} -> {len(after)} violation(s)", verbose)
+    return cand, True
+
+
+def _safe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
+                   source_lang: str, target_lang: str, brief: str, device, verbose: bool,
+                   idx: int, n: int, glossary: dict[str, str] | None = None) -> tuple[str, bool]:
+    """_maybe_condense, but never let compression invent a violation.
+
+    Condensation drops modifiers by design, yet its prompt's "keep every
+    number and name" is only a request: a condensed candidate that drops a
+    number or a pinned rendering the full line had is reverted to the full
+    line (placement ratchets exactly as before).
+    """
+    before = set(_translation_violations(chunk, cand, glossary))
+    new, condensed = _maybe_condense(trans_model, trans_tok, chunk, cand, cap,
+                                     source_lang, target_lang, brief, device,
+                                     verbose, idx, n)
+    if condensed and set(_translation_violations(chunk, new, glossary)) - before:
+        log(f"    condensation dropped a number/pinned term; keeping the full line", verbose)
+        return cand, False
+    return new, condensed
+
 
 _NUM_PREFIX_RE = re.compile(r"^\s*\**\[?(\d+)\]?\**\s*[:.)]\s*(.*)$")
 
@@ -1087,10 +1270,16 @@ def translate_full_context(trans_model, trans_tok, chunks: list[str], device, ve
         parsed = _parse_numbered_translation(raw, len(segments))
         raw2 = None
         if parsed is None:
-            log("    window output did not parse; retrying with sampling ...", verbose)
+            # Show what the model actually emitted: without this, a parse
+            # failure (format drift vs token-limit truncation) is invisible.
+            log(f"    window output did not parse ({len(raw)} chars); retrying with sampling ... "
+                f"first 400 chars: {raw[:400]!r}", verbose)
             raw2 = _generate(trans_model, trans_tok, messages, device, FULL_CONTEXT_MAX_NEW_TOKENS,
                              temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
             parsed = _parse_numbered_translation(raw2, len(segments))
+            if parsed is None:
+                log(f"    sampled retry also did not parse ({len(raw2)} chars); "
+                    f"first 400 chars: {raw2[:400]!r}", verbose)
         if parsed is not None:
             for j, text in parsed.items():
                 out[a + j - 1] = clean_translation(text) or text
@@ -1173,7 +1362,11 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
        bleed, re-translated on its own).
     3. Review pass per chunk, skipped when the chunk already passes the semantic QA
        gate (one LLM call saved per clean chunk) - unless the chunk mentions a risky
-       term, which always goes through review (the prompt names those terms)
+       term, which always goes through review (the prompt names those terms), or a
+       deterministic check finds a hard error (a pinned glossary rendering dropped,
+       a number lost or invented), which also blocks the fast path and is named in
+       the review prompt; condensation never reintroduces such an error, and a
+       surviving violation gets one targeted fix attempt
     4. QA gate: embedding similarity + back-translation verification, with sampled
        retries that see what their rejected candidate actually meant (skippable).
        Meaning only - no length pressure: over-long chunks are sped up at placement,
@@ -1221,6 +1414,7 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
     # (suspected window bleed). Meaning-focused; never a length demand.
     qa_failed: list[int] = []
     condensed_indices: list[int] = []
+    violation_fixed: list[int] = []
     if capacities and mode == "full_context":
         counts = {"fits": 0, "stretch": 0, "suspect": 0}
         suspects: list[int] = []
@@ -1248,7 +1442,9 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
                                     DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
                                     temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
             for i, cand in zip(suspects, cands):
-                if cand.strip():
+                if cand.strip() and len(_translation_violations(
+                        text_chunks[i], cand, glossary)) <= len(_translation_violations(
+                            text_chunks[i], translated[i], glossary)):
                     translated[i] = cand.strip()
 
     final: list[str] = []
@@ -1262,15 +1458,20 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
         # and the review prompt names them so the reviewer can fix them directly.
         risky_here = [t for t in risky_terms if t.lower() in chunk.lower()] if risky_terms else []
         risky_by_chunk[i] = risky_here
+        # Deterministic hard errors (wrong pinned glossary rendering, lost or
+        # invented number): embedding similarity barely moves on one wrong
+        # number/term, so these block the fast path and are named in the
+        # review prompt instead of being trusted to the prompt alone.
+        draft_violations = _translation_violations(chunk, draft, glossary)
         # Fast path: a draft that already passes the semantic QA gate skips the review pass.
-        if not skip_qa and not risky_here:
+        if not skip_qa and not risky_here and not draft_violations:
             sem = _embedding_similarity(chunk, draft, device)
             if sem is not None and sem >= SEMANTIC_QA_THRESHOLD:
                 log(f"  [{i+1}/{len(text_chunks)}] passes QA (embedding {sem:.2f}): "
                     "skipping review", verbose)
-                draft, cnd = _maybe_condense(trans_model, trans_tok, chunk, draft, cap,
-                                             source_lang, target_lang, brief, device,
-                                             verbose, i, len(text_chunks))
+                draft, cnd = _safe_condense(trans_model, trans_tok, chunk, draft, cap,
+                                            source_lang, target_lang, brief, device,
+                                            verbose, i, len(text_chunks), glossary)
                 if cnd:
                     condensed_indices.append(i)
                 final.append(draft)
@@ -1280,13 +1481,21 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
         if risky_here:
             log(f"  [{i+1}/{len(text_chunks)}] mentions unverified term(s) "
                 f"{', '.join(risky_here)}: reviewing", verbose)
+        if draft_violations:
+            log(f"  [{i+1}/{len(text_chunks)}] violation(s) in draft: "
+                f"{'; '.join(draft_violations)}: reviewing", verbose)
         log(f"  [{i+1}/{len(text_chunks)}] reviewing translation ...", verbose)
         messages = _review_messages(chunk, draft, glossary, source_lang, target_lang, brief,
-                                    risky_terms=risky_here)
+                                    risky_terms=risky_here, pinned_violations=draft_violations)
         reviewed = _generate(trans_model, trans_tok, messages, device, DEFAULT_MAX_NEW_TOKENS_REVIEW)
 
-        # Use reviewed if non-empty, else fall back to draft
+        # Use reviewed if non-empty, else fall back to draft. With QA off
+        # nothing else would catch the review making a hard error worse.
         cand = reviewed if reviewed.strip() else draft
+        if skip_qa and set(_translation_violations(chunk, cand, glossary)) - set(draft_violations):
+            log(f"  [{i+1}/{len(text_chunks)}] review introduced new violation(s); "
+                "keeping draft", verbose)
+            cand = draft
 
         # QA gate: back-translate and verify (skippable with --no-qa)
         if skip_qa:
@@ -1298,11 +1507,19 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
             if not passed:
                 qa_failed.append(i)
 
-            cand, cnd = _maybe_condense(trans_model, trans_tok, chunk, cand, cap,
-                                        source_lang, target_lang, brief, device,
-                                        verbose, i, len(text_chunks))
+            cand, cnd = _safe_condense(trans_model, trans_tok, chunk, cand, cap,
+                                       source_lang, target_lang, brief, device,
+                                       verbose, i, len(text_chunks), glossary)
             if cnd:
                 condensed_indices.append(i)
+
+        # Last deterministic gate: one targeted fix if a number/pinned term
+        # still does not survive (QA scores meaning, not these facts).
+        cand, fixed = _fix_violations(trans_model, trans_tok, chunk, cand, source_lang,
+                                      target_lang, device, verbose, brief=brief,
+                                      glossary=glossary)
+        if fixed:
+            violation_fixed.append(i)
 
         final.append(cand)
         log(f"    -> {cand[:120]!r}", verbose)
@@ -1321,7 +1538,7 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
     return final, brief, {"terminology_flags": term_flags, "qa_failed_indices": qa_failed,
                           "condensed_indices": condensed_indices, "risky_terms": risky_terms,
                           "risky_by_chunk": risky_by_chunk, "embedding_qa": embedding_qa,
-                          "mode": mode}
+                          "mode": mode, "violation_fixed_indices": violation_fixed}
 
 def _retry_translation_messages(source_text: str, source_lang: str, target_lang: str,
                                  heard_text: str, brief: str = "") -> list[dict]:
