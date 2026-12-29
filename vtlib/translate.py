@@ -395,8 +395,10 @@ def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
 
     A unit longer than capacity x CONDENSE_OVERFLOW_FACTOR would have to be played
     back at more than that speed to fit its slot - a speed no time-stretch keeps
-    intelligible. A candidate is kept only if it fits the char budget
-    (capacity x CONDENSE_TARGET_FACTOR) and passes the relaxed meaning gate.
+    intelligible. A candidate is kept if it fits the char budget
+    (capacity x CONDENSE_TARGET_FACTOR) and passes the relaxed meaning gate; if
+    no attempt fits the budget, the shortest gate-passing candidate is kept
+    (it still lowers the placement speed). At most two attempts are made.
     Returns (text, condensed); on any failure the full line stays and
     placement ratchets exactly as before, so this is never worse than not trying.
     """
@@ -405,16 +407,16 @@ def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
     budget = max(20, int(cap * CONDENSE_TARGET_FACTOR))
     log(f"  [{idx+1}/{n}] {len(cand)} chars vs capacity {cap:.0f}: "
         f"extreme overflow - condensing to <= {budget} chars", verbose)
-    # Chain compressions: a small model rarely jumps from a 190-char line to
-    # a 30-char budget in one pass, but a gate-passing compression can be
-    # compressed again toward the budget. Greedy first, then sampled (a
-    # greedy retry reproduces the same line). Chaining stops at the first
-    # gate failure or non-progress. The shortest gate-passing candidate is
-    # kept as a last resort when it is materially shorter (<= 75% of the
-    # full line) - that still lowers the placement speed.
+    # Chain at most two compressions: a small model rarely jumps from a
+    # 190-char line to a 30-char budget in one pass, but a gate-passing
+    # compression can be compressed again toward the budget. Greedy first,
+    # then sampled (a greedy retry reproduces the same line). Chaining stops
+    # at the first gate failure or non-progress. If neither attempt fits the
+    # budget, the shortest gate-passing candidate is kept - any such
+    # candidate is shorter than the full line and lowers the placement speed.
     current = cand
     best: str | None = None
-    for attempt in range(3):
+    for attempt in range(2):
         kwargs = {} if attempt == 0 else {"temperature": QA_RETRY_TEMPERATURE,
                                           "top_p": QA_RETRY_TOP_P}
         msgs = _condense_messages(chunk, current, budget, source_lang, target_lang, brief)
@@ -445,9 +447,9 @@ def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
         if best is None or len(condensed) < len(best):
             best = condensed
         current = condensed
-    if best is not None and len(best) <= 0.75 * len(cand):
+    if best is not None:
         log(f"    condensed {len(cand)} -> {len(best)} chars (over budget, "
-            f"but materially shorter): keeping the compressed line", verbose)
+            f"but shorter and gate-passing): keeping the compressed line", verbose)
         return best, True
     log("    condensation produced no usable line: keeping the full line", verbose)
     return cand, False
@@ -1265,6 +1267,46 @@ def _full_context_messages(segments: list[str], tail: list[str], glossary: dict[
     ]
 
 
+def _window_repair_messages(translation_text: str, n_segments: int, target_lang: str) -> list[dict]:
+    """Re-format prompt for a window whose translation is good but unnumbered.
+
+    The model sometimes translates all segments into one unnumbered prose
+    block (or with a format the parser rejects). The repair pass must not
+    re-translate - it only re-emits the given text as numbered lines, one
+    segment per line. No sample lines: this model copies any example
+    verbatim instead of applying it.
+    """
+    return [
+        {"role": "system", "content":
+         f"You re-format {target_lang} translations. You are given a translation "
+         f"of {n_segments} segments in one block. Re-emit it exactly as numbered "
+         f"lines: one segment per line, each line starting with its segment number "
+         f"followed by a colon. Do not translate again, do not change, add, or "
+         f"remove any words, and do not output anything else."},
+        {"role": "user", "content":
+         f"---TRANSLATION TO RE-FORMAT---\n{translation_text}\n\n"
+         f"Re-emit the translation above as {n_segments} numbered lines, one segment per line."},
+    ]
+
+
+def _repair_window_numbering(trans_model, trans_tok, raw: str, n_segments: int,
+                             target_lang: str, device, verbose: bool) -> dict[int, str] | None:
+    """One greedy repair attempt for an unparseable window output.
+
+    Returns the parsed dict when the re-formatted output parses, else None
+    (the caller then salvages what it can and falls back per-chunk).
+    """
+    if not raw.strip():
+        return None
+    repaired = _generate(trans_model, trans_tok,
+                         _window_repair_messages(raw, n_segments, target_lang),
+                         device, FULL_CONTEXT_MAX_NEW_TOKENS)
+    parsed = _parse_numbered_translation(repaired, n_segments)
+    if parsed is not None:
+        log(f"    format-repair pass recovered all {n_segments} segment(s)", verbose)
+    return parsed
+
+
 def translate_full_context(trans_model, trans_tok, chunks: list[str], device, verbose,
                            source_lang: str, target_lang: str, brief: str = "",
                            glossary: dict[str, str] | None = None) -> list[str]:
@@ -1273,8 +1315,10 @@ def translate_full_context(trans_model, trans_tok, chunks: list[str], device, ve
     Each window is one numbered-segments generation (FULL_CONTEXT_MAX_NEW_TOKENS);
     its output is parsed with _parse_numbered_translation and each segment becomes
     one chunk translation. A window that fails to parse is retried once with
-    sampling; if it still fails, its chunks are translated individually so one bad
-    window cannot lose the whole transcript. Windows see the previous window's last
+    sampling, then re-formatted once (a repair pass re-emits the model's own
+    output as numbered lines without re-translating). If it still fails, its
+    chunks are translated individually so one bad window cannot lose the whole
+    transcript. Windows see the previous window's last
     FULL_CONTEXT_TAIL_UNITS translations for continuity.
     """
     glossary = glossary or {}
@@ -1304,6 +1348,10 @@ def translate_full_context(trans_model, trans_tok, chunks: list[str], device, ve
             if parsed is None:
                 log(f"    sampled retry also did not parse ({len(raw2)} chars); "
                     f"first 400 chars: {raw2[:400]!r}", verbose)
+                # The text may be a good translation in the wrong format;
+                # re-emit it numbered instead of discarding it.
+                parsed = _repair_window_numbering(trans_model, trans_tok, raw2,
+                                                  len(segments), target_lang, device, verbose)
         if parsed is not None:
             for j, text in parsed.items():
                 out[a + j - 1] = clean_translation(text) or text

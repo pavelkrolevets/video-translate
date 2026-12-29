@@ -483,14 +483,14 @@ def test_maybe_condense() -> None:
         check("lexical fallback rejects a failing candidate",
               not condensed and text == long)
 
-        # 8. Over-budget candidate rejected even when the meaning gate passes
-        # (a barely-shorter line is no better than the full line at placement).
+        # 8. Over-budget but gate-passing and shorter: accepted as the best
+        # available compression (chains are capped at two attempts).
         tr._generate = lambda *a, **k: "z" * (budget + 20)  # noqa: ARG005
         tr._embedding_similarity = lambda chunk, cand, device: 0.99  # noqa: ARG005
         text, condensed = tr._maybe_condense(None, None, "source", long, cap,
                                              "English", "Russian", "", "cpu", False, 3, 7)
-        check("over-budget candidate rejected despite passing gate",
-              not condensed and text == long, f"condensed={condensed}")
+        check("over-budget gate-passing candidate accepted",
+              condensed and text == "z" * (budget + 20), f"condensed={condensed}")
 
         # 9. Greedy attempt over budget, sampled retry within budget and passing.
         calls = []
@@ -505,15 +505,15 @@ def test_maybe_condense() -> None:
               condensed and text == "z" * budget and calls == [False, True],
               f"condensed={condensed} calls={calls}")
 
-        # 10. Chained compressions: each gate-passing pass shortens the line
-        # until it fits the budget.
+        # 10. Chained compressions are capped at two attempts: the shortest
+        # gate-passing candidate is kept even if it is still over budget.
         lengths = iter([budget + 30, budget + 10, budget])
         tr._generate = lambda *a, **k: "z" * next(lengths)  # noqa: ARG001,ARG005
         tr._embedding_similarity = lambda chunk, cand, device: 0.90  # noqa: ARG005
         text, condensed = tr._maybe_condense(None, None, "source", long, cap,
                                              "English", "Russian", "", "cpu", False, 3, 7)
-        check("chained compressions reach the budget",
-              condensed and text == "z" * budget, f"condensed={condensed}")
+        check("two-attempt chain keeps shortest gate-passing candidate",
+              condensed and text == "z" * (budget + 10), f"condensed={condensed}")
     finally:
         tr._generate, tr._embedding_similarity, tr._backtranslate, tr._text_similarity = real
 

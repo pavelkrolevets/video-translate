@@ -487,7 +487,8 @@ fi
 
 # --- Tempo-shift tests (model-free: the --max-tempo-shift CLI ceiling raised to 4.0
 # for very fast source speech, the placement stretch it unlocks past the old x1.30
-# cap, the --allow-extreme-tempo gating of the tail ratchet/catch-up caps, and the
+# cap, the default dropped-unit tail ratchet (--allow-extreme-tempo extends it to
+# truncation-only overflow and unclamps the catch-up cap), and the
 # widened classify_unit_fit band). No GPU.
 if [ -f "tests/test_tempo_shift.py" ]; then
   echo "Running tempo-shift tests..."

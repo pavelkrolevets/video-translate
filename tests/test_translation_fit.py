@@ -151,21 +151,30 @@ def test_window_salvage() -> None:
           out == ["alpha", "beta", "gamma"] and n == 1, f"{out!r} calls={n}")
 
     # Both attempts broken but complementary: salvage covers everything, so the
-    # old code's per-chunk fallback (3 extra calls) never runs.
-    out, n = _run_window(["1: alpha\n3: gamma", "2: beta"])
-    check("complementary broken attempts -> salvaged in 2 calls",
-          out == ["alpha", "beta", "gamma"] and n == 2, f"{out!r} calls={n}")
-
-    # One segment stays missing: one targeted window re-ask fills it.
-    out, n = _run_window(["1: alpha\n3: gamma", "1: ALPHA", "1: beta"])
-    check("targeted re-ask fills the gap in 3 calls",
+    # old code's per-chunk fallback (3 extra calls) never runs. The format-
+    # repair attempt (3rd call) also fails here, so salvage does the work.
+    out, n = _run_window(["1: alpha\n3: gamma", "2: beta", "2: beta"])
+    check("complementary broken attempts -> salvaged in 3 calls",
           out == ["alpha", "beta", "gamma"] and n == 3, f"{out!r} calls={n}")
+
+    # One segment stays missing: one targeted window re-ask fills it
+    # (the format-repair attempt, 3rd call, also fails here).
+    out, n = _run_window(["1: alpha\n3: gamma", "1: ALPHA", "1: ALPHA", "1: beta"])
+    check("targeted re-ask fills the gap in 4 calls",
+          out == ["alpha", "beta", "gamma"] and n == 4, f"{out!r} calls={n}")
 
     # The re-ask fails too: per-chunk fallback runs for the one missing segment
     # only (the salvaged segments are kept, not re-translated).
-    out, n = _run_window(["1: alpha\n3: gamma", "1: ALPHA", "1:", "BETA-per-chunk"])
+    out, n = _run_window(["1: alpha\n3: gamma", "1: ALPHA", "1: ALPHA", "1:", "BETA-per-chunk"])
     check("still-missing segment translated individually, others salvaged",
-          out == ["alpha", "BETA-per-chunk", "gamma"] and n == 4, f"{out!r} calls={n}")
+          out == ["alpha", "BETA-per-chunk", "gamma"] and n == 5, f"{out!r} calls={n}")
+
+    # Both generations return good prose without numbering: the format-repair
+    # pass re-emits it numbered and no per-chunk fallback runs.
+    out, n = _run_window(["alpha beta gamma", "alpha beta gamma",
+                          "1: alpha\n2: beta\n3: gamma"])
+    check("unnumbered prose recovered by the format-repair pass in 3 calls",
+          out == ["alpha", "beta", "gamma"] and n == 3, f"{out!r} calls={n}")
 
 
 def test_windows() -> None:

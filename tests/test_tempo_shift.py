@@ -168,13 +168,20 @@ def test_no_drop_ratchet() -> None:
           all(p["end"] - p["cut"] <= total + 0.05 for p in pl),
           f"last end={pl[-1]['end']:.2f}s, media={total}s")
 
-    # Without --allow-extreme-tempo the same geometry must never exceed the plain
-    # cap (push/truncate instead of crushing units up to x3.6).
-    _, _, pl_plain = place_dub_units(units, starts=starts, ends=ends, next_starts=next_starts,
-                                    total_duration=total, verbose=False, tempo_match=True)
-    check("default: no speed above 1 + TEMPO_MAX_SHIFT",
-          all(p["speed"] <= 1.0 + TEMPO_MAX_SHIFT + 1e-6 for p in pl_plain),
-          f"max speed={max(p['speed'] for p in pl_plain):.2f}")
+    # By default (no --allow-extreme-tempo) the dropped-unit ratchet still runs:
+    # the same geometry must keep every unit inside the media, bounded by the
+    # tail ceiling (but the catch-up cap stays clamped to the plain cap).
+    _, _, pl_default = place_dub_units(units, starts=starts, ends=ends, next_starts=next_starts,
+                                      total_duration=total, verbose=False, tempo_match=True)
+    dropped_default = [i for i, p in enumerate(pl_default) if p["end"] <= p["start"]]
+    check("default: no unit is dropped", not dropped_default, f"dropped={dropped_default}")
+    check("default: speeds stay within the tail ceiling",
+          all(p["speed"] <= PLACEMENT_TAIL_MAX_SPEEDUP + 1e-6 for p in pl_default),
+          f"max speed={max(p['speed'] for p in pl_default):.2f}")
+    check("default: drift stays bounded (< 2 s)",
+          max(p["drift"] for p in pl_default) < 2.0, f"max drift={max(p['drift'] for p in pl_default):.2f}s")
+    check("default: almost nothing is truncated at the end",
+          sum(p["cut"] for p in pl_default) < 0.5, f"cut={sum(p['cut'] for p in pl_default):.2f}s")
 
     # The same geometry with tempo matching off must not crash and must place
     # every unit that starts inside the media (natural speed, truncation allowed).
@@ -183,6 +190,27 @@ def test_no_drop_ratchet() -> None:
     check("tempo match off: units at natural speed",
           all(abs(p["speed"] - 1.0) < 1e-9 for p in pl_nat),
           f"speeds={[p['speed'] for p in pl_nat]}")
+
+
+def test_truncation_ratchet_opt_in() -> None:
+    print("place_dub_units truncation-only ratchet is opt-in:")
+    # A 10 s unit starting inside a 6 s media: at the plain x1.30 cap it is
+    # truncated (placed 7.69 s) but not dropped. By default it must stay at
+    # the plain cap; --allow-extreme-tempo ratchets it inside the media.
+    unit = [_sine(10.0)]
+    _, _, pl = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
+                              total_duration=6.0, verbose=False, tempo_match=True)
+    check("default: truncation-only stays at the plain cap",
+          abs(pl[0]["speed"] - (1.0 + TEMPO_MAX_SHIFT)) < 1e-6, f"speed={pl[0]['speed']:.3f}")
+    check("default: tail is truncated", pl[0]["cut"] > 0.5, f"cut={pl[0]['cut']:.2f}s")
+    _, _, pl_extreme = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
+                                      total_duration=6.0, verbose=False, tempo_match=True,
+                                      allow_extreme_tempo=True)
+    check("extreme: ratcheted inside the media", pl_extreme[0]["cut"] < 1e-6,
+          f"cut={pl_extreme[0]['cut']:.2f}s")
+    check("extreme: speed within the tail ceiling",
+          pl_extreme[0]["speed"] <= PLACEMENT_TAIL_MAX_SPEEDUP + 1e-6,
+          f"speed={pl_extreme[0]['speed']:.3f}")
 
 
 def test_catchup_after_push() -> None:
@@ -219,6 +247,7 @@ def main() -> int:
     test_cli_guard()
     test_placement_high_shift()
     test_no_drop_ratchet()
+    test_truncation_ratchet_opt_in()
     test_catchup_after_push()
     test_classify_widens_with_shift()
     print()

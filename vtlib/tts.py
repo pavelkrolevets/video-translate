@@ -9,7 +9,7 @@ from qwen_tts import Qwen3TTSModel
 from .config import (DEFAULT_TTS_SR, TTS_BATCH_SIZE, PHRASE_SPLIT_CHARS, NEUTRAL_INSTRUCT,
                      PHRASE_FADE_SECONDS, TTS_RATE_PROBE_TEXT)
 from .util import log
-from .text import _split_into_phrases, _split_by_comma
+from .text import _split_into_phrases, _split_by_comma, _chars_per_second
 
 
 def _tts_generate(tts_model, text: str, speaker: str, language: str,
@@ -173,19 +173,9 @@ def synthesize_units(tts_model, texts: list[str], speaker: str, language: str,
     return out
 
 
-def calibrate_chars_per_second(tts_model, speaker: str, language: str,
-                                verbose: bool = True,
-                                ref_audio: str | None = None,
-                                ref_text: str | None = None) -> float | None:
-    """Measure the speaker's actual spoken chars/sec on a fixed probe line.
-
-    Synthesizes config.TTS_RATE_PROBE_TEXT once and returns len(text)/duration of
-    the trimmed audio. Used by the (now default) rate calibration to replace the
-    static LANG_CHARS_PER_SECOND estimate when computing per-unit slot capacities,
-    so capacities reflect the voice that will actually speak the lines. In Clone
-    mode the probe is synthesized through the voice-clone path with the
-    reference audio/transcript.
-    """
+def _calibrate_probe(tts_model, speaker: str, language: str,
+                     ref_audio: str | None, ref_text: str | None) -> float | None:
+    """One probe synthesis of config.TTS_RATE_PROBE_TEXT; chars/sec or None."""
     text = TTS_RATE_PROBE_TEXT
     is_clone = str(speaker).strip().lower() == "clone"
     try:
@@ -194,18 +184,50 @@ def calibrate_chars_per_second(tts_model, speaker: str, language: str,
                                     True, None, ref_text=ref_text)
         else:
             wav, sr = _tts_generate(tts_model, text, speaker, language, None, False, NEUTRAL_INSTRUCT)
-    except Exception as e:  # noqa: BLE001
-        log(f"  WARNING: TTS rate calibration failed ({e}); using static rate estimate", verbose)
+    except Exception:  # noqa: BLE001
         return None
     if wav is None:
-        log("  WARNING: TTS rate calibration produced no audio; using static rate estimate", verbose)
         return None
     trimmed = trim_edges(np.asarray(wav, dtype=np.float32), sr)
     dur = len(trimmed) / sr if sr else 0.0
     if dur <= 0:
         return None
-    rate = len(text) / dur
-    log(f"  TTS rate calibration: {len(text)} chars in {dur:.2f}s -> {rate:.1f} chars/sec", verbose)
+    return len(text) / dur
+
+
+def calibrate_chars_per_second(tts_model, speaker: str, language: str,
+                                verbose: bool = True,
+                                ref_audio: str | None = None,
+                                ref_text: str | None = None) -> float | None:
+    """Measure the speaker's actual spoken chars/sec on a fixed probe line.
+
+    Synthesizes config.TTS_RATE_PROBE_TEXT twice and takes the faster rate:
+    TTS synthesis is sampled, so a single slow probe (7.3 chars/sec vs 16.8
+    on the same speaker) makes every slot capacity too tight and triggers
+    suspect re-translations and condensation storms. The result is also
+    clamped to 0.8x-1.25x the static LANG_CHARS_PER_SECOND estimate, so a
+    pathological probe cannot make capacities unusable either way. Used by
+    the (now default) rate calibration to replace the static estimate when
+    computing per-unit slot capacities, so capacities reflect the voice
+    that will actually speak the lines. In Clone mode the probe is
+    synthesized through the voice-clone path with the reference
+    audio/transcript.
+    """
+    rates = [r for r in (_calibrate_probe(tts_model, speaker, language, ref_audio, ref_text)
+                         for _ in range(2)) if r]
+    if not rates:
+        log("  WARNING: TTS rate calibration produced no usable probe; "
+            "using static rate estimate", verbose)
+        return None
+    rate, static = max(rates), _chars_per_second(language)
+    lo, hi = 0.8 * static, 1.25 * static
+    if not lo <= rate <= hi:
+        log(f"  TTS rate calibration: measured {rate:.1f} chars/sec, outside "
+            f"{lo:.1f}-{hi:.1f} (static estimate {static:.0f}); clamping", verbose)
+        rate = min(hi, max(lo, rate))
+    else:
+        log(f"  TTS rate calibration: {len(TTS_RATE_PROBE_TEXT)} chars -> "
+            f"{rate:.1f} chars/sec (probes: {', '.join(f'{r:.1f}' for r in rates)})", verbose)
     return rate
 
 def step_synthesize(tts_model, translated_chunks, speaker, language, verbose,

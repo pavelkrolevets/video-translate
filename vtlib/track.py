@@ -248,16 +248,18 @@ def place_dub_units(
     up. A unit shorter than its window is never slowed down (TEMPO_MAX_SLOWDOWN = 0):
     it plays at natural speed and the rest of the slot is silence - a pause.
 
-    With `allow_extreme_tempo` every unit is kept inside the media: when the plain
-    cap would push a unit past the end of the media or truncate its audio there, the
-    tempo cap is ratcheted up in 0.25 steps (to at most `tail_max_speedup`) until
-    every unit plays inside the media - on very fast sources, compressing the units
-    that overflow their slots is the lesser evil compared to silence and seconds of
-    drift. Without it (the default) the ratchet - and the catch-up cap - stay within
-    1 + max_tempo_shift, so units that cannot fit are pushed/truncated rather than
-    crushed past intelligibility. Only audio that still runs past the end of the
-    media at the effective ceiling is truncated (with a short fade-out); a unit
-    whose start still lands past the end is dropped, with a warning.
+    When the plain cap would push a unit past the end of the media (it would be
+    dropped - its words never reach the listener), the tempo cap is ratcheted up
+    in 0.25 steps (to at most `tail_max_speedup`) until no unit is dropped. This
+    dropped-unit ratchet is on by default: on very fast sources, compressing the
+    units that overflow their slots is the lesser evil compared to silence.
+    With `allow_extreme_tempo` the ratchet also runs when the plain cap would
+    only truncate a unit's tail at the end of the media, and the catch-up cap
+    (`hard_max_speedup`) is unclamped; without it, the catch-up cap stays within
+    1 + max_tempo_shift and tail-only overflow is truncated rather than crushed.
+    Only audio that still runs past the end of the media at the effective
+    ceiling is truncated (with a short fade-out); a unit whose start still lands
+    past the end is dropped, with a warning.
 
     Returns (track, sr, placements): one dict per unit with start/end on the
     timeline, applied speed, natural duration, drift, and seconds cut at the end.
@@ -278,18 +280,18 @@ def place_dub_units(
         wavs.append(wav)
     durs = [len(w) / sr for w in wavs]
 
-    # Pick the tempo cap: the plain cap first; ratchet it up in 0.25 steps only when
-    # that would lose content past the end of the media (a dropped unit or audio
-    # truncated at the end - see the docstring). Without allow_extreme_tempo the
-    # catch-up cap is also clamped to the plain cap, so nothing ever exceeds
-    # 1 + max_tempo_shift.
+    # Pick the tempo cap: the plain cap first; ratchet it up in 0.25 steps when
+    # that would drop a unit past the end of the media (default on, bounded by
+    # tail_max_speedup - see the docstring). Truncation-only overflow ratchets
+    # only with allow_extreme_tempo, and without it the catch-up cap is also
+    # clamped to the plain cap.
     effective_hard = hard_max_speedup if allow_extreme_tempo else min(hard_max_speedup, max_speedup)
     cap: float | None = max_speedup if tempo_match else None
     plan, dropped, truncated_s = _plan_placement(durs, starts, ends, next_starts, total_samples,
                                                  sr, gap, cap, effective_hard, max_drift, min_speed)
-    if (dropped or truncated_s > 0) and tempo_match:
-        tail_cap = max(max_speedup, tail_max_speedup) if allow_extreme_tempo else max_speedup
-        while (dropped or truncated_s > 0) and cap is not None and cap + 0.25 <= tail_cap + 1e-9:
+    if (dropped or (allow_extreme_tempo and truncated_s > 0)) and tempo_match:
+        tail_cap = max(max_speedup, tail_max_speedup)
+        while (dropped or (allow_extreme_tempo and truncated_s > 0)) and cap is not None and cap + 0.25 <= tail_cap + 1e-9:
             cap = min(cap + 0.25, tail_cap)
             plan, dropped, truncated_s = _plan_placement(
                 durs, starts, ends, next_starts, total_samples, sr, gap, cap,
