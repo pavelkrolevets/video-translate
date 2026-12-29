@@ -224,6 +224,27 @@ def test_truncation_ratchet_default() -> None:
           and pl_nat[0]["cut"] > 0.5, f"speed={pl_nat[0]['speed']:.3f} cut={pl_nat[0]['cut']:.2f}s")
 
 
+def test_placements_json_serializable() -> None:
+    print("place_dub_units placements stay JSON-serializable (np.float64 inputs):")
+    import json
+    units = [_sine(3.0), _sine(2.0)]
+    _, _, pl = place_dub_units(
+        units, starts=[np.float64(0.0), np.float64(2.0)],
+        ends=[np.float64(3.0), np.float64(4.0)],
+        next_starts=[np.float64(2.0), np.float64(10.0)],
+        total_duration=10.0, verbose=False, tempo_match=True)
+    try:
+        json.dumps(pl)
+        ok = True
+    except TypeError:
+        ok = False
+    check("placements dump to JSON", ok)
+    check("placement values are native Python scalars",
+          all(type(p[k]) in (int, float) for p in pl
+              for k in ("start", "end", "speed", "natural", "drift", "cut")),
+          f"{[(type(p[k]).__name__ for k in ('start', 'end', 'speed')) for p in pl]}")
+
+
 def test_strict_qa_gate() -> None:
     print("_strict_qa_failed:")
     args, code, err = parse(["input.mkv", "--strict-qa"])
@@ -271,6 +292,7 @@ def main() -> int:
     test_placement_high_shift()
     test_no_drop_ratchet()
     test_truncation_ratchet_default()
+    test_placements_json_serializable()
     test_strict_qa_gate()
     test_catchup_after_push()
     test_classify_widens_with_shift()

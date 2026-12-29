@@ -245,8 +245,8 @@ def place_dub_units(
         if a >= total_samples:
             log(f"    WARNING: unit {i + 1} starts after the end of the media; dropped", verbose)
             n_dropped += 1
-            placements.append({"start": start, "end": start, "speed": speed, "natural": natural,
-                               "drift": drift, "cut": placed})
+            placements.append({"start": float(start), "end": float(start), "speed": float(speed),
+                               "natural": float(natural), "drift": float(drift), "cut": float(placed)})
             continue
         b = min(total_samples, a + len(wav))
         seg = wav[: b - a].copy()
@@ -257,8 +257,8 @@ def place_dub_units(
             if fade > 0:
                 seg[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
         track[a:b] = seg
-        placements.append({"start": start, "end": start + placed, "speed": speed, "natural": natural,
-                           "drift": drift, "cut": cut})
+        placements.append({"start": float(start), "end": float(start + placed), "speed": float(speed),
+                           "natural": float(natural), "drift": float(drift), "cut": float(cut)})
         prev_end = start + placed
         if abs(speed - 1.0) > TEMPO_TOLERANCE or drift > 0.01:
             log(f"    unit {i + 1}: {natural:.2f}s -> {placed:.2f}s (x{speed:.2f})"

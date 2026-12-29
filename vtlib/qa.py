@@ -425,7 +425,10 @@ def step_track_qa(
             if not text.strip():
                 continue
             m = _qa_metrics(text, heard)
-            dropped = i < len(placements) and placements[i]["end"] <= placements[i]["start"]
+            # bool(): placement values can be np.float64, whose comparisons
+            # yield np.bool_ - not JSON-serializable in the quality sidecar.
+            dropped = bool(i < len(placements)
+                           and float(placements[i]["end"]) <= float(placements[i]["start"]))
             report["units"].append({"unit": i + 1, "wer": m["wer"], "cer": m["cer"],
                                     "similarity": m["similarity"], "passed": _qa_passes(m),
                                     "dropped": dropped, "heard": heard[:120]})
@@ -620,10 +623,10 @@ def step_verify_final_track(
             for (i, _), heard in zip(windows, heard_windows):
                 p = placements[i]
                 m = _qa_metrics(translated[i], heard)
-                report["units"].append({"unit": i + 1, "start": round(p["start"], 2),
-                                        "end": round(p["end"], 2), "wer": m["wer"],
+                report["units"].append({"unit": i + 1, "start": float(round(p["start"], 2)),
+                                        "end": float(round(p["end"], 2)), "wer": m["wer"],
                                         "cer": m["cer"], "similarity": m["similarity"],
-                                        "passed": _qa_passes(m), "heard": heard[:120]})
+                                        "passed": bool(_qa_passes(m)), "heard": heard[:120]})
     finally:
         if owned:
             del asr
