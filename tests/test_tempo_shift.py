@@ -192,25 +192,26 @@ def test_no_drop_ratchet() -> None:
           f"speeds={[p['speed'] for p in pl_nat]}")
 
 
-def test_truncation_ratchet_opt_in() -> None:
-    print("place_dub_units truncation-only ratchet is opt-in:")
+def test_truncation_ratchet_default() -> None:
+    print("place_dub_units truncation ratchet runs by default:")
     # A 10 s unit starting inside a 6 s media: at the plain x1.30 cap it is
-    # truncated (placed 7.69 s) but not dropped. By default it must stay at
-    # the plain cap; --allow-extreme-tempo ratchets it inside the media.
+    # truncated (placed 7.69 s) but not dropped. By default the cap is
+    # ratcheted up until the unit fits inside the media, bounded by the tail
+    # ceiling (the full-pipeline tail: no drops, only truncation, still
+    # drifted +6.39 s and cut 3.63 s at the plain cap).
     unit = [_sine(10.0)]
     _, _, pl = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
                               total_duration=6.0, verbose=False, tempo_match=True)
-    check("default: truncation-only stays at the plain cap",
-          abs(pl[0]["speed"] - (1.0 + TEMPO_MAX_SHIFT)) < 1e-6, f"speed={pl[0]['speed']:.3f}")
-    check("default: tail is truncated", pl[0]["cut"] > 0.5, f"cut={pl[0]['cut']:.2f}s")
+    check("default: ratcheted inside the media", pl[0]["cut"] < 1e-6,
+          f"cut={pl[0]['cut']:.2f}s")
+    check("default: speed within the tail ceiling",
+          pl[0]["speed"] <= PLACEMENT_TAIL_MAX_SPEEDUP + 1e-6,
+          f"speed={pl[0]['speed']:.3f}")
     _, _, pl_extreme = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
                                       total_duration=6.0, verbose=False, tempo_match=True,
                                       allow_extreme_tempo=True)
-    check("extreme: ratcheted inside the media", pl_extreme[0]["cut"] < 1e-6,
+    check("extreme: also ratcheted inside the media", pl_extreme[0]["cut"] < 1e-6,
           f"cut={pl_extreme[0]['cut']:.2f}s")
-    check("extreme: speed within the tail ceiling",
-          pl_extreme[0]["speed"] <= PLACEMENT_TAIL_MAX_SPEEDUP + 1e-6,
-          f"speed={pl_extreme[0]['speed']:.3f}")
 
 
 def test_catchup_after_push() -> None:
@@ -247,7 +248,7 @@ def main() -> int:
     test_cli_guard()
     test_placement_high_shift()
     test_no_drop_ratchet()
-    test_truncation_ratchet_opt_in()
+    test_truncation_ratchet_default()
     test_catchup_after_push()
     test_classify_widens_with_shift()
     print()

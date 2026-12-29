@@ -257,9 +257,9 @@ PLACEMENT_GAP = 0.08
 PLACEMENT_MAX_DRIFT = 0.6
 PLACEMENT_HARD_MAX_SPEEDUP = 1.45
 # No-drop ratchet ceiling: when the plain cap would push a unit past the end of the
-# media (it would be dropped - its words never reach the listener), the placement
-# cap is ratcheted up in 0.25 steps to this ceiling so every unit stays inside the
-# media (on by default; truncation-only overflow needs --allow-extreme-tempo).
+# media (it would be dropped, or its tail truncated - its words never reach the
+# listener), the placement cap is ratcheted up in 0.25 steps to this ceiling so
+# every unit stays inside the media (on by default).
 # The speech-rate benchmark's 500 wpm tier needs ~x3.6 to fit; above this a unit
 # is dropped with a warning instead of being crushed past intelligibility.
 PLACEMENT_TAIL_MAX_SPEEDUP = 3.6

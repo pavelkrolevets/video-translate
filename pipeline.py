@@ -350,12 +350,11 @@ def parse_args():
                         "slot capacities instead. Calibration is on by default and adds "
                         "one model load/synthesis cycle.")
     p.add_argument("--allow-extreme-tempo", action="store_true",
-                   help="Also ratchet placement tempo beyond the --max-tempo-shift "
-                        "cap (up to x3.6) when a unit would only be truncated at the "
-                        "end of the media, and unclamp the x1.45 drift catch-up cap. "
-                        "The dropped-unit ratchet (a unit pushed past the end) runs "
-                        "by default; without this flag tail-only overflow is "
-                        "truncated instead of being crushed past intelligibility.")
+                   help="Unclamp the x1.45 drift catch-up cap. The placement "
+                        "ratchet (up to x3.6, when a unit would be dropped or "
+                        "truncated at the end of the media) runs by default; "
+                        "without this flag mid-media drift recovery stays at "
+                        "the --max-tempo-shift cap.")
     p.add_argument("--no-duck", action="store_true",
                     help="Do not duck the original voice under the dub (by default the "
                          "separated original voice is scaled down while the dub plays, so the "
