@@ -505,7 +505,22 @@ def test_maybe_condense() -> None:
               condensed and text == "z" * budget and calls == [False, True],
               f"condensed={condensed} calls={calls}")
 
-        # 10. Chained compressions are capped at two attempts: the shortest
+        # 10. Second-attempt gate failure keeps the first gate-passing
+        # over-budget candidate instead of falling back to the full line.
+        tr._embedding_similarity = lambda chunk, cand, device: \
+            0.90 if len(cand) == budget + 20 else 0.30  # noqa: ARG005
+        calls = {"n": 0}
+        def _first_pass_then_fail(*a, **k):  # noqa: ARG001
+            calls["n"] += 1
+            return "z" * (budget + 20) if calls["n"] == 1 else "z" * (budget + 30)
+        tr._generate = _first_pass_then_fail
+        text, condensed = tr._maybe_condense(None, None, "source", long, cap,
+                                             "English", "Russian", "", "cpu", False, 3, 7)
+        check("second-attempt gate failure keeps first candidate",
+              condensed and text == "z" * (budget + 20),
+              f"condensed={condensed} len={len(text)}")
+
+        # 11. Chained compressions are capped at two attempts: the shortest
         # gate-passing candidate is kept even if it is still over budget.
         lengths = iter([budget + 30, budget + 10, budget])
         tr._generate = lambda *a, **k: "z" * next(lengths)  # noqa: ARG001,ARG005

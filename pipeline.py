@@ -561,8 +561,10 @@ def _record_diarize_elapsed(timer: _StageTimer, started_at: float | None) -> Non
 
 def _strict_qa_failed(args, final_verification) -> bool:
     """True when --strict-qa was given and the final-track gate did not pass."""
-    return bool(getattr(args, "strict_qa", False)) and bool(final_verification) \
-        and not final_verification.get("passed", False)
+    # Strict mode with no verification gate at all (e.g. --no-qa) is a
+    # failure, not a pass: the gate the user asked for never ran.
+    return bool(getattr(args, "strict_qa", False)) and (not final_verification
+        or not final_verification.get("passed", False))
 
 
 def run_update(args) -> int:

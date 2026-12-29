@@ -111,14 +111,13 @@ def _embedding_similarity(a: str, b: str, device: str = "cpu") -> float | None:
         emb = torch.nn.functional.normalize(emb, p=2, dim=1)
         return float(torch.dot(emb[0], emb[1]).item())
     except Exception as e:  # noqa: BLE001
+        # Any failure (OOM included) is not a low score: returning 0.0 would
+        # send every caller into back-translation/retry generation on top of
+        # the failure that caused it. Signal "unavailable" so callers fall
+        # back to the lexical check instead.
         if _is_oom(e):
-            # An OOM is not a low score: returning 0.0 would send every caller
-            # into back-translation/retry generation on top of the memory
-            # pressure that caused it. Signal "unavailable" so callers fall
-            # back to the lexical check instead.
             _clear_device_cache()
-            return None
-        return 0.0
+        return None
 
 def _model_inputs(inputs):
     """Keep only the inputs the model forward/generate accepts.
@@ -1514,10 +1513,19 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
                                     DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
                                     temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
             for i, cand in zip(suspects, cands):
-                if cand.strip() and len(_translation_violations(
-                        text_chunks[i], cand, glossary)) <= len(_translation_violations(
-                            text_chunks[i], translated[i], glossary)):
+                if not cand.strip():
+                    continue
+                cand_v = _translation_violations(text_chunks[i], cand, glossary)
+                orig_v = _translation_violations(text_chunks[i], translated[i], glossary)
+                if len(cand_v) < len(orig_v):
                     translated[i] = cand.strip()
+                elif len(cand_v) == len(orig_v):
+                    # Equal hard errors: accept only a semantically
+                    # non-inferior re-roll (when an embedder is available).
+                    sem_c = _embedding_similarity(text_chunks[i], cand, device)
+                    sem_o = _embedding_similarity(text_chunks[i], translated[i], device)
+                    if sem_c is None or sem_o is None or sem_c >= sem_o - 1e-9:
+                        translated[i] = cand.strip()
 
     final: list[str] = []
     risky_by_chunk: list[list[str]] = [[] for _ in text_chunks]
@@ -1546,6 +1554,13 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
                                             verbose, i, len(text_chunks), glossary)
                 if cnd:
                     condensed_indices.append(i)
+                # Same last deterministic gate as the review path: a surviving
+                # number/pinned-term error in a condensed line still gets one fix.
+                draft, fixed = _fix_violations(trans_model, trans_tok, chunk, draft,
+                                               source_lang, target_lang, device, verbose,
+                                               brief=brief, glossary=glossary)
+                if fixed:
+                    violation_fixed.append(i)
                 final.append(draft)
                 log(f"    -> {draft[:120]!r}", verbose)
                 continue

@@ -2,9 +2,9 @@
 
 Main entry points:
     from vtlib import (
-        step_transcribe, step_translate, step_synthesize,
+        step_transcribe, step_translate,
         step_speech_qa, step_track_qa,
-        build_full_track, blend_original_track,
+        place_dub_units, mix_dub_over_original,
         step_extract_audio, step_write_audio, step_write_timestamps,
         step_write_translated, step_write_subtitles, step_mux,
         probe_duration, probe_audio_stream_count,
@@ -31,11 +31,10 @@ from .diarize import (step_diarize, segments_to_speaker_map, assign_speaker_to_t
 from .translate import (step_translate, translate_full_context, classify_unit_fit,
                         _parse_numbered_translation, _generate, _backtranslate,
                         _retry_translation, _qa_gate, _load_translation_model, check_terminology)
-from .tts import step_synthesize, _tts_generate, _synthesize_text, _load_tts_model, synthesize_units, trim_edges, calibrate_chars_per_second
+from .tts import _tts_generate, _synthesize_text, _load_tts_model, synthesize_units, trim_edges, calibrate_chars_per_second
 from .asr import (step_transcribe, normalize_source_language, _transcribe_audio,
                   _word_timings_from_asr, _load_asr_model)
-from .track import (build_full_track, _assemble_track, blend_original_track, _stretch_wav,
-                    mix_dub_over_original, place_dub_units)
+from .track import (_stretch_wav, mix_dub_over_original, place_dub_units)
 from .output import (step_write_timestamps, step_write_translated, step_write_subtitles,
                      step_write_unit_subtitles)
 from .units import (Word, DubUnit, restore_punctuation, repair_word_timings, build_dub_units,
@@ -86,7 +85,7 @@ __all__ = [
     "_qa_gate", "_load_translation_model", "check_terminology",
     
     # TTS synthesis
-    "step_synthesize", "_tts_generate", "_synthesize_text", "_load_tts_model", "synthesize_units", "trim_edges",
+    "_tts_generate", "_synthesize_text", "_load_tts_model", "synthesize_units", "trim_edges",
     "calibrate_chars_per_second",
     
     # ASR transcription
@@ -94,7 +93,7 @@ __all__ = [
     "_word_timings_from_asr", "_load_asr_model",
     
     # Track assembly
-    "build_full_track", "blend_original_track", "_assemble_track", "_stretch_wav",
+    "_stretch_wav",
     "mix_dub_over_original", "place_dub_units",
     
     # Output sidecars

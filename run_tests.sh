@@ -497,6 +497,15 @@ if [ -f "tests/test_tempo_shift.py" ]; then
   echo
 fi
 
+# --- TTS-calibration tests (model-free: two-probe max and the 0.8x-1.25x clamp
+# on the static chars/sec estimate in calibrate_chars_per_second). No GPU.
+if [ -f "tests/test_tts_calibration.py" ]; then
+  echo "Running TTS-calibration tests..."
+  stage_begin "TTS-calibration tests"
+  if "$PY" tests/test_tts_calibration.py; then stage_end 0; else stage_end 1; fi
+  echo
+fi
+
 # --- GPU-embedding tests (model-free: the QA embedding model prefers the run's GPU
 # device and falls back to CPU only if it cannot load there; from_pretrained is mocked). No GPU.
 if [ -f "tests/test_gpu_embedding.py" ]; then

@@ -15,7 +15,7 @@ from .config import (SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY, DEFAULT_M
                      FINAL_TRACK_MIN_SIMILARITY, SPEECH_QA_MAX_WER, SPEECH_QA_MAX_CER)
 from .util import log
 from .translate import (_load_translation_model, _generate_batch,
-                        _retry_translation_messages)
+                        _retry_translation_messages, _translation_violations)
 from .tts import _load_tts_model, synthesize_units
 from .asr import _load_asr_model, _transcribe_audio, _transcribe_batch, _fix_chunk_glue
 from .text import _text_similarity, _qa_metrics
@@ -137,18 +137,20 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                 cur_audio[i] = res
                 if res is not None:
                     cur_phrases[i] = p
+            fast_tried: set[int] = set()
             if can_fast:
                 refast = [i for i in todo
                           if cur_audio[i] is not None and not cur_fast[i] and need(i) > comfort]
                 if refast:
+                    fast_tried = set(refast)
                     log(f"  {len(refast)} unit(s) need more than x{comfort:.2f} to fit: "
                         "re-synthesizing at a fast pace ...", verbose)
                     ph2: list = [None] * len(refast)
                     results = synthesize_units(tts_model, [cur_text[i] for i in refast], speaker,
-                                               target_lang, ref_audio, instructs=[fast_instruct] * len(refast),
-                                               phrase_level=phrase_level, verbose=verbose,
-                                               speakers=[unit_speakers[i] for i in refast] if unit_speakers else None,
-                                               phrase_timings=ph2, ref_text=ref_text)
+                                                target_lang, ref_audio, instructs=[fast_instruct] * len(refast),
+                                                phrase_level=phrase_level, verbose=verbose,
+                                                speakers=[unit_speakers[i] for i in refast] if unit_speakers else None,
+                                                phrase_timings=ph2, ref_text=ref_text)
                     for i, res, p in zip(refast, results, ph2):
                         if res is not None and len(res[0]) / res[1] < dur(i):
                             cur_audio[i] = res
@@ -158,16 +160,19 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                 # TTS durations vary by up to ~20% between samples of the same text, so a
                 # unit that is still too long gets one more rendition; the shorter one is
                 # kept and any residual overflow is left to placement tempo/push.
+                # A unit already tried at fast pace keeps the fast instruction here
+                # (retrying with the neutral one would just reproduce the slow line).
                 again = [i for i in todo if cur_audio[i] is not None and need(i) > max_speedup]
                 if again:
                     log(f"  {len(again)} unit(s) still too long: trying another rendition ...", verbose)
                     ph3: list = [None] * len(again)
                     results = synthesize_units(tts_model, [cur_text[i] for i in again], speaker, target_lang,
-                                               ref_audio,
-                                               instructs=[_instruct_for(i, cur_fast[i]) for i in again],
-                                               phrase_level=phrase_level, verbose=verbose,
-                                               speakers=[unit_speakers[i] for i in again] if unit_speakers else None,
-                                               phrase_timings=ph3, ref_text=ref_text)
+                                                ref_audio,
+                                                instructs=[fast_instruct if i in fast_tried
+                                                           else _instruct_for(i, cur_fast[i]) for i in again],
+                                                phrase_level=phrase_level, verbose=verbose,
+                                                speakers=[unit_speakers[i] for i in again] if unit_speakers else None,
+                                                phrase_timings=ph3, ref_text=ref_text)
                     for i, res, p in zip(again, results, ph3):
                         if res is not None and len(res[0]) / res[1] < dur(i):
                             cur_audio[i] = res
@@ -209,8 +214,11 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                         metrics[i] = _qa_metrics(cur_text[i], heard[i])
 
         # 3) Score: heard correctly (WER/CER ceilings)? fits its slot? Keep best.
+        # Units with no audio are synthesis failures, not passes: they are
+        # re-queued for another rendition below instead of being dropped.
         misheard: list[int] = []
         too_long: list[int] = []
+        synth_failed = [i for i in todo if cur_audio[i] is None]
         for i in todo:
             if cur_audio[i] is None:
                 continue
@@ -235,14 +243,20 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                 f" ({sum(cur_fast[i] for i in todo)} at fast pace) - placement will speed up"
                 " / push, the text is kept as translated", verbose)
 
-        if not misheard:
+        if not misheard and not synth_failed:
             log("Speech QA: all pending units verified" if not too_long else
                 "Speech QA: nothing left to fix in the text", verbose)
             break
         if attempt >= rounds:
-            log(f"Speech QA: {len(misheard)} misheard and {len(too_long)} too-long unit(s) left after "
-                f"{rounds} rounds — keeping their best version", verbose)
+            log(f"Speech QA: {len(misheard)} misheard, {len(synth_failed)} synthesis-failed and "
+                f"{len(too_long)} too-long unit(s) left after {rounds} rounds — keeping best versions", verbose)
             break
+        if not misheard:
+            # Synthesis failures keep their text; only the audio is missing.
+            log(f"Speech QA round {attempt}: {len(synth_failed)} unit(s) produced no audio — "
+                "re-synthesizing ...", verbose)
+            todo = synth_failed
+            continue
 
         # 4) Re-translate misheard units (meaning-focused; the translator is never
         #    asked to shorten - placement tempo/push and pauses handle length).
@@ -262,7 +276,12 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
             for i, new in zip(misheard, news):
                 new = (new or "").strip()
                 current = cur_text[i]
-                usable = bool(new) and new != current.strip()
+                # A re-translation that invents/drops a number is no better
+                # than the misheard line - keep the previous text.
+                new_violations = set(_translation_violations(source_chunks[i], new)) \
+                    if new else set()
+                usable = bool(new) and new != current.strip() and not (
+                    new_violations - set(_translation_violations(source_chunks[i], current)))
                 if usable:
                     log(f"  [chunk {i+1}/{n}] re-translated (misheard): "
                         f"{current[:60]!r} -> {new[:60]!r}", verbose)
@@ -271,6 +290,8 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                     todo.append(i)
                 else:
                     log(f"  WARNING: no usable new text for chunk {i+1}, keeping previous", verbose)
+            # Synthesis-failed units keep their text but still need audio.
+            todo.extend(synth_failed)
         finally:
             del trans_model, trans_tok
             _release()
@@ -294,6 +315,10 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                        "wer": None, "cer": None, "similarity": None,
                        "verified": False, "phrases": cur_phrases[i]}
     kept_idx = [i for i in range(n) if cur_audio[i] is not None]
+    dropped = [i for i in range(n) if cur_audio[i] is None and cur_text[i].strip()]
+    if dropped:
+        log(f"  WARNING: {len(dropped)} unit(s) produced no audio in {rounds} round(s) and "
+            f"were dropped from the dub: {[i + 1 for i in dropped]}", verbose)
     log(f"Speech QA: {passed}/{n} unit(s) {'verified' if verify else 'synthesized'}"
         f"{' and fitting' if slots else ''}, {len(kept_idx) - passed} kept as best effort", verbose)
     return ([cur_text[i] for i in kept_idx], [cur_audio[i] for i in kept_idx], kept_idx,
@@ -400,9 +425,10 @@ def step_track_qa(
             if not text.strip():
                 continue
             m = _qa_metrics(text, heard)
+            dropped = i < len(placements) and placements[i]["end"] <= placements[i]["start"]
             report["units"].append({"unit": i + 1, "wer": m["wer"], "cer": m["cer"],
                                     "similarity": m["similarity"], "passed": _qa_passes(m),
-                                    "heard": heard[:120]})
+                                    "dropped": dropped, "heard": heard[:120]})
             log(f"  [chunk {i+1}/{n}] round-trip WER={m['wer']:.2%} CER={m['cer']:.2%} "
                 f"similarity={m['similarity']:.2f}", verbose)
             if not _qa_passes(m):
@@ -437,6 +463,11 @@ def step_track_qa(
                 if retry and retry != translated[i].strip() and len(retry) > 1.1 * len(translated[i]):
                     log(f"  [chunk {i+1}/{n}] re-translation is longer than the fitted line "
                         f"({len(retry)} > {len(translated[i])} chars), keeping previous", verbose)
+                elif retry and retry != translated[i].strip() and (
+                        set(_translation_violations(source_chunks[i], retry))
+                        - set(_translation_violations(source_chunks[i], translated[i]))):
+                    log(f"  [chunk {i+1}/{n}] re-translation introduces a number error, "
+                        "keeping previous", verbose)
                 elif retry and retry != translated[i].strip():
                     retry_text[i] = retry
                 else:

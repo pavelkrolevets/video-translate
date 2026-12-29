@@ -212,6 +212,28 @@ def test_truncation_ratchet_default() -> None:
                                       allow_extreme_tempo=True)
     check("extreme: also ratcheted inside the media", pl_extreme[0]["cut"] < 1e-6,
           f"cut={pl_extreme[0]['cut']:.2f}s")
+    # Exact ratchet step: need x1.689, so 1.30 -> 1.55 still truncates and
+    # the 1.80 cap fits, with the applied speed equal to the exact need.
+    check("default: ratchet stops at the first fitting 0.25 step",
+          abs(pl[0]["speed"] - 10.0 / (6.0 - PLACEMENT_GAP)) < 1e-9,
+          f"speed={pl[0]['speed']:.4f}")
+    # Without tempo matching there is no ratchet at all.
+    _, _, pl_nat = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
+                                  total_duration=6.0, verbose=False, tempo_match=False)
+    check("tempo match off: no ratchet", abs(pl_nat[0]["speed"] - 1.0) < 1e-9
+          and pl_nat[0]["cut"] > 0.5, f"speed={pl_nat[0]['speed']:.3f} cut={pl_nat[0]['cut']:.2f}s")
+
+
+def test_strict_qa_gate() -> None:
+    print("_strict_qa_failed:")
+    args, code, err = parse(["input.mkv", "--strict-qa"])
+    check("strict parses", code == 0 and args is not None and args.strict_qa, err.strip()[:120])
+    check("strict + no verification gate -> failed", pipeline._strict_qa_failed(args, None))
+    check("strict + passed gate -> ok", not pipeline._strict_qa_failed(args, {"passed": True}))
+    check("strict + failed gate -> failed", pipeline._strict_qa_failed(args, {"passed": False}))
+    args, code, _ = parse(["input.mkv"])
+    check("non-strict + no verification gate -> ok",
+          code == 0 and args is not None and not pipeline._strict_qa_failed(args, None))
 
 
 def test_catchup_after_push() -> None:
@@ -249,6 +271,7 @@ def main() -> int:
     test_placement_high_shift()
     test_no_drop_ratchet()
     test_truncation_ratchet_default()
+    test_strict_qa_gate()
     test_catchup_after_push()
     test_classify_widens_with_shift()
     print()

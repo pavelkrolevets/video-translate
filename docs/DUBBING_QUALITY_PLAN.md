@@ -1,6 +1,10 @@
 # Dubbing quality improvement plan
 
-Status: research/plan only — no code changed yet. Audit date: 2026-12-27.
+Status: historical plan — most items implemented through 2026-12-29 (see git log);
+items 8 and 10 superseded: calibration is default-on with a two-probe max clamped
+to 0.8–1.25× the static rate, and the ×3.6 tail ratchet runs by default on
+dropped/truncated units (`--allow-extreme-tempo` only unclamps the ×1.45 catch-up
+cap). Audit date: 2026-12-27.
 Scope: `pipeline.py`, `vtlib/*`, `tests/test_dubbing_quality.py`, `tests/eval_speech_rate.py`, `tests/test_full_pipeline.py`.
 
 ## 1. What "quality" means here
@@ -57,7 +61,7 @@ A dub is good only if all five hold simultaneously; optimizing one in isolation
 9. Evaluate (A/B on the ramp fixture + one real file) whether a fast-pace instruction for Clone via a fast reference prompt is viable; if not, keep Clone on the strict tempo path and document it.
 
 ### Phase 2 — Timing without destroying intelligibility
-10. Cap the normal tempo ceiling at ×1.30 (`TEMPO_MAX_SHIFT`); make the ×3.6 tail ratchet and ×1.45 hard catch-up opt-in (`--allow-extreme-tempo`) and always report speed/drift percentiles in the quality JSON.
+10. Cap the normal tempo ceiling at ×1.30 (`TEMPO_MAX_SHIFT`); the ×3.6 tail ratchet runs by default when a unit would be dropped or truncated at the end of the media, the ×1.45 hard catch-up is opt-in (`--allow-extreme-tempo`), and speed/drift percentiles are reported in the quality JSON. (Superseded as written — see status note above.)
 11. Stretch failure must re-plan placement (push later units) instead of returning unstretched audio.
 12. ASR coverage check: report aligned-word coverage and flag units built from repaired zero-length timings in the timestamps sidecar.
 13. Demucs gate: subprocess timeout + basic stem checks (vocal energy vs input, background presence); record `separated: false` prominently in the quality sidecar on fallback; evaluate `htdemucs` vs `mdx_extra` on the fixture before changing defaults.
