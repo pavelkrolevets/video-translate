@@ -98,19 +98,23 @@ FULL_CONTEXT_TAIL_UNITS = 2         # previous window's last translated units pa
 
 # Slot alignment: a translated unit longer than its slot's tempo-match ceiling
 # (capacity x (1 + max_tempo_shift)) by more than this extra factor is suspected of
-# window bleed and re-translated on its own (meaning-focused, no length pressure).
+# window bleed and re-translated on its own with a soft length target.
 ALIGN_OVER_MARGIN = 1.15
+# Suspect re-rolls aim for at most capacity x this factor: a re-roll that is
+# not shorter than the original is not worth the extra generation.
+SUSPECT_LENGTH_FACTOR = 1.3
 
-# Condensation - the one place length becomes a translation constraint, for extreme
-# overflow only. A unit longer than capacity x CONDENSE_OVERFLOW_FACTOR would have to
-# be played back at more than that speed to fit its slot, which no time-stretch keeps
-# intelligible; it gets one compressed re-translation targeting capacity x
-# CONDENSE_TARGET_FACTOR chars, kept only if it survives the relaxed meaning gate
-# (condensation drops modifiers by design, so the normal QA floor is too strict).
-# If the compressed candidate fails the gate, the original stays and placement
-# ratchets as before - never worse than the no-condensation path.
-CONDENSE_OVERFLOW_FACTOR = 2.0
-CONDENSE_TARGET_FACTOR = 1.5
+# Condensation - the place length becomes a translation constraint, for
+# overflow only. A unit longer than capacity x CONDENSE_OVERFLOW_FACTOR would
+# have to be played back at more than that speed to fit its slot, which no
+# time-stretch keeps intelligible; it gets one compressed re-translation
+# targeting capacity x CONDENSE_TARGET_FACTOR chars, kept only if it survives
+# the relaxed meaning gate (condensation drops modifiers by design, so the
+# normal QA floor is too strict). If the compressed candidate fails the gate,
+# the original stays and placement ratchets as before - never worse than the
+# no-condensation path.
+CONDENSE_OVERFLOW_FACTOR = 1.5
+CONDENSE_TARGET_FACTOR = 1.25
 CONDENSE_SEMANTIC_FLOOR = 0.65   # relaxed embedding floor for a condensed candidate
 CONDENSE_LEXICAL_FLOOR = 0.55    # relaxed back-translation floor when no embedder
 

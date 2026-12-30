@@ -32,10 +32,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from vtlib.translate import (_parse_numbered_translation, _scan_numbered_translation,
-                             _split_full_context_windows, classify_unit_fit)
+                             _split_full_context_windows, _translation_messages,
+                             classify_unit_fit)
 from vtlib.track import place_dub_units
 from vtlib.config import (FULL_CONTEXT_WINDOW_CHARS, ALIGN_OVER_MARGIN, TEMPO_MAX_SHIFT,
-                          PLACEMENT_GAP)
+                          PLACEMENT_GAP, SUSPECT_LENGTH_FACTOR)
 
 FAILURES: list[str] = []
 
@@ -213,6 +214,20 @@ def _sine(seconds: float, sr: int = 24000) -> tuple[np.ndarray, int]:
     return (0.2 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), sr
 
 
+def test_length_target_prompt() -> None:
+    print("_translation_messages length target (suspect re-rolls):")
+    plain = _translation_messages("Hello world", [], {}, "English", "Russian")
+    check("no length rule without a target",
+          "at most" not in plain[0]["content"] and "at most" not in plain[1]["content"])
+    targeted = _translation_messages("Hello world", [], {}, "English", "Russian",
+                                     length_target=42)
+    check("system prompt carries the character budget",
+          "at most 42 characters" in targeted[0]["content"])
+    check("user prompt carries the character budget",
+          "Aim for at most 42 characters." in targeted[1]["content"])
+    check("suspect target factor is 1.3x capacity", SUSPECT_LENGTH_FACTOR == 1.3)
+
+
 def test_placement() -> None:
     print("place_dub_units:")
     short = _sine(2.0)
@@ -262,6 +277,7 @@ def main() -> int:
     test_window_salvage()
     test_windows()
     test_classify()
+    test_length_target_prompt()
     test_placement()
     print()
     if FAILURES:

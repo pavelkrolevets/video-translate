@@ -822,8 +822,13 @@ def build_context_brief(trans_model, trans_tok, source_text: str, source_lang: s
 
 def _translation_messages(chunk: str, prev_chunks: list[str], glossary: dict[str, str],
                           source_lang: str, target_lang: str,
-                          brief: str = "") -> list[dict]:
-    """Build translation messages with context brief, glossary, and sliding-window context."""
+                          brief: str = "", length_target: int | None = None) -> list[dict]:
+    """Build translation messages with context brief, glossary, and sliding-window context.
+
+    `length_target` (suspect re-rolls only) adds a soft character budget: the
+    model is asked to drop modifiers rather than meaning so the line can play
+    at a tempo a time-stretch keeps intelligible.
+    """
     system = (
         f"You are a professional dubbing translator. Translate the user's {source_lang} text "
         f"into natural, fluent, spoken {target_lang}."
@@ -845,6 +850,9 @@ def _translation_messages(chunk: str, prev_chunks: list[str], glossary: dict[str
         "- Write it as natural spoken dialogue, not written prose"
     )
     rules += "\n- Do not repeat lines or add comments, explanations, or preamble"
+    if length_target is not None:
+        rules += (f"\n- Keep the translation at most {length_target} characters: "
+                  "drop modifiers, never meaning, and keep every number and pinned term")
     system += rules
 
     context_text = "\n".join(prev_chunks) if prev_chunks else "(no previous context)"
@@ -857,6 +865,7 @@ def _translation_messages(chunk: str, prev_chunks: list[str], glossary: dict[str
         f"---PREVIOUS CONTEXT (for reference, do not re-translate):\n"
         f"{context_text}\n\n"
         f"Translate ONLY the source text above into {target_lang}."
+        + (f" Aim for at most {length_target} characters." if length_target is not None else "")
     )
     return [
         {"role": "system", "content": system},
@@ -1505,15 +1514,24 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
         if suspects:
             # Independent re-rolls (each with its own sliding-window context):
             # one batched sampled generate instead of one call per chunk.
+            # Each re-roll carries a soft length target (capacity x
+            # SUSPECT_LENGTH_FACTOR): suspect units are over-long by
+            # definition, so a re-roll that is not shorter than the original
+            # cannot help - stretching it at placement would be no better.
+            def _suspect_target(i: int) -> int:
+                cap = capacities[i] if i < len(capacities) else 0.0
+                return max(20, int(cap * SUSPECT_LENGTH_FACTOR))
+
             msgs = [_translation_messages(text_chunks[i],
                                           text_chunks[max(0, i - CONTEXT_WINDOW_CHUNKS):i],
-                                          glossary, source_lang, target_lang, brief)
+                                          glossary, source_lang, target_lang, brief,
+                                          length_target=_suspect_target(i))
                     for i in suspects]
             cands = _generate_batch(trans_model, trans_tok, msgs, device,
                                     DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
                                     temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
             for i, cand in zip(suspects, cands):
-                if not cand.strip():
+                if not cand.strip() or len(cand.strip()) >= len(translated[i].strip()):
                     continue
                 cand_v = _translation_violations(text_chunks[i], cand, glossary)
                 orig_v = _translation_violations(text_chunks[i], translated[i], glossary)

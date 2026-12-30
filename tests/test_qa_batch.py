@@ -443,6 +443,15 @@ def test_maybe_condense() -> None:
         check("unit at exactly cap x OVERFLOW_FACTOR is not condensed",
               text == at and not condensed)
 
+        # 2b. Just above the (lowered) trigger: condensation fires.
+        over = "x" * int(cap * (of + 0.1))
+        tr._generate = lambda *a, **k: "z" * budget  # noqa: ARG005
+        tr._embedding_similarity = lambda chunk, cand, device: 0.90  # noqa: ARG005
+        text, condensed = tr._maybe_condense(None, None, "source", over, cap,
+                                             "English", "Russian", "", "cpu", False, 0, 1)
+        check("unit just above cap x OVERFLOW_FACTOR is condensed",
+              condensed and text == "z" * budget, f"condensed={condensed}")
+
         # 3. Extreme overflow, condensation passes the semantic gate -> compressed line kept.
         long = "y" * int(cap * (of + 0.5))
         tr._generate = lambda *a, **k: "z" * budget  # stub compressed reply within budget
@@ -522,7 +531,7 @@ def test_maybe_condense() -> None:
 
         # 11. Chained compressions are capped at two attempts: the shortest
         # gate-passing candidate is kept even if it is still over budget.
-        lengths = iter([budget + 30, budget + 10, budget])
+        lengths = iter([budget + 20, budget + 10, budget])
         tr._generate = lambda *a, **k: "z" * next(lengths)  # noqa: ARG001,ARG005
         tr._embedding_similarity = lambda chunk, cand, device: 0.90  # noqa: ARG005
         text, condensed = tr._maybe_condense(None, None, "source", long, cap,
