@@ -28,16 +28,14 @@ Acceptance: `.venv/bin/python tests/test_translate_model_resolve.py` passes;
 Root cause of tier 5–6 collapse: suspect re-rolls are meaning-focused and
 never shorten; condensation only fires above 2.0× capacity.
 
-Tasks:
-1. Suspect re-roll prompt (`vtlib/translate.py`, suspect block): add a soft
-   length target (≤ capacity × 1.3 chars). Acceptance gate already requires
-   strictly fewer violations, or equal violations with embedding
-   non-inferiority — extend the gate to require strictly shorter than the
-   original when the original exceeds capacity × 1.3.
-2. Condensation trigger/target (`vtlib/config.py`): lower
+Tasks (done in `2607510`):
+1. [x] Suspect re-roll prompt (`vtlib/translate.py`, suspect block): soft
+   length target (≤ capacity × `SUSPECT_LENGTH_FACTOR` = 1.3 chars) via
+   `_translation_messages(..., length_target=...)`. Acceptance now requires
+   strictly shorter than the original in both branches.
+2. [x] Condensation trigger/target (`vtlib/config.py`): lowered
    `CONDENSE_OVERFLOW_FACTOR` 2.0 → 1.5 and `CONDENSE_TARGET_FACTOR` 1.5 →
-   1.25. Keep the relaxed meaning gates and the `_safe_condense` violation
-   guard.
+   1.25. Relaxed meaning gates and `_safe_condense` violation guard kept.
 
 Tests:
 - `tests/test_translation_fit.py`: scripted `_generate_batch` — suspect
