@@ -2,7 +2,7 @@
 """Voice-translate an MKV video.
 
 Pipeline: extract audio -> transcribe (Qwen3-ASR + forced aligner for word-level
-timestamps) -> translate (Hy-MT3-1.8B) -> synthesize translated speech (Qwen3-TTS
+timestamps) -> translate (Hy-MT3-7B) -> synthesize translated speech (Qwen3-TTS
 CustomVoice) -> verify the synthesized audio with an ASR round-trip (re-translate
 with feedback for chunks that don't match) -> place each chunk at its source segment
 timing and mix it over the original soundtrack (dub loudness-matched to the original
@@ -314,7 +314,7 @@ def parse_args():
                         f"(clamped to {LOUDNORM_TARGET_RANGE[0]:.0f}..{LOUDNORM_TARGET_RANGE[1]:.0f} LUFS)")
     p.add_argument("--translate-model", type=str, default=None,
                     help="Translation model: a subdirectory name under models/ or an absolute path. "
-                         "Default: Hy-MT3-1.8B")
+                         "Default: Hy-MT3-7B")
     p.add_argument("--no-subtitles", action="store_true",
                    help="Do not embed translated subtitles (SRT) into the output video "
                         "file. Subtitles are embedded by default.")
@@ -1212,7 +1212,7 @@ def run_one(args) -> int:
     log(f"Output: {output_path}", verbose)
 
     # Resolve the translation model: --translate-model can be a subdirectory name
-    # under models/ or an absolute/relative path. Default: Hy-MT3-1.8B.
+    # under models/ or an absolute/relative path. Default: Hy-MT3-7B.
     translate_model_path = _resolve_translate_model(args)
     if translate_model_path is None:
         return 2

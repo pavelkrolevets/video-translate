@@ -105,9 +105,31 @@ def test_resolve() -> None:
             pipeline.MODELS_DIR = orig_models
 
 
+def test_default_model() -> None:
+    print("default translation model:")
+    from vtlib.config import TRANSLATE_MODEL_PATH  # noqa: E402
+    check("config default is Hy-MT3-7B", TRANSLATE_MODEL_PATH.name == "Hy-MT3-7B",
+          TRANSLATE_MODEL_PATH.name)
+    # _resolve_translate_model with no --translate-model falls back to the
+    # configured default (patched to a fixture dir, as in test_resolve).
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        good = _complete_dir(root, "Hy-MT3-7B")
+        orig_models, orig_default = pipeline.MODELS_DIR, pipeline.TRANSLATE_MODEL_PATH
+        pipeline.MODELS_DIR = root
+        pipeline.TRANSLATE_MODEL_PATH = root / "Hy-MT3-7B"
+        try:
+            check("no --translate-model resolves to Hy-MT3-7B",
+                  pipeline._resolve_translate_model(SimpleNamespace(translate_model=None))
+                  == good)
+        finally:
+            pipeline.MODELS_DIR, pipeline.TRANSLATE_MODEL_PATH = orig_models, orig_default
+
+
 def main() -> int:
     test_missing_files()
     test_resolve()
+    test_default_model()
     print()
     if FAILURES:
         print(f"FAILED: {len(FAILURES)} check(s): {', '.join(FAILURES)}")

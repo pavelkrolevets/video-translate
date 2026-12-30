@@ -65,7 +65,7 @@ MODELS = {
 }
 
 # Default translation model (must exist in the MODELS registry or models/ dir).
-DEFAULT_TRANSLATE_MODEL = "Hy-MT3-1.8B"
+DEFAULT_TRANSLATE_MODEL = "Hy-MT3-7B"
 
 
 def _model_dir_complete(d: Path) -> bool:
@@ -145,8 +145,8 @@ AVAILABLE_TRANSLATION_MODELS = {
     "TowerInstruct-7B": ("Unbabel/TowerInstruct-7B-v0.2", "model.safetensors.index.json", "TowerInstruct-7B"),
     # HunYuanDenseV1ForCausalLM (transformers >= 4.57.1, already pinned):
     # a plain causal-LM, so the standard AutoModelForCausalLM load applies.
-    "Hy-MT3-7B": ("tencent/Hy-MT3-7B", "model.safetensors.index.json", "Hy-MT3-7B (Tencent)"),
-    "Hy-MT3-1.8B": ("tencent/Hy-MT3-1.8B", "model.safetensors", "Hy-MT3-1.8B (default)"),
+    "Hy-MT3-7B": ("tencent/Hy-MT3-7B", "model.safetensors.index.json", "Hy-MT3-7B (default)"),
+    "Hy-MT3-1.8B": ("tencent/Hy-MT3-1.8B", "model.safetensors", "Hy-MT3-1.8B"),
 }
 
 
