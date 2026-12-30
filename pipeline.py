@@ -94,7 +94,8 @@ from vtlib.text import _chars_per_second
 from vtlib.units import restore_punctuation, repair_word_timings, build_dub_units
 from vtlib.output import step_write_unit_subtitles
 from vtlib.cache import write_dub_cache, unit_cache_refs
-from vtlib.config import PLACEMENT_GAP, FAST_PACE_INSTRUCT, QUESTION_INSTRUCT
+from vtlib.config import (PLACEMENT_GAP, PLACEMENT_TAIL_MAX_SPEEDUP,
+                          FAST_PACE_INSTRUCT, QUESTION_INSTRUCT)
 from vtlib.tts import synthesize_units
 from vtlib.update import (plan_update, assemble_update_audios, UpdateError, RESYNTH,
                           auto_update_decision)
@@ -290,6 +291,14 @@ def parse_args():
                         f"default: {TEMPO_MAX_SHIFT}). Raise it (up to 4.0 = 5x) to match very "
                         f"fast source speech; large shifts stay intelligible but sound less "
                         f"natural.")
+    p.add_argument("--tail-max-speedup", type=float, default=PLACEMENT_TAIL_MAX_SPEEDUP,
+                   metavar="SPEEDUP",
+                   help=f"Ceiling for the placement tail ratchet (default: "
+                        f"{PLACEMENT_TAIL_MAX_SPEEDUP}x). When the --max-tempo-shift cap "
+                        "would drop or truncate a unit at the end of the media, the cap "
+                        "is ratcheted up in 0.25 steps to this ceiling. Lower values "
+                        "trade a little truncation/drift for intelligibility on very "
+                        "fast sources.")
     p.add_argument("--speaker", type=str, default=DEFAULT_SPEAKER,
                    help=f"TTS speaker (default: {DEFAULT_SPEAKER}). Use 'Clone' to clone the voice "
                         "tone from the original track (requires the Base model).")
@@ -813,7 +822,8 @@ def run_update(args) -> int:
             return place_dub_units(
                 audios, unit_starts, unit_ends, unit_next, total_duration, verbose,
                 tempo_match=not args.no_tempo_match, max_tempo_shift=args.max_tempo_shift,
-                allow_extreme_tempo=args.allow_extreme_tempo)
+                allow_extreme_tempo=args.allow_extreme_tempo,
+                tail_max_speedup=args.tail_max_speedup)
 
         full_wav, sr, placements = assemble(chunk_audios)
 
@@ -1503,7 +1513,8 @@ def run_one(args) -> int:
             return place_dub_units(audios, unit_starts, unit_ends, unit_next, total_duration,
                                    verbose, tempo_match=tempo_match,
                                    max_tempo_shift=args.max_tempo_shift,
-                                   allow_extreme_tempo=args.allow_extreme_tempo)
+                                   allow_extreme_tempo=args.allow_extreme_tempo,
+                                   tail_max_speedup=args.tail_max_speedup)
 
         full_wav, sr, placements = assemble(chunk_audios)
 

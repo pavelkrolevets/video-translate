@@ -217,6 +217,22 @@ def test_truncation_ratchet_default() -> None:
     check("default: ratchet stops at the first fitting 0.25 step",
           abs(pl[0]["speed"] - 10.0 / (6.0 - PLACEMENT_GAP)) < 1e-9,
           f"speed={pl[0]['speed']:.4f}")
+    # A ceiling below the need exhausts the ratchet: speed caps at the ceiling
+    # and the tail is truncated rather than crushed past it.
+    _, _, pl_low = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
+                                  total_duration=6.0, verbose=False, tempo_match=True,
+                                  tail_max_speedup=1.55)
+    check("low ceiling: ratchet stops at the ceiling",
+          abs(pl_low[0]["speed"] - 1.55) < 1e-9, f"speed={pl_low[0]['speed']:.3f}")
+    check("low ceiling: tail still truncated", pl_low[0]["cut"] > 0.3,
+          f"cut={pl_low[0]['cut']:.2f}s")
+    # A ceiling just above the need fits at the exact need.
+    _, _, pl_180 = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
+                                  total_duration=6.0, verbose=False, tempo_match=True,
+                                  tail_max_speedup=1.80)
+    check("1.80 ceiling fits at the exact need",
+          abs(pl_180[0]["speed"] - 10.0 / (6.0 - PLACEMENT_GAP)) < 1e-9
+          and pl_180[0]["cut"] < 1e-6, f"speed={pl_180[0]['speed']:.4f}")
     # Without tempo matching there is no ratchet at all.
     _, _, pl_nat = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
                                   total_duration=6.0, verbose=False, tempo_match=False)
