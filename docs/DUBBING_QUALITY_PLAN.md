@@ -1,6 +1,7 @@
 # Dubbing quality improvement plan
 
-Status: historical plan — most items implemented through 2026-12-29 (see git log);
+Status: superseded by `docs/QUALITY_IMPROVEMENT_PLAN.md` (2026-12-30) — this file
+is historical only. Historical status: most items implemented through 2026-12-29 (see git log);
 items 8 and 10 superseded: calibration is default-on with a two-probe max clamped
 to 0.8–1.25× the static rate, and the ×3.6 tail ratchet runs by default on
 dropped/truncated units (`--allow-extreme-tempo` only unclamps the ×1.45 catch-up

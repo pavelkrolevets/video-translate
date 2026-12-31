@@ -75,14 +75,29 @@ def _word_timings_from_asr(asr_result) -> list[tuple[str, float, float]]:
         return []
     return [(it.text, it.start_time, it.end_time) for it in items]
 
+# Longest single piece handed to transcribe() by _transcribe_audio. The
+# library splits inputs at 1200 s and then batches those chunks by
+# max_inference_batch_size (32 by default), materializing a
+# vocab x (batch * positions) logits matrix that MPS rejects once it
+# exceeds ~2^31 elements (the same failure as the aligner batching).
+# One <=300 s piece is a single internal chunk (~500M elements), so the
+# batch size never multiplies it.
+_LONG_AUDIO_CHUNK_SECONDS = 300.0
+
+
 def _transcribe_audio(asr_model, wav: np.ndarray, sr: int, language: str, verbose: bool) -> str:
     """Transcribe a synthesized chunk with the ASR model (no alignment), returning the text."""
     # transcribe() returns one ASRTranscription per input audio; a single
-    # (wav, sr) tuple yields a one-element list.
-    results = asr_model.transcribe((wav, sr), language=language)
-    if not results:
-        return ""
-    return (results[0].text or "").strip()
+    # (wav, sr) tuple yields a one-element list. Long wavs (the final-track
+    # gate passes the whole dub) are pre-split so each call is one internal
+    # chunk; see _LONG_AUDIO_CHUNK_SECONDS.
+    step = max(1, int(_LONG_AUDIO_CHUNK_SECONDS * sr))
+    texts = []
+    for start in range(0, len(wav), step):
+        results = asr_model.transcribe((wav[start:start + step], sr), language=language)
+        if results:
+            texts.append((results[0].text or "").strip())
+    return " ".join(t for t in texts if t)
 
 
 def _transcribe_batch(asr_model, clips: list[tuple[np.ndarray, int]], language: str,
@@ -104,7 +119,15 @@ def _transcribe_batch(asr_model, clips: list[tuple[np.ndarray, int]], language: 
     return out
 
 def _load_asr_model(model_path: Path, device: str, dtype, verbose: bool = True):
-    """Load the ASR model (no forced aligner — the QA loop only needs text)."""
+    """Load the ASR model (no forced aligner — the QA loop only needs text).
+
+    Keeps the library default max_inference_batch_size: safe here only
+    because every caller feeds it short clips (_transcribe_batch unit
+    windows) or pre-split pieces (_transcribe_audio). A whole long file
+    through this loader would batch its internal 1200 s chunks and hit
+    the same MPS logits-matrix limit as the aligner - load that path via
+    ASR_ALIGN_BATCH_SIZE in pipeline.py instead.
+    """
     try:
         return Qwen3ASRModel.from_pretrained(str(model_path), device_map=device, dtype=dtype,
                                              max_new_tokens=ASR_MAX_NEW_TOKENS)

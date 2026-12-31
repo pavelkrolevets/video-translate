@@ -166,6 +166,16 @@ TERM_FIX_TOLERANCE = 0.02
 # speech is ~470 words (~560 tokens), so 512 silently drops the end of each chunk.
 ASR_MAX_NEW_TOKENS = 4096
 
+# max_inference_batch_size for the main (timestamped) transcription. The
+# library default (32) pads many <=180 s chunks into one aligner forward
+# pass, materializing a vocab x positions logits matrix (151936 x ~62842
+# positions for a 77-minute file) that MPS rejects ("destination is too
+# large for kernel"). There is no separate aligner knob - this one value
+# also batches the ASR decode - so 1 serializes both: one chunk at a time
+# keeps every logits matrix (~151936 x ~2000 positions) within the MPS
+# kernel limit, at the cost of unbatched decode.
+ASR_ALIGN_BATCH_SIZE = 1
+
 # Final loudness normalization: gain to the target LUFS, then a 4x-oversampled lookahead
 # limiter so the gain can never clip (measured on the speech-rate benchmark: true peak
 # -1.9 dBTP with this ceiling, vs -1.4 dBTP without oversampling).

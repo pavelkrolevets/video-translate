@@ -45,7 +45,7 @@ from vtlib import (
     DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
     DEFAULT_AUDIO_SR, ORIGINAL_BLEND_VOLUME, BUDGET_SAFETY_FACTOR,
     LOUDNORM_TARGET_RANGE, TEMPO_MAX_SHIFT,
-    DEMUCS_MODEL, DIARIZATION_BACKEND, ASR_MAX_NEW_TOKENS,
+    DEMUCS_MODEL, DIARIZATION_BACKEND, ASR_MAX_NEW_TOKENS, ASR_ALIGN_BATCH_SIZE,
     PER_SPEAKER_VOICES, ORIGINAL_DUCK_DEPTH,
 
     # Utilities
@@ -80,7 +80,7 @@ from vtlib import (
     step_mux,
 
     # QA loops
-    step_speech_qa, step_track_qa, step_verify_final_track,
+    step_speech_qa, step_track_qa, step_repair_final_track,
 
     # TTS helpers (rate calibration for slot capacities)
     _load_tts_model, calibrate_chars_per_second,
@@ -854,21 +854,40 @@ def run_update(args) -> int:
                 log("  WARNING: track QA could not verify all units; using best effort",
                     verbose)
 
-        full_wav, dub_wav, bed_wav = mix_dub_over_original(
-            full_wav, sr, vocals_path, background_path,
-            voice_volume=max(0.0, args.original_volume) / 100.0,
-            work_dir=temp_dir, verbose=verbose,
-            duck_depth=0.0 if args.no_duck else ORIGINAL_DUCK_DEPTH)
-
-        # --update-qa: an ASR gate over the finished, level-matched dub stem (a read-only
-        # report), merged into the quality sidecar below - the same final check a normal
-        # run does. Repairs already happened in the speech-QA loop above.
+        # --update-qa: mix, then an ASR gate over the finished, level-matched
+        # dub stem. A failed gate triggers one repair pass over only the
+        # failed unit windows (re-translate, re-synthesize, re-assemble,
+        # re-mix, re-verify), merged into the quality sidecar below.
         final_verification = None
         if qa_on:
-            final_verification = step_verify_final_track(
-                dub_wav, sr, translated, placements,
-                (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose,
-                asr_model=qa_asr)
+            def _mix_update(wav, sr_):
+                return mix_dub_over_original(
+                    wav, sr_, vocals_path, background_path,
+                    voice_volume=max(0.0, args.original_volume) / 100.0,
+                    work_dir=temp_dir, verbose=verbose,
+                    duck_depth=0.0 if args.no_duck else ORIGINAL_DUCK_DEPTH)
+
+            (full_wav, sr, dub_wav, bed_wav, chunk_audios, translated, placements,
+             final_verification) = step_repair_final_track(
+                full_wav, sr, chunk_audios, translated,
+                [(u.get("record") or {}).get("source", "") for u in plan["units"]],
+                placements, (source_language, args.language), args.speaker, ref_audio,
+                assemble, _mix_update, translate_model_path, ASR_MODEL_PATH,
+                (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH), device, dtype, verbose,
+                fast_flags=[bool(u.get("_fast") or (u.get("record") or {}).get("fast"))
+                            for u in plan["units"]],
+                phrase_level=not args.no_phrase_level, slots=upd_slots,
+                max_tempo_shift=args.max_tempo_shift if not args.no_tempo_match else 0.0,
+                unit_speakers=None if is_clone else [u["speaker"] for u in plan["units"]],
+                asr_model=qa_asr, ref_text=None)
+            for u, text in zip(plan["units"], translated):
+                u["text"] = text
+        else:
+            full_wav, dub_wav, bed_wav = mix_dub_over_original(
+                full_wav, sr, vocals_path, background_path,
+                voice_volume=max(0.0, args.original_volume) / 100.0,
+                work_dir=temp_dir, verbose=verbose,
+                duck_depth=0.0 if args.no_duck else ORIGINAL_DUCK_DEPTH)
 
         # The shared ASR model has served both QA gates; free it before the tail.
         if qa_asr is not None:
@@ -1296,6 +1315,9 @@ def run_one(args) -> int:
 
         # Load ASR model. max_new_tokens caps the transcript of each <=180 s chunk; the
         # library default (512) silently drops the end of a chunk of continuous speech.
+        # max_inference_batch_size=1 aligns one <=180 s chunk at a time: the library
+        # default (32) pads a batch into one aligner forward pass whose
+        # vocab x positions logits matrix MPS rejects on long files.
         timer.begin("asr")
         asr_model = Qwen3ASRModel.from_pretrained(
             str(ASR_MODEL_PATH),
@@ -1304,6 +1326,7 @@ def run_one(args) -> int:
             device_map=device,
             dtype=dtype,
             max_new_tokens=ASR_MAX_NEW_TOKENS,
+            max_inference_batch_size=ASR_ALIGN_BATCH_SIZE,
         )
         log(f"  ASR model on: {asr_model.device}", verbose)
         
@@ -1545,25 +1568,41 @@ def run_one(args) -> int:
         # original dialogue, the separated background (music/effects) stays at full
         # level, and the original voice sits --original-volume under the dub (ducked
         # while the dub plays unless --no-duck).
-        timer.begin("mix")
-        full_wav, dub_wav, bed_wav = mix_dub_over_original(
-            full_wav, sr, audio_path, background_path,
-            voice_volume=max(0.0, args.original_volume) / 100.0,
-            work_dir=temp_dir, verbose=verbose,
-            duck_depth=0.0 if args.no_duck else ORIGINAL_DUCK_DEPTH)
-
         # Final ASR gate over the finished translated track (the dry, level-matched
         # dub stem - no original-voice bed underneath to confuse the ASR): whole-
         # track coverage catches cut-off/dropped dubbing (fast source speech), and
-        # per-unit windows localize a failure. Read-only - repairs already happened
-        # in the QA loops above; the report goes into the quality sidecar.
+        # per-unit windows localize a failure. A failed gate triggers one repair
+        # pass over only the failed unit windows (re-translate, re-synthesize,
+        # re-assemble, re-mix, re-verify); the report goes into the quality sidecar.
         final_verification = None
         if not args.no_qa:
             timer.begin("verify")
-            final_verification = step_verify_final_track(
-                dub_wav, sr, translated, placements,
-                (source_language, args.language), ASR_MODEL_PATH, device, dtype, verbose,
-                asr_model=qa_asr)
+
+            def _mix_one(wav, sr_):
+                return mix_dub_over_original(
+                    wav, sr_, audio_path, background_path,
+                    voice_volume=max(0.0, args.original_volume) / 100.0,
+                    work_dir=temp_dir, verbose=verbose,
+                    duck_depth=0.0 if args.no_duck else ORIGINAL_DUCK_DEPTH)
+
+            (full_wav, sr, dub_wav, bed_wav, chunk_audios, translated, placements,
+             final_verification) = step_repair_final_track(
+                full_wav, sr, chunk_audios, translated, chunks, placements,
+                (source_language, args.language), args.speaker, ref_audio, assemble,
+                _mix_one, translate_model_path, ASR_MODEL_PATH,
+                (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH), device, dtype, verbose, brief,
+                fast_flags=[bool(m and m.get("fast")) for m in unit_meta],
+                phrase_level=not args.no_phrase_level,
+                slots=slots, max_tempo_shift=max_shift,
+                unit_speakers=unit_speakers,
+                asr_model=qa_asr, ref_text=source_text if is_clone else None)
+        else:
+            timer.begin("mix")
+            full_wav, dub_wav, bed_wav = mix_dub_over_original(
+                full_wav, sr, audio_path, background_path,
+                voice_volume=max(0.0, args.original_volume) / 100.0,
+                work_dir=temp_dir, verbose=verbose,
+                duck_depth=0.0 if args.no_duck else ORIGINAL_DUCK_DEPTH)
 
         # The resident ASR model has served every QA gate; free it before the
         # cache/sidecar/mux tail so the device is quiet for the rest of the run.

@@ -1034,6 +1034,31 @@ def _translation_violations(source: str, translation: str,
     return out
 
 
+def _suspect_reroll_acceptable(source: str, original: str, cand: str,
+                               glossary: dict[str, str], device: str) -> bool:
+    """Whether a suspect re-roll may replace the original translation.
+
+    A re-roll must be strictly shorter than the original - suspect units are
+    over-long by definition, so a longer or equal-length candidate cannot help
+    (placement would stretch it just as much). With fewer hard violations it is
+    accepted outright; with equal violations only a semantically
+    non-inferior candidate (embedding similarity no worse, when an embedder is
+    available) is accepted.
+    """
+    cand = (cand or "").strip()
+    if not cand or len(cand) >= len(original.strip()):
+        return False
+    cand_v = _translation_violations(source, cand, glossary)
+    orig_v = _translation_violations(source, original, glossary)
+    if len(cand_v) < len(orig_v):
+        return True
+    if len(cand_v) > len(orig_v):
+        return False
+    sem_c = _embedding_similarity(source, cand, device)
+    sem_o = _embedding_similarity(source, original, device)
+    return sem_c is None or sem_o is None or sem_c >= sem_o - 1e-9
+
+
 def _fix_violations_messages(source: str, translation: str, violations: list[str],
                              source_lang: str, target_lang: str, brief: str = "") -> list[dict]:
     """Re-translation prompt naming the deterministic violations to fix."""
@@ -1531,19 +1556,9 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
                                     DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
                                     temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
             for i, cand in zip(suspects, cands):
-                if not cand.strip() or len(cand.strip()) >= len(translated[i].strip()):
-                    continue
-                cand_v = _translation_violations(text_chunks[i], cand, glossary)
-                orig_v = _translation_violations(text_chunks[i], translated[i], glossary)
-                if len(cand_v) < len(orig_v):
+                if _suspect_reroll_acceptable(text_chunks[i], translated[i], cand,
+                                              glossary, device):
                     translated[i] = cand.strip()
-                elif len(cand_v) == len(orig_v):
-                    # Equal hard errors: accept only a semantically
-                    # non-inferior re-roll (when an embedder is available).
-                    sem_c = _embedding_similarity(text_chunks[i], cand, device)
-                    sem_o = _embedding_similarity(text_chunks[i], translated[i], device)
-                    if sem_c is None or sem_o is None or sem_c >= sem_o - 1e-9:
-                        translated[i] = cand.strip()
 
     final: list[str] = []
     risky_by_chunk: list[list[str]] = [[] for _ in text_chunks]

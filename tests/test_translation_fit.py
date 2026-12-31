@@ -31,9 +31,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import vtlib.translate as tr
 from vtlib.translate import (_parse_numbered_translation, _scan_numbered_translation,
-                             _split_full_context_windows, _translation_messages,
-                             classify_unit_fit)
+                             _split_full_context_windows, _suspect_reroll_acceptable,
+                             _translation_messages, classify_unit_fit)
 from vtlib.track import place_dub_units
 from vtlib.config import (FULL_CONTEXT_WINDOW_CHARS, ALIGN_OVER_MARGIN, TEMPO_MAX_SHIFT,
                           PLACEMENT_GAP, SUSPECT_LENGTH_FACTOR)
@@ -228,6 +229,36 @@ def test_length_target_prompt() -> None:
     check("suspect target factor is 1.3x capacity", SUSPECT_LENGTH_FACTOR == 1.3)
 
 
+def test_suspect_reroll_acceptance() -> None:
+    print("_suspect_reroll_acceptable:")
+    real_sim = tr._embedding_similarity
+    # Scripted embedder: similarity by candidate text, so the gate's
+    # non-inferiority branch can be exercised without a model.
+    sims = {"short": 0.90, "original long line": 0.85, "longer still": 0.99,
+            "worse short": 0.50, "shorter fixed": 0.10}
+    try:
+        tr._embedding_similarity = lambda a, b, device="cpu": sims.get(b)  # noqa: ARG001
+        src = "Hello there, friend"  # no numbers / pinned terms: violations are []
+        check("shorter + non-inferior accepted",
+              _suspect_reroll_acceptable(src, "original long line", "short", {}, "cpu"))
+        check("longer rejected even with better embedding",
+              not _suspect_reroll_acceptable(src, "short", "longer still", {}, "cpu"))
+        check("equal length rejected even with equal violations",
+              not _suspect_reroll_acceptable(src, "short", "short", {}, "cpu"))
+        check("shorter + inferior embedding rejected",
+              not _suspect_reroll_acceptable(src, "original long line", "worse short", {}, "cpu"))
+        check("empty candidate rejected",
+              not _suspect_reroll_acceptable(src, "original long line", "   ", {}, "cpu"))
+        # Number fix: fewer violations wins even with a much worse embedding.
+        tr._embedding_similarity = lambda a, b, device="cpu": 0.10  # noqa: ARG001
+        check("shorter + fewer violations accepted despite embedding",
+              _suspect_reroll_acceptable("It costs 42", "It costs 24 dollars", "42", {}, "cpu"))
+        check("shorter + more violations rejected",
+              not _suspect_reroll_acceptable("It costs 42", "42 dollars", "24", {}, "cpu"))
+    finally:
+        tr._embedding_similarity = real_sim
+
+
 def test_placement() -> None:
     print("place_dub_units:")
     short = _sine(2.0)
@@ -278,6 +309,7 @@ def main() -> int:
     test_windows()
     test_classify()
     test_length_target_prompt()
+    test_suspect_reroll_acceptance()
     test_placement()
     print()
     if FAILURES:

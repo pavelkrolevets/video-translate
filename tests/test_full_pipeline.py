@@ -72,7 +72,7 @@ from vtlib import (
     DEMUCS_MODEL, DIARIZATION_BACKEND,
     DEFAULT_SPEAKER, DEFAULT_LANGUAGE,
     DEFAULT_AUDIO_SR,
-    ORIGINAL_BLEND_VOLUME, ASR_MAX_NEW_TOKENS,
+    ORIGINAL_BLEND_VOLUME, ASR_MAX_NEW_TOKENS, ASR_ALIGN_BATCH_SIZE,
     ORIGINAL_DUCK_DEPTH, BUDGET_SAFETY_FACTOR,
     TEMPO_MAX_SHIFT, PLACEMENT_GAP, SPEECH_QA_MIN_SIMILARITY,
 )
@@ -339,6 +339,7 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
                 device_map=device,
                 dtype=dtype,
                 max_new_tokens=ASR_MAX_NEW_TOKENS,
+                max_inference_batch_size=ASR_ALIGN_BATCH_SIZE,
             )
             
             asr_result = step_transcribe(asr_model, audio_path, verbose)

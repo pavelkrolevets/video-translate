@@ -24,6 +24,8 @@
 #   ./run_tests.sh --fast-only                          # model-free suites only (no Demucs,
 #                                                       # full pipeline, diarization or
 #                                                       # translation-model runs)
+#   ./run_tests.sh --log /tmp/run.log                   # mirror all output to a log file
+#                                                       # (default: tests/outputs/run_tests.log)
 #
 # The translation models found under models/ are always listed as a numbered
 # menu; without --model, a terminal run interactively asks which one(s) to
@@ -47,6 +49,30 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$PROJECT_DIR"
 
+# --- Log file ---------------------------------------------------------------
+# Every run mirrors stdout+stderr to a log file as well as the terminal
+# (tests/outputs/run_tests.log by default; --log PATH overrides). A pre-scan
+# picks up --log before argument parsing so even early errors land in the
+# log; the main parse loop below accepts the same option. Process substitution
+# keeps stdin untouched, so the interactive model menu still reads the terminal.
+ORIGINAL_ARGS="$*"
+LOG_FILE="$PROJECT_DIR/tests/outputs/run_tests.log"
+_args=("$@")
+for ((_idx = 0; _idx < ${#_args[@]}; _idx++)); do
+  case "${_args[_idx]}" in
+    --log=*) LOG_FILE="${_args[_idx]#*=}" ;;
+    --log)
+      if [ $((_idx + 1)) -lt "${#_args[@]}" ]; then
+        LOG_FILE="${_args[_idx + 1]}"
+      fi
+      ;;
+  esac
+done
+unset _args _idx
+mkdir -p "$(dirname "$LOG_FILE")"
+exec > >(tee "$LOG_FILE") 2>&1
+echo "run_tests.sh log - $(date '+%Y-%m-%d %H:%M:%S %Z') - args: ${ORIGINAL_ARGS:-<none>}"
+
 # Sanity checks
 if [ ! -d ".venv" ]; then
   echo "ERROR: .venv not found in $PROJECT_DIR" >&2
@@ -64,9 +90,79 @@ fi
 
 PY="$PROJECT_DIR/.venv/bin/python"
 
+# Required model-free suites: every file below must exist. A missing file is a
+# harness error, not a skip - the suites run unconditionally below (no per-suite
+# `if [ -f ... ]` guards), so a deleted test can never silently drop coverage.
+REQUIRED_TEST_FILES=(
+  "tests/test_translation_fit.py"
+  "tests/test_translation_guards.py"
+  "tests/test_qa_batch.py"
+  "tests/test_dub_cache.py"
+  "tests/test_update_plan.py"
+  "tests/test_update_cli.py"
+  "tests/test_ui_progress.py"
+  "tests/test_source_language.py"
+  "tests/test_adaptive_chunking.py"
+  "tests/test_folder_batch.py"
+  "tests/test_folder_picker.py"
+  "tests/test_stop_resume.py"
+  "tests/test_ui_polish.py"
+  "tests/test_auto_update.py"
+  "tests/test_model_partial.py"
+  "tests/test_translate_model_resolve.py"
+  "tests/test_stage_timings.py"
+  "tests/test_tempo_shift.py"
+  "tests/test_tts_calibration.py"
+  "tests/test_gpu_embedding.py"
+  "tests/test_mux.py"
+  "tests/test_file_picker.py"
+  "tests/test_verify_repair.py"
+)
+for required_file in "${REQUIRED_TEST_FILES[@]}"; do
+  if [ ! -f "$required_file" ]; then
+    echo "ERROR: required test file not found: $required_file" >&2
+    exit 1
+  fi
+done
+
+
 # All generated test artifacts go here (gitignored); cleaned before each run.
 OUTPUTS_DIR="$PROJECT_DIR/tests/outputs"
 mkdir -p "$OUTPUTS_DIR"
+
+# Remove every artifact a previous run may have left, so no stage can consume
+# stale outputs (e.g. the quality/subtitle/speech-rate stages checking only
+# for existence of files a failed or skipped pipeline run never refreshed).
+# Only the named pipeline artifacts go: per-model subdirectories under
+# tests/outputs/ belong to tests/test_translation_models.py (which cleans
+# its own), and the current run's log file ($LOG_FILE) is left alone.
+# Called once before any stage, and again right before the full pipeline.
+clean_outputs() {
+  rm -f "$OUTPUTS_DIR"/test_speech_rate.translated.mkv \
+        "$OUTPUTS_DIR"/test_speech_rate.translated.timestamps.json \
+        "$OUTPUTS_DIR"/test_speech_rate.translated.translated.json \
+        "$OUTPUTS_DIR"/test_speech_rate.translated.srt \
+        "$OUTPUTS_DIR"/test_speech_rate.translated.quality.json \
+        "$OUTPUTS_DIR"/test_speech_rate.translated.dub.wav \
+        "$OUTPUTS_DIR"/speech_rate_report.json \
+        "$OUTPUTS_DIR"/pipeline_test_results.json \
+        "$OUTPUTS_DIR"/pipeline_test_viewer.html \
+        "$OUTPUTS_DIR"/test_timestamps.json \
+        "$OUTPUTS_DIR"/pipeline.log \
+        "$PROJECT_DIR/tests/test_speech_rate.translated.mkv" \
+        "$PROJECT_DIR/tests/test_speech_rate.translated.timestamps.json" \
+        "$PROJECT_DIR/tests/test_speech_rate.translated.translated.json" \
+        "$PROJECT_DIR/tests/test_speech_rate.translated.srt" \
+        "$PROJECT_DIR/tests/test_speech_rate.translated.quality.json" \
+        "$PROJECT_DIR/tests/test_speech_rate.translated.dub.wav" \
+        "$PROJECT_DIR/tests/speech_rate_report.json" \
+        "$PROJECT_DIR/tests/pipeline_test_results.json" \
+        "$PROJECT_DIR/tests/pipeline_test_viewer.html" \
+        "$PROJECT_DIR/tests/test_timestamps.json" \
+        "$PROJECT_DIR/tests/pipeline.log"
+  rm -rf "$OUTPUTS_DIR"/test_speech_rate.translated.dubcache \
+         "$PROJECT_DIR/tests/test_speech_rate.translated.dubcache"
+}
 
 # Parse arguments
 diarization_audio=""
@@ -103,6 +199,8 @@ while [ "$#" -gt 0 ]; do
       echo "                      functional check)"
       echo "  --fast-only         Run only the model-free suites and exit (no Demucs, full"
       echo "                      pipeline, diarization or translation-model runs)"
+      echo "  --log PATH          Log file to mirror all output to (default:"
+      echo "                      tests/outputs/run_tests.log; output still goes to the terminal)"
       echo "  --help, -h          Show this help message"
       exit 0
       ;;
@@ -138,6 +236,18 @@ while [ "$#" -gt 0 ]; do
       fast_only=1
       shift
       ;;
+    --log)
+      if [ "$#" -lt 2 ]; then
+        echo "ERROR: --log requires a file path." >&2
+        exit 1
+      fi
+      LOG_FILE="$2"  # already in effect from the pre-scan above
+      shift 2
+      ;;
+    --log=*)
+      LOG_FILE="${1#*=}"  # already in effect from the pre-scan above
+      shift
+      ;;
     *)
       echo "ERROR: Unknown argument: $1" >&2
       echo "Run with --help for usage." >&2
@@ -145,6 +255,12 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+# Clean previous run artifacts before any stage runs (including --fast-only,
+# where the full-pipeline cleanup below never executes). --help and argument
+# errors exit during parsing, above, without touching previous outputs.
+echo "Cleaning previous outputs in tests/outputs/ ..."
+clean_outputs
 
 # --- Translation-model discovery + selection --------------------------------
 # Check which translation models are available under models/ and list them.
@@ -331,208 +447,171 @@ PYEOF
 
 # --- Unit tests (model-free: numbered-output parser, windowing, fit
 # classification, placement pause/stretch/push). Fast, no GPU - runs first.
-if [ -f "tests/test_translation_fit.py" ]; then
-  echo "Running model-free unit tests..."
-  stage_begin "Unit tests"
-  if "$PY" tests/test_translation_fit.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running model-free unit tests..."
+stage_begin "Unit tests"
+if "$PY" tests/test_translation_fit.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Translation-guard unit tests (model-free: deterministic glossary/number
 # violation detection, targeted fix, and fast-path blocking). No GPU.
-if [ -f "tests/test_translation_guards.py" ]; then
-  echo "Running translation-guard unit tests..."
-  stage_begin "Translation-guard unit tests"
-  if "$PY" tests/test_translation_guards.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running translation-guard unit tests..."
+stage_begin "Translation-guard unit tests"
+if "$PY" tests/test_translation_guards.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Batched-QA unit tests (model-free: the batched generation and transcription
 # helpers the QA loops use, against stub models). No GPU.
-if [ -f "tests/test_qa_batch.py" ]; then
-  echo "Running batched-QA unit tests..."
-  stage_begin "Batched-QA unit tests"
-  if "$PY" tests/test_qa_batch.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running batched-QA unit tests..."
+stage_begin "Batched-QA unit tests"
+if "$PY" tests/test_qa_batch.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Dub-cache unit tests (model-free: manifest building, per-unit audio +
 # stem round-trip, and the edit->hash diff that --update relies on). No GPU.
-if [ -f "tests/test_dub_cache.py" ]; then
-  echo "Running dub-cache unit tests..."
-  stage_begin "Dub-cache unit tests"
-  if "$PY" tests/test_dub_cache.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running dub-cache unit tests..."
+stage_begin "Dub-cache unit tests"
+if "$PY" tests/test_dub_cache.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Update-plan unit tests (model-free: the --update classifier that diffs an
 # edited sidecar against the manifest and decides reuse / resynth / delete). No GPU.
-if [ -f "tests/test_update_plan.py" ]; then
-  echo "Running update-plan unit tests..."
-  stage_begin "Update-plan unit tests"
-  if "$PY" tests/test_update_plan.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running update-plan unit tests..."
+stage_begin "Update-plan unit tests"
+if "$PY" tests/test_update_plan.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Update-CLI tests (model-free: the --update flag validation in pipeline.py's
 # parse_args - --update-qa / --allow-reseparate are update-mode-only). No GPU.
-if [ -f "tests/test_update_cli.py" ]; then
-  echo "Running update-CLI tests..."
-  stage_begin "Update-CLI tests"
-  if "$PY" tests/test_update_cli.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running update-CLI tests..."
+stage_begin "Update-CLI tests"
+if "$PY" tests/test_update_cli.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- UI progress tests (model-free: the log -> progress-bar parser in app.py
 # and the status page markup that renders it). No GPU.
-if [ -f "tests/test_ui_progress.py" ]; then
-  echo "Running UI-progress tests..."
-  stage_begin "UI-progress tests"
-  if "$PY" tests/test_ui_progress.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running UI-progress tests..."
+stage_begin "UI-progress tests"
+if "$PY" tests/test_ui_progress.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Source-language tests (model-free: --source-language normalization and
 # validation against the Qwen3-ASR language list, plus the UI dropdown). No GPU.
-if [ -f "tests/test_source_language.py" ]; then
-  echo "Running source-language tests..."
-  stage_begin "Source-language tests"
-  if "$PY" tests/test_source_language.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running source-language tests..."
+stage_begin "Source-language tests"
+if "$PY" tests/test_source_language.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Adaptive-chunking tests (model-free: the language character rates and the
 # time-constrained chunk splitting the translation windows pack against). No GPU.
-if [ -f "tests/test_adaptive_chunking.py" ]; then
-  echo "Running adaptive-chunking tests..."
-  stage_begin "Adaptive-chunking tests"
-  if "$PY" tests/test_adaptive_chunking.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running adaptive-chunking tests..."
+stage_begin "Adaptive-chunking tests"
+if "$PY" tests/test_adaptive_chunking.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Folder-batch tests (model-free: --folder scanning, CLI guards and the batch
 # loop with a stubbed pipeline, plus the UI folder route). No GPU.
-if [ -f "tests/test_folder_batch.py" ]; then
-  echo "Running folder-batch tests..."
-  stage_begin "Folder-batch tests"
-  if "$PY" tests/test_folder_batch.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running folder-batch tests..."
+stage_begin "Folder-batch tests"
+if "$PY" tests/test_folder_batch.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Folder-picker tests (model-free: the server-side native folder dialog and the
 # /pick-folder route behind the UI's Browse button, with the dialog stubbed). No GPU.
-if [ -f "tests/test_folder_picker.py" ]; then
-  echo "Running folder-picker tests..."
-  stage_begin "Folder-picker tests"
-  if "$PY" tests/test_folder_picker.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running folder-picker tests..."
+stage_begin "Folder-picker tests"
+if "$PY" tests/test_folder_picker.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Stop/resume tests (model-free: the batch checkpoint lifecycle with a stubbed
 # pipeline, the /stop and /resume routes, and the UI buttons). No GPU.
-if [ -f "tests/test_stop_resume.py" ]; then
-  echo "Running stop/resume tests..."
-  stage_begin "Stop/resume tests"
-  if "$PY" tests/test_stop_resume.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running stop/resume tests..."
+stage_begin "Stop/resume tests"
+if "$PY" tests/test_stop_resume.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- UI polish tests (model-free: the polish-round status page markup — checklist,
 # stage chips, ARIA, persistence keys — and the /open-folder route with the file
 # manager stubbed). No GPU.
-if [ -f "tests/test_ui_polish.py" ]; then
-  echo "Running UI-polish tests..."
-  stage_begin "UI-polish tests"
-  if "$PY" tests/test_ui_polish.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running UI-polish tests..."
+stage_begin "UI-polish tests"
+if "$PY" tests/test_ui_polish.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Auto-update tests (model-free: auto_update_decision guards over a hand-built
 # dub cache, the --full CLI guards, manifest input records and pipeline wiring). No GPU.
-if [ -f "tests/test_auto_update.py" ]; then
-  echo "Running auto-update tests..."
-  stage_begin "Auto-update tests"
-  if "$PY" tests/test_auto_update.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running auto-update tests..."
+stage_begin "Auto-update tests"
+if "$PY" tests/test_auto_update.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Model-partial tests (model-free: incomplete-download detection - a dir
 # holding only .incomplete partials reports status "partial" with a static
 # percent so the UI offers a resume that continues where it stopped). No GPU.
-if [ -f "tests/test_model_partial.py" ]; then
-  echo "Running model-partial tests..."
-  stage_begin "Model-partial tests"
-  if "$PY" tests/test_model_partial.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running model-partial tests..."
+stage_begin "Model-partial tests"
+if "$PY" tests/test_model_partial.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Translate-model-resolve tests (model-free: a snapshot with weights but
 # no tokenizer files is rejected up front, before the ASR/TTS stages). No GPU.
-if [ -f "tests/test_translate_model_resolve.py" ]; then
-  echo "Running translate-model-resolve tests..."
-  stage_begin "Translate-model-resolve tests"
-  if "$PY" tests/test_translate_model_resolve.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running translate-model-resolve tests..."
+stage_begin "Translate-model-resolve tests"
+if "$PY" tests/test_translate_model_resolve.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Stage-timings tests (model-free: _StageTimer sequential + overlapping
 # diarization recording, and reading the .stage-timings.json sidecar back into
 # per-model metrics). No GPU.
-if [ -f "tests/test_stage_timings.py" ]; then
-  echo "Running stage-timings tests..."
-  stage_begin "Stage-timings tests"
-  if "$PY" tests/test_stage_timings.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running stage-timings tests..."
+stage_begin "Stage-timings tests"
+if "$PY" tests/test_stage_timings.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Tempo-shift tests (model-free: the --max-tempo-shift CLI ceiling raised to 4.0
 # for very fast source speech, the placement stretch it unlocks past the old x1.30
 # cap, the default tail ratchet (dropped or truncated units; --allow-extreme-tempo
 # only unclamps the catch-up cap), and the
 # widened classify_unit_fit band). No GPU.
-if [ -f "tests/test_tempo_shift.py" ]; then
-  echo "Running tempo-shift tests..."
-  stage_begin "Tempo-shift tests"
-  if "$PY" tests/test_tempo_shift.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running tempo-shift tests..."
+stage_begin "Tempo-shift tests"
+if "$PY" tests/test_tempo_shift.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- TTS-calibration tests (model-free: two-probe max and the 0.8x-1.25x clamp
 # on the static chars/sec estimate in calibrate_chars_per_second). No GPU.
-if [ -f "tests/test_tts_calibration.py" ]; then
-  echo "Running TTS-calibration tests..."
-  stage_begin "TTS-calibration tests"
-  if "$PY" tests/test_tts_calibration.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running TTS-calibration tests..."
+stage_begin "TTS-calibration tests"
+if "$PY" tests/test_tts_calibration.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- GPU-embedding tests (model-free: the QA embedding model prefers the run's GPU
 # device and falls back to CPU only if it cannot load there; from_pretrained is mocked). No GPU.
-if [ -f "tests/test_gpu_embedding.py" ]; then
-  echo "Running GPU-embedding tests..."
-  stage_begin "GPU-embedding tests"
-  if "$PY" tests/test_gpu_embedding.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running GPU-embedding tests..."
+stage_begin "GPU-embedding tests"
+if "$PY" tests/test_gpu_embedding.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Mux tests (model-free: step_mux puts the translated track first and as
 # the sole default audio stream; synthetic inputs via ffmpeg, probed with
 # ffprobe, skips cleanly when ffmpeg is unavailable). No GPU.
-if [ -f "tests/test_mux.py" ]; then
-  echo "Running mux tests..."
-  stage_begin "Mux tests"
-  if "$PY" tests/test_mux.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running mux tests..."
+stage_begin "Mux tests"
+if "$PY" tests/test_mux.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- File-picker tests (model-free: the native single-file dialog and the
 # /pick-file route, with the dialog stubbed). No GPU.
-if [ -f "tests/test_file_picker.py" ]; then
-  echo "Running file-picker tests..."
-  stage_begin "File-picker tests"
-  if "$PY" tests/test_file_picker.py; then stage_end 0; else stage_end 1; fi
-  echo
-fi
+echo "Running file-picker tests..."
+stage_begin "File-picker tests"
+if "$PY" tests/test_file_picker.py; then stage_end 0; else stage_end 1; fi
+echo
+
+# --- Verify-repair tests (model-free: the post-verification repair pass over
+# failed unit windows only, with stubbed ASR/assemble/TTS). No GPU.
+echo "Running verify-repair tests..."
+stage_begin "Verify-repair tests"
+if "$PY" tests/test_verify_repair.py; then stage_end 0; else stage_end 1; fi
+echo
 
 # --- Fast-only stop: the suites above are all model-free. With --fast-only,
 # skip the Demucs, full-pipeline, diarization and translation-model stages.
@@ -570,28 +649,9 @@ if [ -f "tests/test_full_pipeline.py" ]; then
     echo "ERROR: Test input not found: $TEST_INPUT" >&2
     stage_end 1
   else
-    # Clean outputs from any previous run before starting: the current
-    # tests/outputs/ location plus legacy artifacts directly in tests/.
-    rm -f "$OUTPUTS_DIR"/test_speech_rate.translated.mkv \
-          "$OUTPUTS_DIR"/test_speech_rate.translated.timestamps.json \
-          "$OUTPUTS_DIR"/test_speech_rate.translated.translated.json \
-          "$OUTPUTS_DIR"/test_speech_rate.translated.srt \
-          "$OUTPUTS_DIR"/test_speech_rate.translated.quality.json \
-          "$OUTPUTS_DIR"/speech_rate_report.json \
-          "$OUTPUTS_DIR"/pipeline_test_results.json \
-          "$OUTPUTS_DIR"/pipeline_test_viewer.html \
-          "$OUTPUTS_DIR"/test_timestamps.json \
-          "$OUTPUTS_DIR"/pipeline.log \
-          "$PROJECT_DIR/tests/test_speech_rate.translated.mkv" \
-          "$PROJECT_DIR/tests/test_speech_rate.translated.timestamps.json" \
-          "$PROJECT_DIR/tests/test_speech_rate.translated.translated.json" \
-          "$PROJECT_DIR/tests/test_speech_rate.translated.srt" \
-          "$PROJECT_DIR/tests/test_speech_rate.translated.quality.json" \
-          "$PROJECT_DIR/tests/speech_rate_report.json" \
-          "$PROJECT_DIR/tests/pipeline_test_results.json" \
-          "$PROJECT_DIR/tests/pipeline_test_viewer.html" \
-          "$PROJECT_DIR/tests/test_timestamps.json" \
-          "$PROJECT_DIR/tests/pipeline.log"
+    # Clean outputs again immediately before the pipeline run (the same
+    # clean_outputs() pass that already ran before the first stage).
+    clean_outputs
 
     # Run the test and capture output (with the translation model picked above)
     pipeline_args=("$TEST_INPUT" "$TEST_OUTPUT" --verbose)

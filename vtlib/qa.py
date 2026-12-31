@@ -56,8 +56,10 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
     Round 1 synthesizes every unit (batched). With `slots` (seconds available per
     unit, i.e. until the next unit starts), a unit that would need more than
     FIT_COMFORT_SPEED is re-synthesized right away with the fast-pace instruction
-    (named speakers only). With `verify`, every unit is transcribed back with ASR and
-    scored against its text.
+    (named speakers only). Clone units over comfort get a plain re-rendition
+    instead: the voice-clone path takes no instruction, so fidelity is preserved
+    and placement tempo handles the residual overflow. With `verify`, every unit
+    is transcribed back with ASR and scored against its text.
 
     Then the translator fixes what failed: misheard units are re-translated with
     feedback (meaning-focused - never a length demand). Units too long at the max
@@ -91,6 +93,11 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
     comfort = min(FIT_COMFORT_SPEED, max_speedup)   # above this, try the fast pace
     clone = str(speaker).strip().lower() == "clone"
     can_fast = bool(slots) and bool(fast_instruct) and not clone
+    # The voice-clone path (generate_voice_clone) takes no instruct parameter,
+    # so a fast-pace instruction would be silently dropped for Clone. Instead,
+    # Clone units over comfort get a plain re-rendition (fidelity preserved);
+    # placement tempo handles any residual overflow.
+    clone_rerender = clone and bool(slots)
 
     def _instruct_for(i: int, fast: bool) -> str:
         """Fast-pace instruction wins for fit; questions get rising intonation."""
@@ -155,6 +162,25 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                         if res is not None and len(res[0]) / res[1] < dur(i):
                             cur_audio[i] = res
                             cur_fast[i] = True
+                            cur_phrases[i] = p
+            elif clone_rerender:
+                rerender = [i for i in todo
+                            if cur_audio[i] is not None and need(i) > comfort]
+                if rerender:
+                    log(f"  {len(rerender)} Clone unit(s) need more than x{comfort:.2f} to fit: "
+                        "the voice-clone path has no fast-pace instruction, so "
+                        "re-rendering (clone fidelity preserved); placement tempo "
+                        "handles any residual overflow ...", verbose)
+                    ph2: list = [None] * len(rerender)
+                    results = synthesize_units(tts_model, [cur_text[i] for i in rerender], speaker,
+                                                target_lang, ref_audio,
+                                                instructs=[_instruct_for(i, False) for i in rerender],
+                                                phrase_level=phrase_level, verbose=verbose,
+                                                speakers=[unit_speakers[i] for i in rerender] if unit_speakers else None,
+                                                phrase_timings=ph2, ref_text=ref_text)
+                    for i, res, p in zip(rerender, results, ph2):
+                        if res is not None and len(res[0]) / res[1] < dur(i):
+                            cur_audio[i] = res
                             cur_phrases[i] = p
             if slots:
                 # TTS durations vary by up to ~20% between samples of the same text, so a
@@ -351,6 +377,8 @@ def step_track_qa(
     unit_speakers: list[str] | None = None,
     asr_model=None,
     ref_text: str | None = None,
+    max_attempts: int = FINAL_QA_MAX_ATTEMPTS,
+    retry_only: set[int] | None = None,
 ) -> tuple[np.ndarray, int, list[str], list[dict], bool, dict]:
     """Verify the assembled track with an ASR round-trip; retry units that don't match.
 
@@ -368,6 +396,10 @@ def step_track_qa(
     the ASR model: `asr_model`, when given, is a caller-loaded model shared across
     the QA stages; it is used as-is and never freed here (the caller owns it).
 
+    With `retry_only` (0-based indices, from a prior final-track verification),
+    only those units are eligible for re-translation; every unit is still scored,
+    and `all_passed` reports whether none of the restricted set failed.
+
     Returns (full_wav, sr, translated, placements, all_passed, report): report
     describes the last round's per-unit WER/CER evidence (always populated, not
     only on failure) so the quality sidecar can show what survived placement.
@@ -378,8 +410,8 @@ def step_track_qa(
     fast_flags = fast_flags or [False] * n
     report: dict = {"attempts": 0, "units": []}
 
-    for attempt in range(1, FINAL_QA_MAX_ATTEMPTS + 1):
-        log(f"Track QA round {attempt}/{FINAL_QA_MAX_ATTEMPTS}: "
+    for attempt in range(1, max_attempts + 1):
+        log(f"Track QA round {attempt}/{max_attempts}: "
             f"transcribing assembled track ({n} unit window(s)) ...", verbose)
 
         # 1) Transcribe each unit where it plays in the assembled track. A
@@ -437,13 +469,15 @@ def step_track_qa(
             if not _qa_passes(m):
                 failed.append(i)
 
+        if retry_only is not None:
+            failed = [i for i in failed if i in retry_only]
         if not failed:
             log("Track QA: all units verified", verbose)
             all_passed = True
             break
-        if attempt >= FINAL_QA_MAX_ATTEMPTS:
+        if attempt >= max_attempts:
             log(f"Track QA: {len(failed)} unit(s) still failing after "
-                f"{FINAL_QA_MAX_ATTEMPTS} rounds — using best effort", verbose)
+                f"{max_attempts} rounds — using best effort", verbose)
             break
 
         # 3) Re-translate failing units, re-synthesize, rebuild. A retry that would
@@ -527,6 +561,98 @@ def step_track_qa(
     return full_wav, sr, translated, placements, all_passed, report
 
 
+def step_repair_final_track(
+    full_wav: np.ndarray,
+    sr: int,
+    chunk_audios: list,
+    translated: list[str],
+    source_chunks: list[str],
+    placements: list[dict],
+    langs: tuple[str, str],
+    speaker: str,
+    ref_audio: str | None,
+    assemble: Callable[[list], tuple[np.ndarray, int, list[dict]]],
+    mix: Callable[[np.ndarray, int], tuple[np.ndarray, np.ndarray, np.ndarray]],
+    translate_model_path: Path,
+    asr_model_path: Path,
+    tts_model_paths: tuple[Path, Path],
+    device: str,
+    dtype,
+    verbose: bool,
+    brief: str = "",
+    fast_flags: list[bool] | None = None,
+    phrase_level: bool = True,
+    slots: list[float] | None = None,
+    max_tempo_shift: float = TEMPO_MAX_SHIFT,
+    unit_speakers: list[str] | None = None,
+    asr_model=None,
+    ref_text: str | None = None,
+    min_coverage: float = FINAL_TRACK_MIN_COVERAGE,
+    min_similarity: float = FINAL_TRACK_MIN_SIMILARITY,
+) -> tuple[np.ndarray, int, np.ndarray, np.ndarray, list, list[str], list[dict], dict]:
+    """Mix, verify, and - on failure - run one repair pass over failed windows only.
+
+    The mix/verify sequence both pipeline entry points need: `mix` maps the
+    assembled track to (mix, level-matched dub, bed). If the final-track gate
+    fails with localized failed windows, one track-QA pass
+    (step_track_qa with `retry_only` = those windows, `max_attempts=2` so there
+    is exactly one re-translate/re-synthesize round, length-capped at 1.1x as
+    in step_track_qa) repairs only those units; the track is then re-mixed and
+    re-verified. Passing windows are never re-translated. If the repair changes
+    nothing (e.g. no usable re-translation), the previous audio is kept and the
+    re-verified report still reports `passed: False`.
+
+    Returns (full_wav, sr, dub_wav, bed_wav, chunk_audios, translated,
+    placements, final_verification). The verification report always carries
+    `repaired` (bool), `repair_attempts` (0 or 1) and `repaired_units`
+    (1-based); after a repair it also carries `pre_repair_failed_units`.
+    """
+    full_wav, dub_wav, bed_wav = mix(full_wav, sr)
+    report = step_verify_final_track(dub_wav, sr, translated, placements, langs,
+                                     asr_model_path, device, dtype, verbose,
+                                     min_coverage=min_coverage,
+                                     min_similarity=min_similarity, asr_model=asr_model)
+    report["repaired"] = False
+    report["repair_attempts"] = 0
+    report["repaired_units"] = []
+    if report.get("passed"):
+        return full_wav, sr, dub_wav, bed_wav, chunk_audios, translated, placements, report
+
+    failed_idx = {u - 1 for u in report.get("failed_units", [])
+                  if 1 <= u <= len(translated)}
+    if not failed_idx:
+        log("Final-track verification failed but no unit windows failed; "
+            "nothing to repair", verbose)
+        return full_wav, sr, dub_wav, bed_wav, chunk_audios, translated, placements, report
+
+    log(f"Final-track verification failed on unit(s) "
+        f"{sorted(i + 1 for i in failed_idx)} — running one repair pass ...", verbose)
+    before_text = list(translated)
+    before_audio = [id(a) for a in chunk_audios]
+    (full_wav, sr, translated, placements, _all_passed,
+     _repair_report) = step_track_qa(
+        full_wav, sr, chunk_audios, translated, source_chunks, placements,
+        langs, speaker, ref_audio, assemble, translate_model_path, asr_model_path,
+        tts_model_paths, device, dtype, verbose, brief,
+        fast_flags=fast_flags, phrase_level=phrase_level, slots=slots,
+        max_tempo_shift=max_tempo_shift, unit_speakers=unit_speakers,
+        asr_model=asr_model, ref_text=ref_text, max_attempts=2,
+        retry_only=failed_idx)
+    changed = [i + 1 for i in range(len(translated))
+               if translated[i] != before_text[i]
+               or i >= len(before_audio) or id(chunk_audios[i]) != before_audio[i]]
+    full_wav, dub_wav, bed_wav = mix(full_wav, sr)
+    new_report = step_verify_final_track(dub_wav, sr, translated, placements, langs,
+                                         asr_model_path, device, dtype, verbose,
+                                         min_coverage=min_coverage,
+                                         min_similarity=min_similarity, asr_model=asr_model)
+    new_report["repaired"] = bool(changed)
+    new_report["repair_attempts"] = 1
+    new_report["repaired_units"] = changed
+    new_report["pre_repair_failed_units"] = report.get("failed_units", [])
+    return full_wav, sr, dub_wav, bed_wav, chunk_audios, translated, placements, new_report
+
+
 def _word_coverage(expected: str, heard: str) -> float:
     """Fraction of the expected words that appear (in order) in the heard text.
 
@@ -569,9 +695,10 @@ def step_verify_final_track(
         intended translation (similarity is reported for reference only).
 
     Every unit's placement window is always transcribed too, to localize failures
-    to specific units ("unit 23 cut off"). Read-only: repairs happen in
-    step_speech_qa / step_track_qa; this gate reports what survived to the final
-    track. The pipeline merges the report into the quality sidecar and, under
+    to specific units ("unit 23 cut off"). Read-only itself: repairs happen in
+    step_speech_qa / step_track_qa, and step_repair_final_track re-runs one
+    restricted track-QA pass over this gate's failed windows after a failure.
+    The pipeline merges the report into the quality sidecar and, under
     --strict-qa, fails the run when `passed` is False.
     """
     source_lang, target_lang = langs

@@ -68,6 +68,8 @@ Tests:
 
 ## Phase 3 — Repair loop after final verification
 
+Status: code done 2026-12-30 (`step_repair_final_track` in `vtlib/qa.py`, wired into both pipeline entry points; `tests/test_verify_repair.py` model-free). Model gate (coverage ≥ 75% / failed windows vs [18, 43]) pending a user-run full pipeline — see handoff commands.
+
 `step_verify_final_track` is read-only and fails every run (coverage 61–66%)
 while track QA passes, because track-QA retries are length-capped at 1.1×.
 
@@ -88,6 +90,8 @@ Tests:
   vs baseline [18, 43] on `tests/test_speech_rate.mkv`.
 
 ## Phase 4 — Fast pace for Clone and earlier
+
+Status: code done 2026-12-30. Clone has no instruct parameter on the voice-clone path, so over-comfort Clone units get a logged plain re-rendition (fidelity preserved, `fast` stays False) instead of a silently-dropped fast-pace instruction; second rendition already keeps the fast instruction. Covered by `tests/test_qa_batch.py::test_speech_qa_fast_pace`. Model gate (17 overflow units) pending a user-run eval.
 
 Fast-pace re-synthesis triggers above ×1.15 comfort, but Clone mode is
 excluded (`can_fast`, `vtlib/qa.py`), and 17 units still overflow ×1.30
@@ -138,6 +142,8 @@ Tests:
   separation time budget.
 
 ## Phase 7 — Hygiene
+
+Status: code done 2026-12-30: `run_tests.sh` required-suite manifest (fails on a missing file) with `tests/test_verify_repair.py` wired in; `docs/DUBBING_QUALITY_PLAN.md` marked superseded. Default-model/README sync remains via the Phase 0 test.
 
 - `run_tests.sh`: replace per-suite `if [ -f … ]` guards with a required-suite
   manifest that fails when a listed test file is missing; wire

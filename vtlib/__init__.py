@@ -40,7 +40,8 @@ from .output import (step_write_timestamps, step_write_translated, step_write_su
 from .units import (Word, DubUnit, restore_punctuation, repair_word_timings, build_dub_units,
                     subtitle_cues, wrap_cue_lines)
 from .mux import step_mux
-from .qa import step_speech_qa, step_track_qa, step_verify_final_track
+from .qa import (step_speech_qa, step_track_qa, step_verify_final_track,
+                 step_repair_final_track)
 
 __all__ = [
     # Config and constants
@@ -108,4 +109,5 @@ __all__ = [
     
     # QA loops
     "step_speech_qa", "step_track_qa", "step_verify_final_track",
+        "step_repair_final_track",
 ]

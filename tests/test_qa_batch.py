@@ -557,7 +557,59 @@ def test_maybe_condense() -> None:
           "never invent" in sys_txt)
 
 
+def test_speech_qa_fast_pace() -> None:
+    print("step_speech_qa fast-pace / Clone re-render:")
+    import vtlib.qa as qa
+    from vtlib.config import FAST_PACE_INSTRUCT
+
+    SR = 100
+    texts = ["first line", "short", "third line"]
+    sources = ["First line.", "Short.", "Third line."]
+
+    def _run(speaker: str, scripted: list[list[float]]) -> tuple[list, list, list]:
+        calls: list[tuple[list[str], list[str], str]] = []
+
+        def fake_synthesize(model, texts_, speaker_, language, ref_audio=None, **k):  # noqa: ARG001
+            calls.append((list(texts_), list(k.get("instructs") or []), speaker_))
+            durations = scripted.pop(0)
+            if k.get("phrase_timings") is not None:
+                k["phrase_timings"][:] = [None] * len(texts_)
+            return [(np.zeros(int(d * SR), dtype=np.float32), SR) for d in durations]
+
+        real = (qa._load_tts_model, qa.synthesize_units)
+        qa._load_tts_model = lambda *a, **k: object()  # noqa: ARG005
+        qa.synthesize_units = fake_synthesize
+        try:
+            texts_out, audios, kept, meta = qa.step_speech_qa(
+                list(texts), list(sources), ("English", "Russian"), speaker,
+                "ref.wav" if speaker == "Clone" else None,
+                Path("unused"), Path("unused"), (Path("a"), Path("b")),
+                "cpu", None, False, slots=[1.0] * 3, verify=False)
+        finally:
+            qa._load_tts_model, qa.synthesize_units = real
+        return calls, meta, kept
+
+    # Clone: units 0 (need 2.0) and 2 (need 1.2) are over the 1.15 comfort;
+    # the re-render is shorter, but must not be marked fast (no instruct exists).
+    calls, meta, kept = _run("Clone", [[2.0, 0.5, 1.2], [1.0, 1.0]])
+    check("Clone: over-comfort units re-rendered", len(calls) == 2 and calls[1][0] == ["first line", "third line"],
+          repr(calls))
+    check("Clone: re-render kept the shorter audio",
+          abs(meta[0]["natural"] - 1.0) < 1e-9 and abs(meta[2]["natural"] - 1.0) < 1e-9, repr(meta))
+    check("Clone: re-rendered units are not marked fast",
+          all(not m["fast"] for m in meta), repr(meta))
+    check("Clone: fitting unit not re-rendered", kept == [0, 1, 2])
+
+    # Named speaker: same geometry takes the fast-pace instruction and is marked fast.
+    calls, meta, _kept = _run("Riley", [[2.0, 0.5, 1.2], [1.0, 1.0]])
+    check("named speaker: fast-pace instruction on the re-render",
+          len(calls) == 2 and calls[1][1] == [FAST_PACE_INSTRUCT] * 2, repr(calls))
+    check("named speaker: re-rendered units marked fast",
+          meta[0]["fast"] and not meta[1]["fast"] and meta[2]["fast"], repr(meta))
+
+
 def main() -> int:
+    test_speech_qa_fast_pace()
     test_generate_batch()
     test_generate_batch_bounded_and_oom_split()
     test_transcribe_batch()

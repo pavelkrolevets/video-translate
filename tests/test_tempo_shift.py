@@ -235,9 +235,29 @@ def test_truncation_ratchet_default() -> None:
           and pl_180[0]["cut"] < 1e-6, f"speed={pl_180[0]['speed']:.4f}")
     # Without tempo matching there is no ratchet at all.
     _, _, pl_nat = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
-                                  total_duration=6.0, verbose=False, tempo_match=False)
+                                   total_duration=6.0, verbose=False, tempo_match=False)
     check("tempo match off: no ratchet", abs(pl_nat[0]["speed"] - 1.0) < 1e-9
           and pl_nat[0]["cut"] > 0.5, f"speed={pl_nat[0]['speed']:.3f} cut={pl_nat[0]['cut']:.2f}s")
+    # Nothing lost at the plain cap: no ratchet, natural speed, no ratchet log.
+    import contextlib, io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _, _, pl_ok = place_dub_units([_sine(2.0)], starts=[0.0], ends=[10.0],
+                                      next_starts=[10.0], total_duration=10.0,
+                                      verbose=True, tempo_match=True)
+    check("nothing lost: no ratchet, natural speed",
+          abs(pl_ok[0]["speed"] - 1.0) < 1e-9 and pl_ok[0]["cut"] < 1e-9
+          and "ratcheted" not in buf.getvalue(),
+          f"speed={pl_ok[0]['speed']:.3f} cut={pl_ok[0]['cut']:.2f}s out={buf.getvalue()!r}")
+    # Exhausted ceiling: the still-truncated warning is emitted.
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _, _, _ = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
+                                  total_duration=6.0, verbose=True, tempo_match=True,
+                                  tail_max_speedup=1.55)
+    check("exhausted ceiling warns about truncation",
+          "still runs past the end of the media" in buf.getvalue(),
+          f"out={buf.getvalue()!r}")
 
 
 def test_placements_json_serializable() -> None:
