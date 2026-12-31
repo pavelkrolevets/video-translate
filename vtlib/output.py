@@ -12,7 +12,8 @@ from .units import subtitle_cues, wrap_cue_lines
 
 def step_write_timestamps(asr_result, output_path: Path, verbose: bool,
                           speaker_segments: list[tuple[float, float, str]] | None = None,
-                          repaired_runs: int = 0) -> Path | None:
+                          repaired_runs: int = 0,
+                          sidecar_dir: Path | None = None) -> Path | None:
     """Write word/segment-level timestamps next to the output (sidecar JSON).
 
     Args:
@@ -56,14 +57,15 @@ def step_write_timestamps(asr_result, output_path: Path, verbose: bool,
                 for start, end, speaker in speaker_segments
             ]
         }
-    sidecar = output_path.parent / (output_path.stem + ".timestamps.json")
+    sidecar = (Path(sidecar_dir) if sidecar_dir else output_path.parent) / (output_path.stem + ".timestamps.json")
     sidecar.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"Wrote timestamps: {sidecar} ({len(items)} items)", verbose)
     return sidecar
 
 def step_write_translated(translated: list[str], chunk_ranges: list[tuple[float, float]],
                           output_path: Path, language: str, verbose: bool,
-                          extra: list[dict] | None = None) -> Path | None:
+                          extra: list[dict] | None = None,
+                          sidecar_dir: Path | None = None) -> Path | None:
     """Write translated text with per-chunk timing next to the output (sidecar JSON).
 
     `extra`, when given, is merged into each chunk's entry (e.g. the source text and
@@ -90,13 +92,14 @@ def step_write_translated(translated: list[str], chunk_ranges: list[tuple[float,
         "text": " ".join(t for t in translated if t.strip()),
         "items": entries,
     }
-    sidecar = output_path.parent / (output_path.stem + ".translated.json")
+    sidecar = (Path(sidecar_dir) if sidecar_dir else output_path.parent) / (output_path.stem + ".translated.json")
     sidecar.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"Wrote translated text: {sidecar} ({len(entries)} chunks)", verbose)
     return sidecar
 
 def step_write_subtitles(translated: list[str], chunk_ranges: list[tuple[float, float]],
-                         output_path: Path, language: str, verbose: bool) -> Path | None:
+                         output_path: Path, language: str, verbose: bool,
+                         sidecar_dir: Path | None = None) -> Path | None:
     """Write an SRT file with timing ranges next to the output.
 
     Each cue's text is word-wrapped into lines of at most SUBTITLE_LINE_MAX_CHARS
@@ -127,7 +130,8 @@ def step_write_subtitles(translated: list[str], chunk_ranges: list[tuple[float, 
         log("No subtitle text to write.", verbose)
         return None
 
-    subtitle_path = output_path.with_suffix(".srt")
+    subtitle_path = ((Path(sidecar_dir) if sidecar_dir else output_path.parent)
+                     / (output_path.stem + ".srt"))
     subtitle_path.write_text("\n".join(srt_lines), encoding="utf-8")
     log(f"Wrote subtitles: {subtitle_path} ({cue_number} entries)", verbose)
     return subtitle_path
@@ -135,7 +139,8 @@ def step_write_subtitles(translated: list[str], chunk_ranges: list[tuple[float, 
 
 def step_write_unit_subtitles(translated: list[str], spans: list[tuple[float, float]],
                               output_path: Path, language: str, verbose: bool,
-                              phrase_timings: list | None = None) -> Path | None:
+                              phrase_timings: list | None = None,
+                              sidecar_dir: Path | None = None) -> Path | None:
     """Write subtitles for dubbing units: each unit's translation split into readable cues.
 
     A unit (a whole sentence) is split into cues of at most two lines, cutting at
@@ -182,5 +187,5 @@ def step_write_unit_subtitles(translated: list[str], spans: list[tuple[float, fl
                     continue
         cues.extend(subtitle_cues(text, start, end, max_cue_chars))
     return step_write_subtitles([c[0] for c in cues], [(c[1], c[2]) for c in cues],
-                                output_path, language, verbose)
+                                output_path, language, verbose, sidecar_dir=sidecar_dir)
 

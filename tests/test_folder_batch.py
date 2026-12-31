@@ -299,8 +299,9 @@ def test_folder_info_endpoint() -> None:
         # actual translated files, so it counts as remaining again.
         ckpt = {"version": 1, "folder": str(folder),
                 "completed": ["c.wav"], "options": {"language": "Russian"}}
-        (folder / ".translate_checkpoint.json").write_text(
-            json.dumps(ckpt), encoding="utf-8")
+        ws_ckpt = folder / ".translate" / "checkpoint.json"
+        ws_ckpt.parent.mkdir(parents=True, exist_ok=True)
+        ws_ckpt.write_text(json.dumps(ckpt), encoding="utf-8")
 
         resp = client.get("/folder-info", query_string={"path": str(folder)})
         check("GET /folder-info returns 200", resp.status_code == 200,
@@ -319,8 +320,7 @@ def test_folder_info_endpoint() -> None:
               str(cp))
 
         # Corrupt checkpoint: reported as invalid, the call still succeeds.
-        (folder / ".translate_checkpoint.json").write_text("{not json",
-                                                           encoding="utf-8")
+        ws_ckpt.write_text("{not json", encoding="utf-8")
         resp = client.get("/folder-info", query_string={"path": str(folder)})
         data = resp.get_json()
         cp = data.get("checkpoint", {})
@@ -332,12 +332,24 @@ def test_folder_info_endpoint() -> None:
 
         # A checkpoint written for another folder is invalid.
         ckpt["folder"] = "/some/other/folder"
-        (folder / ".translate_checkpoint.json").write_text(
-            json.dumps(ckpt), encoding="utf-8")
+        ws_ckpt.write_text(json.dumps(ckpt), encoding="utf-8")
         resp = client.get("/folder-info", query_string={"path": str(folder)})
         data = resp.get_json()
         check("mismatched checkpoint folder -> invalid",
               not data.get("checkpoint", {}).get("valid"), str(data))
+
+        # Legacy root checkpoint (pre-.translate/ runs) is still reported.
+        ws_ckpt.unlink()
+        ckpt["folder"] = str(folder)
+        ckpt["completed"] = ["c.wav"]
+        (folder / ".translate_checkpoint.json").write_text(
+            json.dumps(ckpt), encoding="utf-8")
+        resp = client.get("/folder-info", query_string={"path": str(folder)})
+        data = resp.get_json()
+        check("legacy root checkpoint still valid",
+              data.get("checkpoint", {}).get("valid")
+              and data.get("checkpoint", {}).get("completed") == 1, str(data))
+        (folder / ".translate_checkpoint.json").unlink()
 
         resp = client.get("/folder-info",
                           query_string={"path": str(folder / "missing")})
@@ -409,7 +421,7 @@ def test_ui_folder_plumbing() -> None:
 
 
 def test_batch_state_file() -> None:
-    print("batch state file (.translate_state.json in the folder):")
+    print("batch state file (.translate/state.json in the folder):")
     with tempfile.TemporaryDirectory() as td:
         folder = Path(td)
         for name in ("z.mkv", "a.mkv", "m.mp4"):
@@ -421,9 +433,11 @@ def test_batch_state_file() -> None:
 
         def stub_run_one(a) -> int:
             rc = results.get(str(a.input.name), 0)
-            if rc == 0:  # simulate run_one's outputs next to the source
+            if rc == 0:  # simulate run_one's outputs: MKV next to source,
+                # sidecars + dubcache in .translate/files/<stem>/
                 (folder / (a.input.stem + ".translated.mkv")).write_bytes(b"dub")
-                (folder / (a.input.stem + ".translated.dubcache")).mkdir()
+                (folder / ".translate" / "files" / a.input.stem
+                 / (a.input.stem + ".translated.dubcache")).mkdir(parents=True)
             return rc
 
         old_run_one = pipeline.run_one
@@ -436,17 +450,20 @@ def test_batch_state_file() -> None:
             pipeline.run_one = old_run_one
 
         check("batch with a failure returns 1", rc == 1, f"rc={rc}")
-        state_path = folder / ".translate_state.json"
-        check("state file written inside the folder", state_path.is_file(), str(state_path))
+        state_path = folder / ".translate" / "state.json"
+        check("state file written inside .translate/", state_path.is_file(), str(state_path))
+        check("no legacy state file at the folder root",
+              not (folder / ".translate_state.json").exists())
         state = json.loads(state_path.read_text(encoding="utf-8"))
         check("state records done files", state.get("done") == ["m.mp4", "z.mkv"], str(state))
         check("state records the failure", len(state.get("failed", [])) == 1
               and state["failed"][0].startswith("a.mkv"), str(state))
-        check("state lists in-folder temp files (dubcaches)",
-              state.get("temp_files") == ["m.translated.dubcache", "z.translated.dubcache"],
+        check("state lists workspace temp files (dubcaches)",
+              state.get("temp_files") == ["files/m/m.translated.dubcache",
+                                          "files/z/z.translated.dubcache"],
               str(state))
         check("checkpoint kept after a failure",
-              (folder / ".translate_checkpoint.json").exists())
+              (folder / ".translate" / "checkpoint.json").exists())
 
         # Finish the batch without --resume: a.mkv is retried (no output yet),
         # the state file persists and the checkpoint is removed on success.
@@ -464,7 +481,7 @@ def test_batch_state_file() -> None:
               sorted(state.get("done", [])) == ["a.mkv", "m.mp4", "z.mkv"]
               and state.get("failed") == [], str(state))
         check("checkpoint removed on success",
-              not (folder / ".translate_checkpoint.json").exists())
+              not (folder / ".translate" / "checkpoint.json").exists())
 
         # A stale checkpoint claiming a.mkv done (output deleted) must not
         # skip re-translating it: done-ness is reconciled against outputs.
@@ -475,8 +492,8 @@ def test_batch_state_file() -> None:
         args2, code, err = parse(["--folder", str(folder), "--resume"])
         assert code == 0, err
         ckpt["options"] = pipeline._batch_options_fingerprint(args2)
-        (folder / ".translate_checkpoint.json").write_text(
-            json.dumps(ckpt), encoding="utf-8")
+        ws_ckpt = folder / ".translate" / "checkpoint.json"
+        ws_ckpt.write_text(json.dumps(ckpt), encoding="utf-8")
         seen = []
         def stub2(a) -> int:
             seen.append(str(a.input.name))
@@ -505,7 +522,9 @@ def test_folder_info_state() -> None:
         state = {"version": 1, "folder": str(folder), "updated_at": 123.0,
                  "total": 2, "done": ["a.mkv", "b.mp4"], "failed": ["a.mkv: boom"],
                  "options": None, "temp_files": ["b.translated.dubcache"]}
-        (folder / ".translate_state.json").write_text(json.dumps(state), encoding="utf-8")
+        state_path = folder / ".translate" / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state), encoding="utf-8")
         (folder / "b.translated.mkv").write_bytes(b"dub")
         resp = client.get("/folder-info", query_string={"path": str(folder)})
         data = resp.get_json()

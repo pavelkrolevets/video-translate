@@ -1664,7 +1664,7 @@ def status(job_id: str):
 def stop_job(job_id: str):
     """Stop a running (or queued) job by killing the pipeline's process tree.
 
-    Folder batches keep a checkpoint (.translate_checkpoint.json) listing every
+    Folder batches keep a checkpoint (.translate/checkpoint.json) listing every
     completed file, so a stopped batch can be continued with /resume.
     """
     with _JOB_LOCK:
@@ -2640,20 +2640,22 @@ def folder_info():
     # output; a 2s window keeps the cost down without hiding a just-finished
     # file for long. The key includes the checkpoint/state file mtime/size as
     # well - overwriting an existing file does not change the directory mtime.
+    def _stat_sig(p: Path) -> tuple[float, int]:
+        try:
+            st = p.stat()
+            return (st.st_mtime, st.st_size)
+        except OSError:
+            return (0.0, 0)
+
     try:
         folder_mtime = folder.stat().st_mtime
     except OSError:
         folder_mtime = 0.0
-    try:
-        _ckpt_stat = (folder / ".translate_checkpoint.json").stat()
-        ckpt_sig = (_ckpt_stat.st_mtime, _ckpt_stat.st_size)
-    except OSError:
-        ckpt_sig = (0.0, 0)
-    try:
-        _state_stat = (folder / ".translate_state.json").stat()
-        state_sig = (_state_stat.st_mtime, _state_stat.st_size)
-    except OSError:
-        state_sig = (0.0, 0)
+    # Checkpoint/state live in <folder>/.translate/ (legacy root files are
+    # still read as a fallback); the cache key watches both locations.
+    _ws_dir = folder / ".translate"
+    ckpt_sig = _stat_sig(_ws_dir / "checkpoint.json") + _stat_sig(folder / ".translate_checkpoint.json")
+    state_sig = _stat_sig(_ws_dir / "state.json") + _stat_sig(folder / ".translate_state.json")
     cached = _FOLDER_INFO_CACHE.get(str(folder))
     if cached and time.time() - cached[0] < 2.0 \
             and cached[1] == (folder_mtime, ckpt_sig, state_sig):
@@ -2665,19 +2667,27 @@ def folder_info():
 
     # pipeline.CHECKPOINT_NAME / STATE_NAME, hardcoded because pipeline.py
     # pulls in the whole ML stack and cannot be imported from the web app.
-    ckpt_path = folder / ".translate_checkpoint.json"
+    # New location first (.translate/), legacy root file as fallback.
+    def _read_folder_record(new_path: Path, legacy_path: Path):
+        for p in (new_path, legacy_path):
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    data = None
+                return data, True
+        return None, False
+
+    ckpt_data, ckpt_exists = _read_folder_record(_ws_dir / "checkpoint.json",
+                                                  folder / ".translate_checkpoint.json")
     ckpt = {"exists": False, "valid": False, "completed": 0, "options": None}
-    if ckpt_path.exists():
+    if ckpt_exists:
         ckpt["exists"] = True
-        try:
-            data = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = None
-        if (isinstance(data, dict) and data.get("version") == 1
-                and data.get("folder") == str(folder)):
+        if (isinstance(ckpt_data, dict) and ckpt_data.get("version") in (1, 2)
+                and ckpt_data.get("folder") == str(folder)):
             ckpt["valid"] = True
-            ckpt["completed"] = len({str(n) for n in data.get("completed", [])})
-            ckpt["options"] = data.get("options")
+            ckpt["completed"] = len({str(n) for n in ckpt_data.get("completed", [])})
+            ckpt["options"] = ckpt_data.get("options")
 
     # Reconcile on every pick: done means the <stem>.translated.mkv actually
     # sits next to the source. The checkpoint/state files record what a
@@ -2692,17 +2702,15 @@ def folder_info():
 
     # Persistent in-folder state (kept even after a clean batch, unlike the
     # checkpoint): done/failed lists, options, and the intermediate
-    # (dubcache) directories the batch left inside the folder.
-    state_path = folder / ".translate_state.json"
+    # (dubcache / work) directories the batch left inside .translate/.
+    state_data, state_exists = _read_folder_record(_ws_dir / "state.json",
+                                                    folder / ".translate_state.json")
     state = {"exists": False, "valid": False, "done": 0, "failed": [],
              "total": None, "updated_at": None, "temp_files": [], "stale": False}
-    if state_path.exists():
+    if state_exists:
         state["exists"] = True
-        try:
-            data = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = None
-        if (isinstance(data, dict) and data.get("version") == 1
+        data = state_data
+        if (isinstance(data, dict) and data.get("version") in (1, 2)
                 and data.get("folder") == str(folder)):
             state["valid"] = True
             state_done = {str(n) for n in data.get("done", [])}

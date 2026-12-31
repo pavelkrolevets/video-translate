@@ -104,6 +104,8 @@ REQUIRED_TEST_FILES=(
   "tests/test_source_language.py"
   "tests/test_adaptive_chunking.py"
   "tests/test_folder_batch.py"
+  "tests/test_workspace.py"
+  "tests/test_resume_run_one.py"
   "tests/test_folder_picker.py"
   "tests/test_stop_resume.py"
   "tests/test_ui_polish.py"
@@ -513,6 +515,20 @@ echo
 echo "Running folder-batch tests..."
 stage_begin "Folder-batch tests"
 if "$PY" tests/test_folder_batch.py; then stage_end 0; else stage_end 1; fi
+echo
+
+# --- Workspace tests (model-free: the .translate/ layout, batch checkpoints and
+# per-file stage checkpoints with resume validation). No GPU.
+echo "Running workspace tests..."
+stage_begin "Workspace tests"
+if "$PY" tests/test_workspace.py; then stage_end 0; else stage_end 1; fi
+echo
+
+# --- Resume run_one tests (model-free: real run_one/run_batch with stubbed
+# model stages, killed at each stage and resumed from its checkpoint). No GPU.
+echo "Running resume run_one tests..."
+stage_begin "Resume run_one tests"
+if "$PY" tests/test_resume_run_one.py; then stage_end 0; else stage_end 1; fi
 echo
 
 # --- Folder-picker tests (model-free: the server-side native folder dialog and the

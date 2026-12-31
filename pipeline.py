@@ -99,6 +99,11 @@ from vtlib.config import (PLACEMENT_GAP, PLACEMENT_TAIL_MAX_SPEEDUP,
 from vtlib.tts import synthesize_units
 from vtlib.update import (plan_update, assemble_update_audios, UpdateError, RESYNTH,
                           auto_update_decision)
+from vtlib import workspace as _ws
+from vtlib.workspace import (
+    deserialize_asr, deserialize_synthesis, load_file_checkpoint, serialize_asr,
+    serialize_synthesis, serialize_translation, write_file_checkpoint, write_json_atomic,
+)
 
 
 def device_and_dtype(prefer: str = "auto"):
@@ -441,11 +446,29 @@ def _assign_voices_to_units(units, speaker_segments: list[tuple[float, float, st
     return out
 
 
-def _resolve_run_paths(args, input_path: Path) -> tuple[Path, Path, Path]:
-    """Resolve (output, sidecar, dub cache) paths with the run's rules.
+def _batch_folder_for(args, input_path: Path) -> Path | None:
+    """The picked folder when this run is a batch member, else None.
+
+    run_batch sets `args._batch_folder`; single-file runs never do. Only
+    batch members get the `.translate/` workspace - a single-file run keeps
+    writing sidecars and dub caches next to its input, as before.
+    """
+    folder = getattr(args, "_batch_folder", None)
+    if folder is not None and Path(folder).resolve() == input_path.parent.resolve():
+        return Path(folder).resolve()
+    return None
+
+
+def _resolve_run_paths(args, input_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Resolve (output, sidecar, dub cache, sidecar dir) with the run's rules.
 
     Shared by run_one, run_update and the automatic update check so all three
     agree on where a run's artifacts live. Does not create directories.
+
+    Batch runs put the sidecars and dub cache in
+    `<folder>/.translate/files/<stem>/` (so the picked folder only gains the
+    finished `.translated.mkv`); single-file runs keep them next to the
+    output, which is then also the sidecar dir.
     """
     if args.output:
         output_path = args.output.expanduser()
@@ -458,10 +481,16 @@ def _resolve_run_paths(args, input_path: Path) -> tuple[Path, Path, Path]:
         # Default: write next to the input, leaving the input file untouched.
         output_path = input_path.with_name(input_path.stem + ".translated.mkv")
 
+    folder = _batch_folder_for(args, input_path)
+    if folder is not None:
+        sidecar_dir = _ws.files_dir(folder, input_path)
+        cache_dir = sidecar_dir / (output_path.stem + ".dubcache")
+    else:
+        sidecar_dir = output_path.parent
+        cache_dir = output_path.parent / (output_path.stem + ".dubcache")
     sidecar_path = (args.update_sidecar.expanduser().resolve() if args.update_sidecar
-                    else output_path.parent / (output_path.stem + ".translated.json"))
-    cache_dir = output_path.parent / (output_path.stem + ".dubcache")
-    return output_path, sidecar_path, cache_dir
+                    else sidecar_dir / (output_path.stem + ".translated.json"))
+    return output_path, sidecar_path, cache_dir, sidecar_dir
 
 
 def _capture_dub_stem(dub_wav: np.ndarray, sr: int, temp_dir: Path, verbose: bool):
@@ -484,7 +513,8 @@ def _capture_dub_stem(dub_wav: np.ndarray, sr: int, temp_dir: Path, verbose: boo
         return None
 
 
-def _finalize_dub_stem(stem_path, output_path: Path, target_lufs, sr: int, verbose: bool):
+def _finalize_dub_stem(stem_path, output_path: Path, target_lufs, sr: int, verbose: bool,
+                       sidecar_dir: Path | None = None):
     """Loudness-match the dub stem to the product and park it beside the output.
 
     Normalizes to the product's final target loudness so its level matches the source
@@ -496,7 +526,7 @@ def _finalize_dub_stem(stem_path, output_path: Path, target_lufs, sr: int, verbo
     try:
         if target_lufs is not None:
             normalize_loudness(stem_path, target_lufs, sr, verbose)
-        dest = output_path.parent / (output_path.stem + ".dub.wav")
+        dest = (Path(sidecar_dir) if sidecar_dir else output_path.parent) / (output_path.stem + ".dub.wav")
         shutil.move(str(stem_path), str(dest))
         log(f"Wrote dub-stem sidecar: {dest}", verbose)
     except Exception as e:  # noqa: BLE001
@@ -601,7 +631,7 @@ def run_update(args) -> int:
         return 2
 
     # Resolve the output/sidecar/cache with the same rules as a normal run.
-    output_path, sidecar_path, cache_dir = _resolve_run_paths(args, input_path)
+    output_path, sidecar_path, cache_dir, sidecar_dir = _resolve_run_paths(args, input_path)
     if args.output:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -915,7 +945,8 @@ def run_update(args) -> int:
             target_lufs = max(LOUDNORM_TARGET_RANGE[0], min(LOUDNORM_TARGET_RANGE[1], target_lufs))
             normalize_loudness(translated_wav, target_lufs, sr, verbose)
 
-        _finalize_dub_stem(dub_stem_tmp, output_path, target_lufs, sr, verbose)
+        _finalize_dub_stem(dub_stem_tmp, output_path, target_lufs, sr, verbose,
+                           sidecar_dir=sidecar_dir)
 
         final_wav, final_sr = sf.read(str(translated_wav), dtype="float32", always_2d=False)
         quality_metrics = measure_audio_quality(np.asarray(final_wav, dtype=np.float32),
@@ -928,7 +959,7 @@ def run_update(args) -> int:
         quality_metrics["quality_status"] = (
             "not_checked" if final_verification is None
             else "passed" if final_verification.get("passed") else "failed")
-        quality_path = output_path.parent / (output_path.stem + ".quality.json")
+        quality_path = sidecar_dir / (output_path.stem + ".quality.json")
         quality_path.write_text(json.dumps(quality_metrics, ensure_ascii=False, indent=2),
                                 encoding="utf-8")
         log(f"  Audio quality: peak={quality_metrics['peak_dbfs']:.1f} dBFS, "
@@ -959,7 +990,7 @@ def run_update(args) -> int:
                 **unit_cache_refs(k, u["text"], u["speaker"], u["slot"], None),
             })
         step_write_translated(translated, chunk_ranges, output_path, args.language,
-                              verbose, extra=unit_info)
+                              verbose, extra=unit_info, sidecar_dir=sidecar_dir)
 
         subtitle_path = None
         if not args.no_subtitles:
@@ -967,7 +998,8 @@ def run_update(args) -> int:
                               for u in plan["units"]]
             subtitle_path = step_write_unit_subtitles(
                 translated, [(p["start"], p["end"]) for p in placements],
-                output_path, args.language, verbose, phrase_timings=phrase_timings)
+                output_path, args.language, verbose, phrase_timings=phrase_timings,
+                sidecar_dir=sidecar_dir)
 
         step_mux(input_path, translated_wav, output_path, temp_dir, source_language,
                  args.language, verbose, subtitle_path)
@@ -1007,11 +1039,15 @@ def collect_media_files(folder: Path) -> list[Path]:
     return files
 
 
-# Batch checkpoint: written inside the --folder directory after every completed
-# file, so a stopped batch (the process is killed; nothing runs in-process) can
-# be continued with --resume. Removed when a batch finishes with no failures.
-CHECKPOINT_NAME = ".translate_checkpoint.json"
-CHECKPOINT_VERSION = 1
+# Batch checkpoint: written in <folder>/.translate/checkpoint.json after every
+# completed file, so a stopped batch (the process is killed; nothing runs
+# in-process) can be continued with --resume. Removed when a batch finishes
+# with no failures. Legacy `.translate_checkpoint.json` files at the folder
+# root are still accepted on --resume (see vtlib.workspace.read_batch_checkpoint).
+WORKSPACE_DIRNAME = _ws.WORKSPACE_DIRNAME
+CHECKPOINT_NAME = _ws.CHECKPOINT_NAME
+CHECKPOINT_VERSION = _ws.CHECKPOINT_VERSION
+LEGACY_CHECKPOINT_NAME = _ws.LEGACY_CHECKPOINT_NAME
 
 
 def _batch_options_fingerprint(args) -> dict:
@@ -1027,53 +1063,56 @@ def _batch_options_fingerprint(args) -> dict:
     }
 
 
-def _write_checkpoint(path: Path, folder: Path, args, completed: list[str]) -> None:
-    path.write_text(json.dumps({
-        "version": CHECKPOINT_VERSION,
-        "folder": str(folder),
-        "options": _batch_options_fingerprint(args),
-        "completed": list(completed),
-    }, ensure_ascii=False, indent=1), encoding="utf-8")
+def _write_checkpoint(path: Path, folder: Path, args, completed: list[str],
+                      current: str | None = None) -> None:
+    _ws.write_batch_checkpoint(path, folder, _batch_options_fingerprint(args),
+                               completed, current=current)
 
 
 # Persistent per-folder progress record, unlike the checkpoint it is KEPT after
 # a successful batch, so picking the folder again shows what is done, what
-# failed, and which intermediate (dubcache) directories live inside it.
-STATE_NAME = ".translate_state.json"
-STATE_VERSION = 1
-
-
-def _batch_temp_files(folder: Path, completed: list[str]) -> list[str]:
-    """Intermediate artifacts the batch left inside `folder` for done files.
-
-    run_one's working temp dir is system temp and removed in `finally`; the
-    only intermediates that persist next to the sources are the per-unit
-    dubcaches (`<stem>.translated.dubcache/`, kept for --update).
-    """
-    out = []
-    for name in completed:
-        cache = Path(name).stem + ".translated.dubcache"
-        if (folder / cache).is_dir():
-            out.append(cache)
-    return sorted(out)
+# failed, and which intermediate (dubcache / work) directories live in
+# `.translate/`. Legacy `.translate_state.json` files at the folder root are
+# still readable by the UI (see vtlib.workspace.read_batch_state).
+STATE_NAME = _ws.STATE_NAME
+STATE_VERSION = _ws.STATE_VERSION
+LEGACY_STATE_NAME = _ws.LEGACY_STATE_NAME
 
 
 def _write_state(path: Path, folder: Path, args, completed: list[str],
                  failures: list[str], total: int) -> None:
-    """Atomically rewrite the in-folder state file (tmp file + rename)."""
-    payload = {
-        "version": STATE_VERSION,
-        "folder": str(folder),
-        "updated_at": round(time.time(), 3),
-        "total": total,
-        "done": list(completed),
-        "failed": list(failures),
-        "options": _batch_options_fingerprint(args),
-        "temp_files": _batch_temp_files(folder, completed),
+    _ws.write_batch_state(path, folder, _batch_options_fingerprint(args),
+                          completed, failures, total)
+
+
+def _run_options_fingerprint(args) -> dict:
+    """Every option that shapes a per-file stage checkpoint's artifacts.
+
+    Stricter than the batch fingerprint: a per-file checkpoint is reused only
+    when the exact settings that produced its stages still hold."""
+    return {
+        **_batch_options_fingerprint(args),
+        "no_separate_vocals": bool(args.no_separate_vocals),
+        "no_qa": bool(args.no_qa),
+        "no_full_context": bool(args.no_full_context),
+        "no_phrase_level": bool(args.no_phrase_level),
+        "no_tempo_match": bool(args.no_tempo_match),
+        "max_tempo_shift": float(args.max_tempo_shift),
+        "translate_model": str(args.translate_model),
+        "glossary": str(args.glossary) if args.glossary else None,
     }
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+
+
+def _checkpoint_write(folder: Path, input_path: Path, args, stage: str,
+                      artifacts: dict) -> None:
+    """Record a finished stage for a batch member (best effort: a checkpoint
+    write failure must never fail an otherwise good run)."""
+    try:
+        write_file_checkpoint(folder, input_path, stage=stage,
+                              options=_run_options_fingerprint(args),
+                              input_path=input_path, artifacts=artifacts)
+    except (OSError, ValueError) as e:  # noqa: BLE001
+        log(f"  WARNING: could not write stage checkpoint ({e})", args.verbose)
 
 
 def _batch_output_for(path: Path) -> Path:
@@ -1094,10 +1133,15 @@ def run_batch(args) -> int:
     lines use the file's position among ALL media files in the folder, so a
     resumed or partially-done folder still reports e.g. [batch 4/5].
 
-    A checkpoint (.translate_checkpoint.json in the folder) lists the files that
-    are already translated; it is written after every completed file, kept when
-    the batch is interrupted or has failures (so --resume can continue from it),
-    and removed when everything succeeded.
+    All temp files, sidecars, dub caches and progress records live in
+    `<folder>/.translate/`; only the finished `.translated.mkv` files land
+    next to their sources. The batch checkpoint
+    (`.translate/checkpoint.json`) lists the files that are already
+    translated; it is written after every completed file, kept when the
+    batch is interrupted or has failures (so --resume can continue from it),
+    and removed when everything succeeded. Each file additionally keeps a
+    stage checkpoint in `.translate/work/<stem>/`, so resuming an
+    interrupted file picks up at the next stage instead of starting over.
     """
     folder = args.folder.expanduser().resolve()
     if not folder.is_dir():
@@ -1105,22 +1149,22 @@ def run_batch(args) -> int:
         return 2
 
     verbose = args.verbose
-    ckpt_path = folder / CHECKPOINT_NAME
-    state_path = folder / STATE_NAME
+    _ws.workspace_dir(folder).mkdir(parents=True, exist_ok=True)
+    ckpt_path = _ws.batch_checkpoint_path(folder)
+    state_path = _ws.batch_state_path(folder)
     if args.resume:
         # Validate the checkpoint (existence, folder, options) but do NOT trust
         # its completed list: a file is done only when its <stem>.translated.mkv
         # actually sits next to it (the output may have been deleted since).
-        if not ckpt_path.exists():
-            print(f"ERROR: --resume: no checkpoint ({CHECKPOINT_NAME}) in {folder}; "
+        # New location first, legacy root file as fallback.
+        data, _found = _ws.read_batch_checkpoint(folder)
+        if data is None:
+            print(f"ERROR: --resume: no checkpoint ({WORKSPACE_DIRNAME}/{CHECKPOINT_NAME} "
+                  f"or {LEGACY_CHECKPOINT_NAME}) in {folder}; "
                   "run without --resume to start a fresh batch", file=sys.stderr)
             return 2
-        try:
-            data = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            print(f"ERROR: --resume: unreadable checkpoint: {exc}", file=sys.stderr)
-            return 2
-        if data.get("version") != CHECKPOINT_VERSION or data.get("folder") != str(folder):
+        if data.get("version") not in (1, CHECKPOINT_VERSION) \
+                or data.get("folder") != str(folder):
             print("ERROR: --resume: checkpoint does not match this folder", file=sys.stderr)
             return 2
         if data.get("options") != _batch_options_fingerprint(args):
@@ -1142,6 +1186,7 @@ def run_batch(args) -> int:
             f"nothing to do", verbose)
         _write_state(state_path, folder, args, completed, [], len(all_files))
         ckpt_path.unlink(missing_ok=True)
+        (folder / LEGACY_CHECKPOINT_NAME).unlink(missing_ok=True)
         return 0
 
     log(f"Batch mode: {len(files)} file(s) to translate of {len(all_files)} "
@@ -1157,21 +1202,28 @@ def run_batch(args) -> int:
         pos = all_files.index(path) + 1
         print(f"[batch {pos}/{len(all_files)}] {path.name}", flush=True)
         args.input = path
+        args._batch_folder = folder
+        # Record the in-flight file before starting it: a kill mid-file
+        # leaves the batch checkpoint pointing at it, and its stage
+        # checkpoint records how far it got.
+        _write_checkpoint(ckpt_path, folder, args, completed, current=path.name)
         try:
             rc = run_one(args)
         except Exception as exc:  # noqa: BLE001  (one bad file must not stop the batch)
             log(f"  ERROR: {path.name} failed: {exc}", verbose)
             print(f"[batch failed {pos}/{len(all_files)}] {path.name}", flush=True)
             failures.append(f"{path.name}: {exc}")
+            _write_checkpoint(ckpt_path, folder, args, completed)
+            _write_state(state_path, folder, args, completed, failures, len(all_files))
             continue
         if rc != 0:
             print(f"[batch failed {pos}/{len(all_files)}] {path.name}", flush=True)
             failures.append(f"{path.name}: pipeline exited with code {rc}")
         else:
             completed.append(path.name)
-            _write_checkpoint(ckpt_path, folder, args, completed)
             print(f"[batch done {pos}/{len(all_files)}] {path.name}", flush=True)
             log(f"  Wrote {_batch_output_for(path)}", verbose)
+        _write_checkpoint(ckpt_path, folder, args, completed)
         # Keep the in-folder state current after every file, win or lose.
         _write_state(state_path, folder, args, completed, failures, len(all_files))
 
@@ -1181,9 +1233,10 @@ def run_batch(args) -> int:
         print(f"FAILED: {f}", file=sys.stderr)
     if not failures:
         ckpt_path.unlink(missing_ok=True)
-        log(f"Batch complete — {CHECKPOINT_NAME} removed.", verbose)
+        (folder / LEGACY_CHECKPOINT_NAME).unlink(missing_ok=True)
+        log(f"Batch complete — {WORKSPACE_DIRNAME}/{CHECKPOINT_NAME} removed.", verbose)
     else:
-        log(f"Checkpoint kept at {ckpt_path.name} — re-run with --resume to retry "
+        log(f"Checkpoint kept at {ckpt_path} — re-run with --resume to retry "
             "the failed file(s).", verbose)
     return 1 if failures else 0
 
@@ -1209,10 +1262,11 @@ def run_one(args) -> int:
         print("ERROR: ffmpeg not found on PATH", file=sys.stderr)
         return 2
 
-    output_path, sidecar_path, cache_dir = _resolve_run_paths(args, input_path)
+    output_path, sidecar_path, cache_dir, sidecar_dir = _resolve_run_paths(args, input_path)
     if args.output:
         # Ensure the output directory exists
         output_path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
 
     # Automatic incremental update: when a previous run left a sidecar + dub cache
     # and everything that shapes the cached audio still matches (same input file,
@@ -1264,37 +1318,76 @@ def run_one(args) -> int:
     diar_started_at: float | None = None  # monotonic start of the background diarize job
 
     # --- temp dir ---------------------------------------------------------
-    temp_dir = Path(tempfile.mkdtemp(prefix="qwen3_asr_tss_"))
+    # Batch members work in `<folder>/.translate/work/<stem>/` so a stop
+    # leaves resumable intermediates inside the picked folder; single-file
+    # runs keep the system temp dir (removed on exit, as before).
+    batch_folder = _batch_folder_for(args, input_path)
+    run_completed = False  # set once the mux lands; drives work-dir cleanup
+    if batch_folder is not None and args.full:
+        shutil.rmtree(_ws.work_dir(batch_folder, input_path), ignore_errors=True)
+    if batch_folder is not None:
+        temp_dir = _ws.work_dir(batch_folder, input_path)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        temp_dir = Path(tempfile.mkdtemp(prefix="qwen3_asr_tss_"))
     log(f"Temp dir: {temp_dir}", verbose)
+    resume_ckpt = None
+    resume_stage = None
+    if batch_folder is not None and not args.full:
+        resume_ckpt = load_file_checkpoint(batch_folder, input_path, input_path=input_path,
+                                           options=_run_options_fingerprint(args))
+        if resume_ckpt:
+            resume_stage = resume_ckpt["stage"]
+            log(f"  Resuming from stage checkpoint: {resume_stage} "
+                "(skipping completed stages)", verbose)
     diar_job = None  # background speaker diarization (collected before the sidecars)
 
     try:
         # --- Stage 1: Audio extraction + vocal separation + diarization + ASR ---
         log("Stage 1: Extracting audio and transcribing ...", verbose)
-        timer.begin("extract")
-        original_audio_path = step_extract_audio(input_path, temp_dir, verbose)
-        audio_path = original_audio_path     # voice track: ASR, diarization, clone reference
-        background_path: Path | None = None  # music/effects stem kept under the dub
-
-        # Separate vocals from accompaniment for better ASR accuracy (unless disabled)
         separation_failed = False
-        if not args.no_separate_vocals:
-            timer.begin("separate")
-            log("  Separating vocals using Demucs...", verbose)
-            try:
-                vocals_path, accompaniment_path = separate_vocals(
-                    audio_path, temp_dir / "separated",
-                    model=args.demucs_model,
-                    verbose=verbose
-                )
-                # Use the separated vocals for ASR; keep the accompaniment for the final mix
-                audio_path = vocals_path
-                background_path = accompaniment_path
-                log(f"  Using vocals file for transcription", verbose)
-            except Exception as e:
-                separation_failed = True
-                log(f"  WARNING: Vocal separation failed: {e}", verbose)
-                log(f"  Falling back to original audio", verbose)
+        background_path: Path | None = None  # music/effects stem kept under the dub
+        if resume_stage is not None:
+            # Extraction/separation already finished: reuse the artifacts the
+            # stage checkpoint names instead of re-extracting / re-separating.
+            arts = resume_ckpt["artifacts"]
+            original_audio_path = temp_dir / arts["audio"]
+            if arts.get("separated"):
+                audio_path = temp_dir / arts["vocals"]
+                background_path = temp_dir / arts["background"]
+            else:
+                audio_path = original_audio_path
+        else:
+            timer.begin("extract")
+            original_audio_path = step_extract_audio(input_path, temp_dir, verbose)
+            audio_path = original_audio_path  # voice track: ASR, diarization, clone reference
+
+            # Separate vocals from accompaniment for better ASR accuracy (unless disabled)
+            if not args.no_separate_vocals:
+                timer.begin("separate")
+                log("  Separating vocals using Demucs...", verbose)
+                try:
+                    vocals_path, accompaniment_path = separate_vocals(
+                        audio_path, temp_dir / "separated",
+                        model=args.demucs_model,
+                        verbose=verbose
+                    )
+                    # Use the separated vocals for ASR; keep the accompaniment for the final mix
+                    audio_path = vocals_path
+                    background_path = accompaniment_path
+                    log(f"  Using vocals file for transcription", verbose)
+                except Exception as e:
+                    separation_failed = True
+                    log(f"  WARNING: Vocal separation failed: {e}", verbose)
+                    log(f"  Falling back to original audio", verbose)
+            if batch_folder is not None:
+                _separated_artifacts = {"audio": original_audio_path.name,
+                                        "separated": background_path is not None}
+                if background_path is not None:
+                    _separated_artifacts["vocals"] = str(audio_path.relative_to(temp_dir))
+                    _separated_artifacts["background"] = str(background_path.relative_to(temp_dir))
+                _checkpoint_write(batch_folder, input_path, args, "separated",
+                                  _separated_artifacts)
 
         # Speaker diarization (unless disabled). DiariZen runs on CPU and its result only
         # feeds the timestamps sidecar, so it runs in the background while ASR, translation
@@ -1313,67 +1406,99 @@ def run_one(args) -> int:
                 log(f"  Falling back to single speaker mode", verbose)
                 diar_job = None
 
-        # Load ASR model. max_new_tokens caps the transcript of each <=180 s chunk; the
-        # library default (512) silently drops the end of a chunk of continuous speech.
-        # max_inference_batch_size=1 aligns one <=180 s chunk at a time: the library
-        # default (32) pads a batch into one aligner forward pass whose
-        # vocab x positions logits matrix MPS rejects on long files.
-        timer.begin("asr")
-        asr_model = Qwen3ASRModel.from_pretrained(
-            str(ASR_MODEL_PATH),
-            forced_aligner=str(FORCED_ALIGNER_MODEL_PATH),
-            forced_aligner_kwargs={"device_map": device, "dtype": dtype},
-            device_map=device,
-            dtype=dtype,
-            max_new_tokens=ASR_MAX_NEW_TOKENS,
-            max_inference_batch_size=ASR_ALIGN_BATCH_SIZE,
-        )
-        log(f"  ASR model on: {asr_model.device}", verbose)
-        
-        # Transcribe
-        asr_result = step_transcribe(asr_model, audio_path, verbose,
-                                     language=args.source_language)
-        source_text = asr_result.text
-        source_language = args.source_language or asr_result.language or "en"
-        if not source_text.strip():
-            log("ASR produced empty text — nothing to translate.", verbose)
-            return 1
-        
-        # Free the ASR model before loading the translation model.
-        log("  Freeing ASR model ...", verbose)
-        del asr_model
-        _free_model()
-        
-        # --- Stage 2: Dubbing units + translation --------------------------------
-        log("Stage 2: Chunking and translating ...", verbose)
-        timer.begin("chunking")
-        video_duration = probe_duration(input_path)
+        if resume_stage in ("asr", "translation", "synthesis"):
+            # ASR already ran: rebuild its results from the stage payload
+            # instead of loading the ASR model again.
+            _asr_payload = _ws.read_json(temp_dir / resume_ckpt["artifacts"]["asr"])
+            if _asr_payload is None:
+                raise RuntimeError("ASR checkpoint payload is missing or unreadable")
+            _restored = deserialize_asr(_asr_payload)
+            asr_result, words, n_repaired, units = (_restored["asr_result"],
+                                                    _restored["words"],
+                                                    _restored["n_repaired"],
+                                                    _restored["units"])
+            source_text = asr_result.text
+            source_language = args.source_language or asr_result.language or "en"
+            video_duration = probe_duration(input_path)
+            log(f"  Restored {len(units)} dubbing unit(s) from the ASR checkpoint", verbose)
+        else:
+            # Load ASR model. max_new_tokens caps the transcript of each <=180 s chunk; the
+            # library default (512) silently drops the end of a chunk of continuous speech.
+            # max_inference_batch_size=1 aligns one <=180 s chunk at a time: the library
+            # default (32) pads a batch into one aligner forward pass whose
+            # vocab x positions logits matrix MPS rejects on long files.
+            timer.begin("asr")
+            asr_model = Qwen3ASRModel.from_pretrained(
+                str(ASR_MODEL_PATH),
+                forced_aligner=str(FORCED_ALIGNER_MODEL_PATH),
+                forced_aligner_kwargs={"device_map": device, "dtype": dtype},
+                device_map=device,
+                dtype=dtype,
+                max_new_tokens=ASR_MAX_NEW_TOKENS,
+                max_inference_batch_size=ASR_ALIGN_BATCH_SIZE,
+            )
+            log(f"  ASR model on: {asr_model.device}", verbose)
 
-        # Dubbing units are whole sentences. The aligner drops punctuation, so it is
-        # restored from the ASR text; collapsed word timings (zero-length runs) are
-        # repaired against the voice track; then words are grouped into sentences,
-        # long ones split at a clause/pause and tiny ones merged into a neighbour.
-        items = asr_result.time_stamps.items if asr_result.time_stamps is not None else []
-        words = restore_punctuation(source_text, items)
-        try:
-            voice_16k = _read_mono(Path(audio_path), DEFAULT_AUDIO_SR)
-        except Exception as e:
-            log(f"  WARNING: could not read the voice track for timing repair ({e})", verbose)
-            voice_16k = None
-        words, n_repaired = repair_word_timings(words, voice_16k, DEFAULT_AUDIO_SR)
-        del voice_16k
-        units = build_dub_units(words, source_text, video_duration)
-        if not units:
-            log("ASR produced no aligned words — nothing to translate.", verbose)
-            return 1
-        log(f"  {len(words)} aligned word(s), "
-            f"{sum(1 for w in words if w.boundary != 'none')} punctuation mark(s) restored, "
-            f"{n_repaired} collapsed timing run(s) repaired", verbose)
-        log(f"  Split into {len(units)} dubbing unit(s) (sentences; mean "
-            f"{np.mean([u.window for u in units]):.1f}s)", verbose)
-        for i, u in enumerate(units):
-            log(f"  [{i+1}/{len(units)}] source segment {u.start:.2f}s -> {u.end:.2f}s "
-                f"(slot {u.next_start - u.start:.2f}s)", verbose)
+            # Transcribe
+            asr_result = step_transcribe(asr_model, audio_path, verbose,
+                                         language=args.source_language)
+            source_text = asr_result.text
+            source_language = args.source_language or asr_result.language or "en"
+            if not source_text.strip():
+                log("ASR produced empty text — nothing to translate.", verbose)
+                return 1
+
+            # Free the ASR model before loading the translation model.
+            log("  Freeing ASR model ...", verbose)
+            del asr_model
+            _free_model()
+
+            # --- Stage 2: Dubbing units + translation --------------------------------
+            log("Stage 2: Chunking and translating ...", verbose)
+            timer.begin("chunking")
+            video_duration = probe_duration(input_path)
+
+            # Dubbing units are whole sentences. The aligner drops punctuation, so it is
+            # restored from the ASR text; collapsed word timings (zero-length runs) are
+            # repaired against the voice track; then words are grouped into sentences,
+            # long ones split at a clause/pause and tiny ones merged into a neighbour.
+            items = asr_result.time_stamps.items if asr_result.time_stamps is not None else []
+            words = restore_punctuation(source_text, items)
+            try:
+                voice_16k = _read_mono(Path(audio_path), DEFAULT_AUDIO_SR)
+            except Exception as e:
+                log(f"  WARNING: could not read the voice track for timing repair ({e})", verbose)
+                voice_16k = None
+            words, n_repaired = repair_word_timings(words, voice_16k, DEFAULT_AUDIO_SR)
+            del voice_16k
+            units = build_dub_units(words, source_text, video_duration)
+            if not units:
+                log("ASR produced no aligned words — nothing to translate.", verbose)
+                return 1
+            log(f"  {len(words)} aligned word(s), "
+                f"{sum(1 for w in words if w.boundary != 'none')} punctuation mark(s) restored, "
+                f"{n_repaired} collapsed timing run(s) repaired", verbose)
+            log(f"  Split into {len(units)} dubbing unit(s) (sentences; mean "
+                f"{np.mean([u.window for u in units]):.1f}s)", verbose)
+            for i, u in enumerate(units):
+                log(f"  [{i+1}/{len(units)}] source segment {u.start:.2f}s -> {u.end:.2f}s "
+                    f"(slot {u.next_start - u.start:.2f}s)", verbose)
+            if batch_folder is not None:
+                _asr_artifacts = dict(resume_ckpt["artifacts"]) if resume_ckpt else {
+                    "audio": original_audio_path.name,
+                    "separated": background_path is not None}
+                if background_path is not None:
+                    _asr_artifacts["vocals"] = str(audio_path.relative_to(temp_dir))
+                    _asr_artifacts["background"] = str(background_path.relative_to(temp_dir))
+                try:
+                    write_json_atomic(temp_dir / "asr.json", serialize_asr(
+                        source_text, source_language,
+                        asr_result.time_stamps.items, words, n_repaired, units))
+                except OSError as e:  # noqa: BLE001
+                    log(f"  WARNING: could not write ASR checkpoint payload ({e})", verbose)
+                else:
+                    _checkpoint_write(batch_folder, input_path, args, "asr",
+                                      {**_asr_artifacts, "asr": "asr.json"})
 
         chunks = [u.text for u in units]
         chunk_ranges = [(u.start, u.end) for u in units]
@@ -1388,7 +1513,7 @@ def run_one(args) -> int:
         # voice-clone path with the reference audio/transcript); --no-calibrate-tts-rate
         # falls back to the static per-language estimate.
         measured_rate: float | None = None
-        if not args.no_calibrate_tts_rate:
+        if resume_stage not in ("translation", "synthesis") and not args.no_calibrate_tts_rate:
             timer.begin("calibrate")
             log("  Calibrating TTS speaking rate ...", verbose)
             cal_model = _load_tts_model(TTS_MODEL_PATH, BASE_TTS_MODEL_PATH, args.speaker,
@@ -1409,34 +1534,60 @@ def run_one(args) -> int:
         rate_base = measured_rate if measured_rate else _chars_per_second(args.language)
         capacities = [max(20.0, s * rate_base * BUDGET_SAFETY_FACTOR) for s in slots]
 
-        # Load translation model (the snapshot was validated in
-        # _resolve_translate_model; _load_translation_model still guards
-        # against a snapshot that became incomplete mid-run).
-        timer.begin("translate")
-        trans_model, trans_tok = _load_translation_model(translate_model_path, device,
-                                                          dtype, verbose)
-        if trans_model is None or trans_tok is None:
-            print(f"ERROR: could not load translation model from {translate_model_path}; "
-                  "check the snapshot is complete (see the missing-files check above).",
-                  file=sys.stderr)
-            return 2
-        log(f"  Translation model on: {trans_model.device}", verbose)
-        
-        # Translate chunks (full-context by default; --no-full-context for the legacy
-        # per-chunk path)
-        translated, brief, translate_info = step_translate(
-            trans_model, trans_tok, chunks, device, verbose, skip_qa=args.no_qa,
-            source_lang=source_language, target_lang=args.language,
-            user_glossary=user_glossary, capacities=capacities,
-            max_tempo_shift=max_shift,
-            mode="per_chunk" if args.no_full_context else "full_context")
-        
-        # Free the translation model and embedding model before Stage 3 (speech QA loads models
-        # itself, one at a time, to stay within the MPS memory budget).
-        log("  Freeing translation model ...", verbose)
-        del trans_model, trans_tok
-        _free_embedding_model()
-        _free_model()
+        if resume_stage in ("translation", "synthesis"):
+            _tr_payload = _ws.read_json(temp_dir / resume_ckpt["artifacts"]["translation"])
+            if _tr_payload is None:
+                raise RuntimeError("Translation checkpoint payload is missing or unreadable")
+            translated = list(_tr_payload.get("translated", []))
+            brief = _tr_payload.get("brief", "")
+            translate_info = _tr_payload.get("translate_info") or {}
+            log(f"  Restored {len(translated)} translation(s) from the translation checkpoint",
+                verbose)
+        else:
+            # Load translation model (the snapshot was validated in
+            # _resolve_translate_model; _load_translation_model still guards
+            # against a snapshot that became incomplete mid-run).
+            timer.begin("translate")
+            trans_model, trans_tok = _load_translation_model(translate_model_path, device,
+                                                              dtype, verbose)
+            if trans_model is None or trans_tok is None:
+                print(f"ERROR: could not load translation model from {translate_model_path}; "
+                      "check the snapshot is complete (see the missing-files check above).",
+                      file=sys.stderr)
+                return 2
+            log(f"  Translation model on: {trans_model.device}", verbose)
+
+            # Translate chunks (full-context by default; --no-full-context for the legacy
+            # per-chunk path)
+            translated, brief, translate_info = step_translate(
+                trans_model, trans_tok, chunks, device, verbose, skip_qa=args.no_qa,
+                source_lang=source_language, target_lang=args.language,
+                user_glossary=user_glossary, capacities=capacities,
+                max_tempo_shift=max_shift,
+                mode="per_chunk" if args.no_full_context else "full_context")
+
+            # Free the translation model and embedding model before Stage 3 (speech QA loads models
+            # itself, one at a time, to stay within the MPS memory budget).
+            log("  Freeing translation model ...", verbose)
+            del trans_model, trans_tok
+            _free_embedding_model()
+            _free_model()
+            if batch_folder is not None:
+                try:
+                    write_json_atomic(temp_dir / "translation.json",
+                                      serialize_translation(translated, brief, translate_info))
+                except OSError as e:  # noqa: BLE001
+                    log(f"  WARNING: could not write translation checkpoint payload ({e})",
+                        verbose)
+                else:
+                    _tr_artifacts = {"audio": original_audio_path.name,
+                                     "separated": background_path is not None}
+                    if background_path is not None:
+                        _tr_artifacts["vocals"] = str(audio_path.relative_to(temp_dir))
+                        _tr_artifacts["background"] = str(background_path.relative_to(temp_dir))
+                    _tr_artifacts.update({"asr": "asr.json", "translation": "translation.json"})
+                    _checkpoint_write(batch_folder, input_path, args, "translation",
+                                      _tr_artifacts)
 
         # Keep one aligner-free ASR model resident across the QA stages (speech QA,
         # track QA, final-track gate) instead of loading and freeing it three times,
@@ -1461,12 +1612,30 @@ def run_one(args) -> int:
         if is_clone:
             log("  Voice-clone mode: using Qwen3-TTS Base model.", verbose)
 
-        # Per-speaker voices: wait for the background diarization and map each detected
-        # speaker onto a distinct TTS voice. Only named-speaker mode; the diarization
-        # result is reused for the timestamps sidecar later.
-        speaker_segments: list[tuple[float, float, str]] = []
-        unit_speakers: list[str] | None = None
-        if args.per_speaker_voices and not is_clone:
+        if resume_stage == "synthesis":
+            _synth_payload = _ws.read_json(temp_dir / resume_ckpt["artifacts"]["synthesis"])
+            if _synth_payload is None:
+                raise RuntimeError("Synthesis checkpoint payload is missing or unreadable")
+            _synth = deserialize_synthesis(_synth_payload, temp_dir)
+            translated = _synth["translated"]
+            chunk_audios = _synth["chunk_audios"]
+            kept_idx = _synth["kept_idx"]
+            unit_meta = _synth["unit_meta"]
+            unit_speakers = _synth["unit_speakers"]
+            # The checkpoint stores post-filter lists, so the shared filtering
+            # below must not filter again.
+            units = [units[i] for i in kept_idx]
+            chunks = [chunks[i] for i in kept_idx]
+            chunk_ranges = [chunk_ranges[i] for i in kept_idx]
+            slots = [slots[i] for i in kept_idx]
+            kept_idx = list(range(len(units)))
+            log(f"  Restored {len(chunk_audios)} synthesized unit(s) from the "
+                "synthesis checkpoint", verbose)
+            speaker_segments = []
+        else:
+            speaker_segments: list[tuple[float, float, str]] = []
+            unit_speakers: list[str] | None = None
+        if resume_stage != "synthesis" and args.per_speaker_voices and not is_clone:
             if diar_job is not None:
                 log("  Waiting for diarization to assign per-speaker voices ...", verbose)
                 try:
@@ -1490,30 +1659,58 @@ def run_one(args) -> int:
         # Unless --no-qa, each unit is also verified with an ASR round-trip
         # (misheard units are re-translated with feedback). Models are loaded and freed
         # one at a time inside the loop.
-        translated, chunk_audios, kept_idx, unit_meta = step_speech_qa(
-            translated, chunks, (source_language, args.language),
-            args.speaker, ref_audio,
-            translate_model_path, ASR_MODEL_PATH,
-            (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH),
-            device, dtype, verbose,
-            brief=brief,
-            slots=slots,
-            verify=not args.no_qa,
-            phrase_level=not args.no_phrase_level,
-            max_tempo_shift=max_shift,
-            unit_speakers=unit_speakers,
-            asr_model=qa_asr,
-            # Clone: the reference audio's transcript enables the in-context
-            # cloning path (x_vector_only is the lower-quality fallback).
-            ref_text=source_text if is_clone else None,
-        )
-        # Units that produced no audio are dropped; keep everything else aligned.
-        units = [units[i] for i in kept_idx]
-        chunks = [chunks[i] for i in kept_idx]
-        chunk_ranges = [chunk_ranges[i] for i in kept_idx]
-        slots = [slots[i] for i in kept_idx]
-        if unit_speakers:
-            unit_speakers = [unit_speakers[i] for i in kept_idx]
+        if resume_stage != "synthesis":
+            translated, chunk_audios, kept_idx, unit_meta = step_speech_qa(
+                translated, chunks, (source_language, args.language),
+                args.speaker, ref_audio,
+                translate_model_path, ASR_MODEL_PATH,
+                (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH),
+                device, dtype, verbose,
+                brief=brief,
+                slots=slots,
+                verify=not args.no_qa,
+                phrase_level=not args.no_phrase_level,
+                max_tempo_shift=max_shift,
+                unit_speakers=unit_speakers,
+                asr_model=qa_asr,
+                # Clone: the reference audio's transcript enables the in-context
+                # cloning path (x_vector_only is the lower-quality fallback).
+                ref_text=source_text if is_clone else None,
+            )
+            # Units that produced no audio are dropped; keep everything else aligned.
+            units = [units[i] for i in kept_idx]
+            chunks = [chunks[i] for i in kept_idx]
+            chunk_ranges = [chunk_ranges[i] for i in kept_idx]
+            slots = [slots[i] for i in kept_idx]
+            if unit_speakers:
+                unit_speakers = [unit_speakers[i] for i in kept_idx]
+            if batch_folder is not None:
+                # Persist each synthesized unit so a stop during Stage 4 (or
+                # later) resumes here instead of re-running TTS.
+                try:
+                    synth_dir = temp_dir / "synth"
+                    synth_dir.mkdir(parents=True, exist_ok=True)
+                    wav_names = []
+                    for k, (wav, sr) in enumerate(chunk_audios):
+                        name = f"unit_{k:06d}.wav"
+                        step_write_audio(np.asarray(wav), sr, synth_dir / name, False,
+                                         subtype="FLOAT")
+                        wav_names.append(f"synth/{name}")
+                    write_json_atomic(temp_dir / "synthesis.json", serialize_synthesis(
+                        translated, chunk_audios, kept_idx, unit_meta, unit_speakers,
+                        wav_names))
+                except (OSError, ValueError) as e:  # noqa: BLE001
+                    log(f"  WARNING: could not write synthesis checkpoint ({e})", verbose)
+                else:
+                    _synth_artifacts = {"audio": original_audio_path.name,
+                                        "separated": background_path is not None}
+                    if background_path is not None:
+                        _synth_artifacts["vocals"] = str(audio_path.relative_to(temp_dir))
+                        _synth_artifacts["background"] = str(background_path.relative_to(temp_dir))
+                    _synth_artifacts.update({"asr": "asr.json", "translation": "translation.json",
+                                             "synthesis": "synthesis.json"})
+                    _checkpoint_write(batch_folder, input_path, args, "synthesis",
+                                      _synth_artifacts)
 
         # --- Stage 4: Assemble and mux -----------------------------------------
         log("Stage 4: Assembling final track ...", verbose)
@@ -1622,7 +1819,7 @@ def run_one(args) -> int:
         if not args.no_unit_cache:
             try:
                 if write_dub_cache(
-                        output_path.parent / (output_path.stem + ".dubcache"),
+                        cache_dir,
                         units=units, translated=translated, chunk_audios=chunk_audios,
                         placements=placements, unit_meta=unit_meta, slots=slots,
                         chunk_ranges=chunk_ranges, unit_speakers=unit_speakers,
@@ -1678,7 +1875,8 @@ def run_one(args) -> int:
         else:
             log("  WARNING: loudness could not be measured; track left unnormalized", verbose)
 
-        _finalize_dub_stem(dub_stem_tmp, output_path, target_lufs, sr, verbose)
+        _finalize_dub_stem(dub_stem_tmp, output_path, target_lufs, sr, verbose,
+                           sidecar_dir=sidecar_dir)
 
         # Measure audio quality on the final track (what goes into the MKV) and warn if suspicious.
         final_wav, final_sr = sf.read(str(translated_wav), dtype="float32", always_2d=False)
@@ -1699,8 +1897,8 @@ def run_one(args) -> int:
             f"crest={quality_metrics['crest_factor_db']:.1f} dB, "
             f"clipping={quality_metrics['clipping_rate']:.2%}", verbose)
 
-        # Write quality metrics sidecar (JSON) next to the output.
-        quality_path = output_path.parent / (output_path.stem + ".quality.json")
+        # Write quality metrics sidecar (JSON) into the sidecar dir.
+        quality_path = sidecar_dir / (output_path.stem + ".quality.json")
         quality_path.write_text(json.dumps(quality_metrics, ensure_ascii=False, indent=2), encoding="utf-8")
         log(f"Wrote quality metrics: {quality_path}", verbose)
 
@@ -1716,7 +1914,7 @@ def run_one(args) -> int:
 
         # Write timestamps sidecar
         step_write_timestamps(asr_result, output_path, verbose, speaker_segments=speaker_segments,
-                              repaired_runs=n_repaired)
+                              repaired_runs=n_repaired, sidecar_dir=sidecar_dir)
         
         # Write translated-text sidecar (for subtitles). kept_idx maps the kept units
         # back to their pre-filter positions, so translation-QA failures and terminology
@@ -1776,7 +1974,7 @@ def run_one(args) -> int:
                 **unit_cache_refs(k, translated[k], spk, slot, dubcache_rel),
             })
         step_write_translated(translated, chunk_ranges, output_path, args.language, verbose,
-                              extra=unit_info)
+                              extra=unit_info, sidecar_dir=sidecar_dir)
         
         # Write subtitles (on by default; --no-subtitles skips them)
         subtitle_path = None
@@ -1791,11 +1989,13 @@ def run_one(args) -> int:
             subtitle_path = step_write_unit_subtitles(
                 translated, [(p["start"], p["end"]) for p in placements],
                 output_path, args.language, verbose,
-                phrase_timings=[m.get("phrases") if m else None for m in unit_meta])
+                phrase_timings=[m.get("phrases") if m else None for m in unit_meta],
+                sidecar_dir=sidecar_dir)
         
         # Mux
         timer.begin("mux")
         step_mux(input_path, translated_wav, output_path, temp_dir, source_language, args.language, verbose, subtitle_path)
+        run_completed = True
 
         if _strict_qa_failed(args, final_verification):
             log("FAILED (--strict-qa): final-track verification did not pass; "
@@ -1805,12 +2005,23 @@ def run_one(args) -> int:
         log("Done.", verbose)
         return 0
     finally:
-        # Stage timings next to the output (best effort: never mask a run result).
-        timer.write(output_path.parent / (output_path.stem + ".stage-timings.json"))
-        log(f"Wrote stage timings: {output_path.parent / (output_path.stem + '.stage-timings.json')}", verbose)
+        # Stage timings into the sidecar dir (best effort: never mask a run result).
+        timer.write(sidecar_dir / (output_path.stem + ".stage-timings.json"))
+        log(f"Wrote stage timings: {sidecar_dir / (output_path.stem + '.stage-timings.json')}", verbose)
         # Never leave a background diarization worker running (e.g. after an error).
         cancel_diarization(diar_job)
-        _cleanup_temp_dir(temp_dir, args.keep_temp, verbose)
+        if batch_folder is not None:
+            if args.keep_temp:
+                log(f"Keeping workspace work dir: {temp_dir}", verbose)
+            elif run_completed:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                log(f"Workspace work dir removed: {temp_dir}", verbose)
+            else:
+                # Failed/stopped: keep the stage checkpoints so the next
+                # batch run resumes this file at the next stage.
+                log(f"Keeping workspace work dir for resume: {temp_dir}", verbose)
+        else:
+            _cleanup_temp_dir(temp_dir, args.keep_temp, verbose)
 
 
 if __name__ == "__main__":

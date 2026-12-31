@@ -7,6 +7,7 @@ models/
 
 # Temp / output artifacts
 work/
+.translate/
 *.translated.mkv
 *.timestamps.json
 *.wav

@@ -62,7 +62,7 @@ def make_folder(td: str, names: list[str]) -> Path:
 
 
 def ckpt_path(folder: Path) -> Path:
-    return folder / pipeline.CHECKPOINT_NAME
+    return folder / pipeline.WORKSPACE_DIRNAME / pipeline.CHECKPOINT_NAME
 
 
 def read_ckpt(folder: Path):

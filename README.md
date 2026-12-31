@@ -102,7 +102,17 @@ python3.12 -m venv .venv
 .venv/bin/python pipeline.py input.mkv
 ```
 
-The result is written to `<input stem>.translated.mkv` next to the input, which is left untouched; `--output out.mkv` or `--in-place` change that. To translate a whole folder at once, use `--folder DIR` — every media file in it is processed and each result lands next to its original.
+The result is written to `<input stem>.translated.mkv` next to the input, which is left untouched; `--output out.mkv` or `--in-place` change that. To translate a whole folder at once, use `--folder DIR` — every media file in it is processed and each result lands next to its original. Everything else a batch produces (temp audio/stems, sidecars, dub caches, checkpoints) goes into one hidden `<folder>/.translate/` subfolder, so the picked folder only gains the finished `.translated.mkv` files:
+
+```
+<folder>/.translate/
+  checkpoint.json        batch progress (completed + in-flight file)
+  state.json             persistent done/failed record (kept after a clean batch)
+  work/<stem>/           per-file temp dir + stage checkpoint (asr/translation/synthesis)
+  files/<stem>/          sidecars, *.dub.wav and <stem>.translated.dubcache/
+```
+
+Stage checkpoints are written atomically after extraction/separation, ASR, translation and synthesis, and validated against the source file's identity and the run options. Re-picking a stopped folder (or `--resume`) re-enters the in-flight file at the next unfinished stage instead of redoing ASR, Demucs, translation or TTS. Files whose `.translated.mkv` already exists are skipped. `--full` clears a file's stage checkpoint. Legacy `.translate_checkpoint.json` / `.translate_state.json` files at the folder root are still accepted on resume.
 
 Options:
 
@@ -114,8 +124,9 @@ Output & runs
                      re-runs never re-translate their results; progress reports each
                      file's position among all files in the folder ([batch 4/5])
 --resume             With --folder: continue a stopped batch from its checkpoint
-                     (.translate_checkpoint.json in the folder), skipping files that
-                     are already translated; the checkpoint is removed when the batch
+                     (.translate/checkpoint.json in the folder), skipping files that
+                     are already translated and resuming the in-flight file at its
+                     next unfinished stage; the checkpoint is removed when the batch
                      finishes cleanly
 --output PATH        Output MKV path (default: <input stem>.translated.mkv next to the input)
 --in-place           Replace the input file with the result
@@ -199,7 +210,7 @@ The page has:
 - 🔍 **Check models** — verifies all five model snapshots are present (✅ all downloaded / ⚠️ N missing); ⬇️ **Download all models** fetches the missing ones into `models/` with a live status log.
 - 🎛️ Controls: speaker (default `Uncle_Fu`, or **Clone** to copy the voice from the original track), target language (dropdown, default `Russian`), source language (Auto-detect by default, or any of the 30 languages Qwen3-ASR supports), translation model, original-audio volume slider, subtitle embedding, QA / phrase-level toggles. The Demucs and diarization models are fixed (`mdx_extra` / DiariZen) and no longer offered as UI pickers.
 - 📊 **Live progress bar** — stage (Transcribing → Translating → Synthesizing → Mixing), percent and a detail line (current context window, dubbing unit, QA chunk), parsed from the pipeline log and shown above the streaming log.
-- ⏹ **Stop / ▶️ Resume** — Stop kills the running pipeline; folder batches keep a checkpoint (`.translate_checkpoint.json`) of the files already translated, and Resume continues from it. The checkpoint is removed once the batch finishes cleanly.
+- ⏹ **Stop / ▶️ Resume** — Stop kills the running pipeline; folder batches keep a checkpoint (`.translate/checkpoint.json`) of the files already translated plus a per-file stage checkpoint in `.translate/work/<stem>/`, and Resume continues from it — the in-flight file resumes at its next unfinished stage. The batch checkpoint is removed once the batch finishes cleanly.
 - ⬇️ Download links for the translated MKV, the timestamps sidecar and the subtitles.
 - 🧹 **Clean up temp files** — removes all temporary files/folders created by the UI and the pipeline (with confirmation).
 
