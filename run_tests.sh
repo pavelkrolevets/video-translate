@@ -130,6 +130,7 @@ REQUIRED_TEST_FILES=(
   "tests/test_mux.py"
   "tests/test_file_picker.py"
   "tests/test_verify_repair.py"
+  "tests/test_eval_log_parse.py"
 )
 for required_file in "${REQUIRED_TEST_FILES[@]}"; do
   if [ ! -f "$required_file" ]; then
@@ -647,6 +648,13 @@ stage_begin "Verify-repair tests"
 if "$PY" tests/test_verify_repair.py; then stage_end 0; else stage_end 1; fi
 echo
 
+# --- Eval-log-parse tests (model-free: parse_log must understand the current
+# "[pipeline]" log format, not the old timestamped one). No GPU.
+echo "Running eval-log-parse tests..."
+stage_begin "Eval-log-parse tests"
+if "$PY" tests/test_eval_log_parse.py; then stage_end 0; else stage_end 1; fi
+echo
+
 # --- Fast-only stop: the suites above are all model-free. With --fast-only,
 # skip the Demucs, full-pipeline, diarization and translation-model stages.
 if [ "$fast_only" -eq 1 ]; then
@@ -702,22 +710,29 @@ if [ -f "tests/test_full_pipeline.py" ]; then
         if [ -f "$OUTPUTS_DIR/pipeline_test_results.json" ]; then
           QUALITY_JSON="$OUTPUTS_DIR/pipeline_test_results.json"
           
-          # Count passed checks
-          PASSED=$(grep -o '"[a-z_]*": true' "$QUALITY_JSON" | wc -l | tr -d ' ')
-          FAILED=$(grep -o '"[a-z_]*": false' "$QUALITY_JSON" | wc -l | tr -d ' ')
+          # Count only the harness's top-level "checks" verdicts. The stages
+          # block carries booleans such as track_qa.all_passed that a repair
+          # pass may legitimately leave false on a run whose checks all pass,
+          # and a global grep under `set -euo pipefail` aborts the script
+          # outright when nothing matches.
+          read -r PASSED FAILED <<<"$("$PY" -c '
+          import json, sys
+          checks = json.load(open(sys.argv[1])).get("checks", {})
+          print(sum(1 for v in checks.values() if v),
+                sum(1 for v in checks.values() if not v))' "$QUALITY_JSON" 2>/dev/null || echo "0 1")"
           
           echo "Quality controls: $PASSED passed, $FAILED failed"
-          
+          pipeline_status=0
           if [ "$FAILED" -gt 0 ]; then
             echo "FAILED some quality controls" >&2
-            overall_status=1
+            pipeline_status=1
           fi
         else
           echo "Warning: pipeline_test_results.json not found"
-          overall_status=1
+          pipeline_status=1
         fi
         
-        if [ "$overall_status" -eq 0 ]; then
+        if [ "$pipeline_status" -eq 0 ]; then
           echo "PIPELINE TEST PASSED"
           PIPELINE_OK=1
         else

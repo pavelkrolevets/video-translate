@@ -32,7 +32,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import vtlib.translate as tr
-from vtlib.translate import (_parse_numbered_translation, _scan_numbered_translation,
+from vtlib.translate import (_parse_numbered_translation, _retry_translation_messages,
+                             _scan_numbered_translation,
                              _split_full_context_windows, _suspect_reroll_acceptable,
                              _translation_messages, classify_unit_fit)
 from vtlib.track import place_dub_units
@@ -208,6 +209,8 @@ def test_classify() -> None:
           classify_unit_fit(int(cap) + 1, cap, 0.0) == "stretch")
     check("no tempo match: past the margin -> suspect",
           classify_unit_fit(int(cap * ALIGN_OVER_MARGIN) + 1, cap, 0.0) == "suspect")
+    check("zero capacity (no slot info) -> fits",
+          classify_unit_fit(500, 0.0, TEMPO_MAX_SHIFT) == "fits")
 
 
 def _sine(seconds: float, sr: int = 24000) -> tuple[np.ndarray, int]:
@@ -228,6 +231,17 @@ def test_length_target_prompt() -> None:
           "Aim for at most 42 characters." in targeted[1]["content"])
     check("suspect target factor is 1.3x capacity", SUSPECT_LENGTH_FACTOR == 1.3)
 
+    print("_retry_translation_messages length target (track-QA retries):")
+    plain = _retry_translation_messages("Hello world", "English", "Russian", "heard wrong")
+    check("retry: no length rule without a target",
+          "at most" not in plain[0]["content"] and "at most" not in plain[1]["content"])
+    targeted = _retry_translation_messages("Hello world", "English", "Russian", "heard wrong",
+                                           length_target=37)
+    check("retry: system prompt carries the fitted-line budget",
+          "at most 37 characters" in targeted[0]["content"])
+    check("retry: user prompt carries the fitted-line budget",
+          "Aim for at most 37 characters." in targeted[1]["content"])
+
 
 def test_suspect_reroll_acceptance() -> None:
     print("_suspect_reroll_acceptable:")
@@ -247,6 +261,9 @@ def test_suspect_reroll_acceptance() -> None:
               not _suspect_reroll_acceptable(src, "short", "short", {}, "cpu"))
         check("shorter + inferior embedding rejected",
               not _suspect_reroll_acceptable(src, "original long line", "worse short", {}, "cpu"))
+        sims["nearly as good"] = 0.84
+        check("shorter + embedding within tolerance accepted",
+              _suspect_reroll_acceptable(src, "original long line", "nearly as good", {}, "cpu"))
         check("empty candidate rejected",
               not _suspect_reroll_acceptable(src, "original long line", "   ", {}, "cpu"))
         # Number fix: fewer violations wins even with a much worse embedding.
@@ -257,6 +274,28 @@ def test_suspect_reroll_acceptance() -> None:
               not _suspect_reroll_acceptable("It costs 42", "42 dollars", "24", {}, "cpu"))
     finally:
         tr._embedding_similarity = real_sim
+
+
+def test_slot_budgets() -> None:
+    print("_slot_length_target / _full_context_messages budgets:")
+    check("capacity below source length gets a budget (floored at 20)",
+          tr._slot_length_target("Hello there, friend", 10.0) == 20
+          and tr._slot_length_target("Hello there, friend", 18.0) == int(18.0 * 1.3))
+    check("capacity above source length gets no budget",
+          tr._slot_length_target("Hi", 35.0) is None)
+    check("zero capacity gets no budget", tr._slot_length_target("Hello", 0.0) is None)
+    msgs = tr._full_context_messages(
+        ["A long source segment here", "Hi"], [], {}, "English", "Russian",
+        budgets=[45, None])
+    user = msgs[1]["content"]
+    check("tight segment is marked with its budget",
+          "[1] (max 45 chars) A long source segment here" in user)
+    check("unmarked segment carries no budget", "[2] Hi" in user)
+    check("budget rule is stated in the system prompt",
+          "Segments marked (max N chars)" in msgs[0]["content"])
+    plain = tr._full_context_messages(["Hi"], [], {}, "English", "Russian")
+    check("no budget rule without budgets",
+          "Segments marked" not in plain[0]["content"])
 
 
 def test_placement() -> None:
@@ -310,6 +349,7 @@ def main() -> int:
     test_classify()
     test_length_target_prompt()
     test_suspect_reroll_acceptance()
+    test_slot_budgets()
     test_placement()
     print()
     if FAILURES:

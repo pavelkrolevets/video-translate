@@ -87,7 +87,7 @@ from vtlib.diarize import (
 from vtlib.asr import step_transcribe
 from vtlib.translate import step_translate, _free_embedding_model
 from vtlib.units import restore_punctuation, repair_word_timings, build_dub_units
-from vtlib.qa import step_speech_qa, step_verify_final_track
+from vtlib.qa import step_repair_final_track, step_speech_qa, step_track_qa
 from vtlib.track import place_dub_units, mix_dub_over_original, _read_mono
 from vtlib.output import step_write_unit_subtitles, step_write_timestamps, step_write_translated
 from vtlib.text import _chars_per_second
@@ -542,34 +542,65 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             }
             return False, results
         
-        # --- Stage 8: Blend, verify and write output ---
+        # --- Stage 8: Track QA, blend, verify (production path) ---
         # (output_path resolved and previous artifacts cleaned at stage 0)
+        # Mirrors pipeline.py: step_track_qa re-translates units that do not
+        # match where they actually play, then step_repair_final_track mixes,
+        # runs the final ASR gate over the dry dub stem, and repairs failed
+        # windows. Calling step_verify_final_track alone (the previous
+        # harness) measured a stricter, different pipeline than users run.
+        total_duration = max(input_duration, chunk_ranges[-1][1] if chunk_ranges else 0.0)
+        unit_starts = [u.start for u in units]
+        unit_ends = [u.end for u in units]
+        unit_next = [units[k + 1].start if k + 1 < len(units) else total_duration
+                     for k in range(len(units))]
 
-        # Mix the dub over the original soundtrack, as pipeline.py does: dub matched to
-        # the original dialogue loudness, accompaniment at full level, voice underneath
-        # (ducked while the dub plays).
-        full_wav, dub_wav, bed_wav = mix_dub_over_original(
-            full_wav, sr, audio_path, background_path,
-            voice_volume=ORIGINAL_BLEND_VOLUME,
-            work_dir=temp_dir, verbose=verbose,
-            duck_depth=ORIGINAL_DUCK_DEPTH)
+        def assemble(audios):
+            return place_dub_units(audios, unit_starts, unit_ends, unit_next,
+                                   total_duration, verbose, tempo_match=True,
+                                   max_tempo_shift=TEMPO_MAX_SHIFT)
 
-        # Final ASR gate over the finished translated track (production step):
-        # whole-track coverage catches cut-off or garbled dubbing (e.g. fast source
-        # speech), per-unit windows localize a failure. The report is a stage and a
-        # check - a dub that does not carry the translation fails the test.
+        def _mix_one(wav, sr_):
+            return mix_dub_over_original(
+                wav, sr_, audio_path, background_path,
+                voice_volume=ORIGINAL_BLEND_VOLUME,
+                work_dir=temp_dir, verbose=verbose,
+                duck_depth=ORIGINAL_DUCK_DEPTH)
+
         t0 = time.time()
+        dub_wav = bed_wav = None
         try:
-            verification = step_verify_final_track(
-                dub_wav, sr, translated, placements,
+            (full_wav, sr, translated, placements, track_qa_passed,
+             track_qa_report) = step_track_qa(
+                full_wav, sr, chunk_audios, translated, chunks, placements,
                 (asr_result.language or "en", DEFAULT_LANGUAGE),
-                ASR_MODEL_PATH, device, dtype, verbose)
+                DEFAULT_SPEAKER, None, assemble,
+                translate_path, ASR_MODEL_PATH,
+                (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH), device, dtype, verbose, brief,
+                fast_flags=[bool(m and m.get("fast")) for m in unit_meta],
+                slots=slots, max_tempo_shift=TEMPO_MAX_SHIFT)
+            results["stages"]["track_qa"] = {
+                "status": "ok", "duration_s": round(time.time() - t0, 3),
+                "all_passed": track_qa_passed,
+                "attempts": track_qa_report.get("attempts"),
+            }
+            (full_wav, sr, dub_wav, bed_wav, chunk_audios, translated, placements,
+             verification) = step_repair_final_track(
+                full_wav, sr, chunk_audios, translated, chunks, placements,
+                (asr_result.language or "en", DEFAULT_LANGUAGE),
+                DEFAULT_SPEAKER, None, assemble, _mix_one,
+                translate_path, ASR_MODEL_PATH,
+                (TTS_MODEL_PATH, BASE_TTS_MODEL_PATH), device, dtype, verbose, brief,
+                fast_flags=[bool(m and m.get("fast")) for m in unit_meta],
+                slots=slots, max_tempo_shift=TEMPO_MAX_SHIFT)
             results["stages"]["verify"] = {
                 "status": "ok" if verification.get("passed") else "failed",
                 "duration_s": round(time.time() - t0, 3),
                 "coverage": verification.get("coverage"),
                 "similarity": verification.get("similarity"),
                 "failed_units": verification.get("failed_units", []),
+                "repaired": verification.get("repaired"),
+                "repair_attempts": verification.get("repair_attempts"),
                 "heard_preview": verification.get("heard_preview"),
             }
         except Exception as e:
@@ -581,8 +612,11 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
         # Capture the dry dub stem before the mix buffers are freed (mirrors
         # pipeline.py): tests/test_dubbing_quality.py measures dub fidelity
         # against the <output>.dub.wav sidecar built from it.
-        dub_stem_tmp = _capture_dub_stem(dub_wav, sr, temp_dir, verbose)
-        del dub_wav, bed_wav
+        if dub_wav is not None:
+            dub_stem_tmp = _capture_dub_stem(dub_wav, sr, temp_dir, verbose)
+            del dub_wav, bed_wav
+        else:
+            dub_stem_tmp = None
 
         # Write translated audio as float (peaks above full scale survive), then normalize
         # to the original soundtrack's loudness with the peak limiter, as pipeline.py does.
@@ -696,6 +730,7 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
             # pipeline.py writes it - tests/eval_speech_rate.py scores the run
             # from these fields (unit mode).
             qa_failed_set = set(translate_info.get("qa_failed_indices", []))
+            condensed_set = set(translate_info.get("condensed_indices", []))
             term_flags = translate_info.get("terminology_flags", [])
             term_by_chunk: dict[int, list[str]] = {}
             for flag in term_flags:
@@ -710,8 +745,12 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
                 "source": u.text, "words": [u.first, u.last],
                 "dub_start": round(p["start"], 3), "dub_end": round(p["end"], 3),
                 "speed": round(p["speed"], 3), "natural_s": round(p["natural"], 3),
-                "drift_s": round(p["drift"], 3), "fast_pace": bool(m and m.get("fast")),
-                "condensed": int(m.get("condensed", 0)) if m else 0,
+                "drift_s": round(p["drift"], 3),                 "fast_pace": bool(m and m.get("fast")),
+                # Translation-stage condensation (translate_info), falling back
+                # to the speech-QA meta flag - mirroring pipeline.py, so the
+                # speech-rate eval's "condensed" share is not always zero.
+                "condensed": 1 if orig_i in condensed_set
+                             else (int(m.get("condensed", 0)) if m else 0),
                 "translation_qa_failed": orig_i in qa_failed_set,
                 "terminology": term_by_chunk.get(orig_i, []),
                 "speaker": DEFAULT_SPEAKER,
@@ -824,8 +863,23 @@ def test_full_pipeline(input_path: Path, output_path: Path | None = None,
         results["success"] = passed == total
         
         results["timing"]["total_s"] = round(time.time() - t_start, 3)
-        
+
     finally:
+        # Stage-timings sidecar in the pipeline.py format ({stages, total}):
+        # tests/eval_speech_rate.py prefers this over log timestamps, which
+        # the untimestamped "[pipeline]" log does not carry.
+        try:
+            stage_s = {name: float(st.get("duration_s", 0.0))
+                       for name, st in results.get("stages", {}).items()
+                       if isinstance(st, dict) and "duration_s" in st}
+            stage_s["total"] = float(results.get("timing", {}).get("total_s", 0.0))
+            timings_path = output_path.with_name(
+                output_path.stem + ".stage-timings.json")
+            timings_path.write_text(json.dumps({"stages": stage_s},
+                                               ensure_ascii=False, indent=2),
+                                    encoding="utf-8")
+        except Exception:
+            pass
         # Cleanup
         import shutil
         cancel_diarization(diar_job)

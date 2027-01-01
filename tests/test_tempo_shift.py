@@ -323,11 +323,34 @@ def test_catchup_after_push() -> None:
           f"speed={pl_default[1]['speed']:.3f}, want={1.0 + TEMPO_MAX_SHIFT:.3f}")
 
 
+def test_crushed_warning() -> None:
+    print("place_dub_units crushed warning past the hard cap:")
+    unit = [_sine(10.0)]
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _, _, pl = place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
+                                   total_duration=6.0, verbose=True, tempo_match=True)
+    out = buf.getvalue()
+    check("ratcheted past hard cap warns crushed",
+          pl[0]["speed"] > PLACEMENT_HARD_MAX_SPEEDUP and "crushed" in out.lower()
+          and f"x{PLACEMENT_HARD_MAX_SPEEDUP:.2f}" in out,
+          f"speed={pl[0]['speed']:.3f} out={out!r}")
+    # Exhausted ceiling (no successful ratchet): truncation warning only.
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        place_dub_units(unit, starts=[0.0], ends=[6.0], next_starts=[6.0],
+                        total_duration=6.0, verbose=True, tempo_match=True,
+                        tail_max_speedup=1.55)
+    check("exhausted ceiling does not claim crushed",
+          "crushed" not in buf.getvalue().lower(), f"out={buf.getvalue()!r}")
+
+
 def main() -> int:
     test_cli_guard()
     test_placement_high_shift()
     test_no_drop_ratchet()
     test_truncation_ratchet_default()
+    test_crushed_warning()
     test_placements_json_serializable()
     test_strict_qa_gate()
     test_catchup_after_push()

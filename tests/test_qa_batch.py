@@ -339,6 +339,21 @@ def test_parse_candidate_lines() -> None:
     check("empty output parses to nothing", tr._parse_candidate_lines("", 3) == [])
     check("unnumbered plain lines are kept",
           tr._parse_candidate_lines("маяк\nлампа", 5) == ["маяк", "лампа"])
+    check("one-line numbered list splits into separate candidates",
+          tr._parse_candidate_lines("1. маяк 2. световой сигнал 3. фонарь", 3)
+          == ["маяк", "световой сигнал", "фонарь"],
+          repr(tr._parse_candidate_lines("1. маяк 2. световой сигнал 3. фонарь", 3)))
+    check("one-line list respects the limit",
+          tr._parse_candidate_lines("1. маяк 2. фонарь 3. лампа", 2)
+          == ["маяк", "фонарь"])
+    print("_parse_term_pairs:")
+    pairs = tr._parse_term_pairs(
+        '{"flash pattern": "режим мигания 2. схема миганий 3. последовательность вспышек", '
+        '"logbook": "журнал"}')
+    check("JSON value with numbered alternatives pins only the first",
+          pairs == {"flash pattern": "режим мигания", "logbook": "журнал"}, repr(pairs))
+    pairs = tr._parse_term_pairs('{"rate": "1.5 (decimal)"}')
+    check("decimal values are not split", pairs == {"rate": "1.5 (decimal)"}, repr(pairs))
 
 
 def test_review_messages_rules() -> None:
@@ -529,15 +544,21 @@ def test_maybe_condense() -> None:
               condensed and text == "z" * (budget + 20),
               f"condensed={condensed} len={len(text)}")
 
-        # 11. Chained compressions are capped at two attempts: the shortest
-        # gate-passing candidate is kept even if it is still over budget.
+        # 11. Chained compressions are capped at three attempts (the third
+        # against a stricter budget): the shortest gate-passing candidate is
+        # kept even if it is still over the first budget.
         lengths = iter([budget + 20, budget + 10, budget])
-        tr._generate = lambda *a, **k: "z" * next(lengths)  # noqa: ARG001,ARG005
+        calls = {"n": 0}
+        def _chain(*a, **k):  # noqa: ARG001,ARG005
+            calls["n"] += 1
+            return "z" * next(lengths)
+        tr._generate = _chain
         tr._embedding_similarity = lambda chunk, cand, device: 0.90  # noqa: ARG005
         text, condensed = tr._maybe_condense(None, None, "source", long, cap,
-                                             "English", "Russian", "", "cpu", False, 3, 7)
-        check("two-attempt chain keeps shortest gate-passing candidate",
-              condensed and text == "z" * (budget + 10), f"condensed={condensed}")
+                                              "English", "Russian", "", "cpu", False, 3, 7)
+        check("three-attempt chain keeps shortest gate-passing candidate",
+              condensed and text == "z" * budget and calls["n"] == 3,
+              f"condensed={condensed} calls={calls['n']}")
     finally:
         tr._generate, tr._embedding_similarity, tr._backtranslate, tr._text_similarity = real
 

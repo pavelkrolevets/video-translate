@@ -145,12 +145,16 @@ TS_RE = re.compile(r"^\[(\d\d:\d\d:\d\d)\] (.*)$")
 
 
 def parse_log(path: Path) -> dict:
-    lines: list[tuple[datetime, str]] = []
+    lines: list[tuple[datetime | None, str]] = []
     day = datetime(2000, 1, 1)
     last = None
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         m = TS_RE.match(raw)
         if not m:
+            # Current pipeline logs are untimestamped ("[pipeline] ..."):
+            # keep the text for the per-chunk parsers below; only stage
+            # wall-clock (which needs timestamps) is unavailable from them.
+            lines.append((None, raw))
             continue
         t = datetime.strptime(m.group(1), "%H:%M:%S").replace(year=2000)
         t = t.replace(month=day.month, day=day.day)
@@ -173,17 +177,18 @@ def parse_log(path: Path) -> dict:
     marks: dict[str, datetime] = {}
     for name, pat in milestones:
         for t, s in lines:
-            if re.search(pat, s):
+            if t is not None and re.search(pat, s):
                 marks.setdefault(name, t)
                 if name != "end":
                     break
         if name == "end":
-            ends = [t for t, s in lines if re.search(pat, s)]
+            ends = [t for t, s in lines if t is not None and re.search(pat, s)]
             if ends:
                 marks["end"] = ends[-1]
     order = [n for n, _ in milestones if n in marks]
     stage_s = {a: (marks[b] - marks[a]).total_seconds() for a, b in zip(order, order[1:])}
-    total_s = (lines[-1][0] - lines[0][0]).total_seconds() if lines else 0.0
+    timed = [t for t, _ in lines if t is not None]
+    total_s = (timed[-1] - timed[0]).total_seconds() if timed else 0.0
     exit_code = None
     for _, s in lines:
         m = re.search(r"PIPELINE_EXIT=(\d+)", s)
@@ -202,15 +207,30 @@ def parse_log(path: Path) -> dict:
         if m := re.search(r"\[(\d+)/(\d+)\] source segment ([\d.]+)s -> ([\d.]+)s", s):
             segments[int(m.group(1))] = (float(m.group(3)), float(m.group(4)))
             continue
+        if re.search(r"Translating \d+ chunk\(s\)", s):
+            section = "translate"
         if m := re.search(r"\[(\d+)/(\d+)\] translating \((\d+) chars, budget (\d+)\)", s):
             cur = int(m.group(1))
             trans[cur] = {"src_chars": int(m.group(3)), "budget": int(m.group(4)), "rephrases": 0,
                           "still_over": False, "qa": [], "draft": None}
             section = "translate"
             continue
-        if re.search(r"Speech QA round \d+/\d+", s):
+        # Current pipeline: per-chunk outcome lines, e.g. "[9/53] passes QA
+        # (embedding 0.98)", "[10/53] reviewing translation ...",
+        # "[10/53] 65 chars vs capacity 65: stretch", "condensing to <= 97".
+        if m := re.search(r"\[(\d+)/(\d+)\] (?:passes QA|reviewing translation|"
+                          r"\d+ chars vs capacity|violation\(s\) in draft)", s):
+            cur = int(m.group(1))
+            trans.setdefault(cur, {"src_chars": 0, "budget": 0, "rephrases": 0,
+                                   "still_over": False, "qa": [], "draft": None})
+            if "passes QA" in s:
+                trans[cur]["qa"].append("pass")
+            section = "translate"
+            # Fall through: the section handling below records budget /
+            # still_over for "chars vs capacity" and "condensing" lines.
+        if re.search(r"Speech QA round \d+", s):
             section = "speech_qa"
-        elif re.search(r"Track QA round \d+/\d+", s):
+        elif re.search(r"Track QA round \d+", s):
             section = "track_qa"
         if re.search(r"assembling \d+ chunk\(s\)", s):
             assembly = []
@@ -221,23 +241,32 @@ def parse_log(path: Path) -> dict:
                              "clamped": bool(m.group(5))})
             continue
         if section == "translate" and cur is not None:
+            if m := re.search(r"(\d+) chars vs capacity ([\d.]+)", s):
+                trans[cur]["budget"] = int(float(m.group(2)))
+            elif m := re.search(r"condensing to <= (\d+) chars", s):
+                trans[cur]["budget"] = int(m.group(1))
+            if "suspect (window bleed)" in s or "condensing to <=" in s:
+                trans[cur]["still_over"] = True
             if "line exceeds budget" in s:
                 trans[cur]["rephrases"] += 1
             elif "still over budget" in s:
                 trans[cur]["still_over"] = True
-            elif re.search(r"QA pass \(lexical", s):
+            elif re.search(r"condensed \d+ -> \d+ chars", s):
+                trans[cur]["rephrases"] += 1
+            elif re.search(r"QA pass \(", s):
                 trans[cur]["qa"].append("pass")
-            elif "QA fail (lexical" in s:
+            elif re.search(r"QA fail \(", s):
                 trans[cur]["qa"].append("fail")
-            elif "QA fail (embedding" in s:   # pre-fix gate: semantic stage after a lexical pass
-                m2 = re.search(r"embedding: ([\d.]+)", s)
-                trans[cur]["qa"].append("fail_embedding_zero" if m2 and float(m2.group(1)) == 0 else "fail_embedding")
             elif "retry generated identical" in s or "retry produced the same text" in s:
                 trans[cur]["qa"].append("identical")
             elif "kept best candidate" in s:
                 trans[cur]["qa"].append("best")
         if section in ("speech_qa", "track_qa"):
             if m := re.search(r"\[chunk (\d+)/(\d+)\] round-trip similarity: ([\d.]+)", s):
+                (speech_qa if section == "speech_qa" else track_qa).setdefault(
+                    int(m.group(1)), []).append(float(m.group(3)))
+            elif m := re.search(r"\[chunk (\d+)/(\d+)\] round-trip WER=[\d.]+% CER=[\d.]+% "
+                                r"similarity=([\d.]+)", s):
                 (speech_qa if section == "speech_qa" else track_qa).setdefault(
                     int(m.group(1)), []).append(float(m.group(3)))
     for v in trans.values():
@@ -340,6 +369,17 @@ def run_dub_asr(wav_path: Path, windows: list[tuple[float, float]]) -> list[str]
     return out
 
 
+def _dry_dub_stem(run: Path, stem: str) -> Path | None:
+    """The dry dub stem sidecar next to the output (``<stem>.dub.wav``), if written.
+
+    Both pipeline.py and tests/test_full_pipeline.py park the level-matched
+    dub stem (no original-voice bed) beside the output; preferring it over
+    the blended mix keeps the blended voice out of the dub ASR windows.
+    """
+    candidate = run / f"{stem}.dub.wav"
+    return candidate if candidate.is_file() and candidate.stat().st_size > 0 else None
+
+
 # ----------------------------------------------------------------------------- main
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -370,6 +410,16 @@ def main() -> int:
     stamps = json.loads((run / f"{args.stem}.timestamps.json").read_text(encoding="utf-8"))
     trans_items = json.loads((run / f"{args.stem}.translated.json").read_text(encoding="utf-8"))["items"]
     log = parse_log(args.log or run / "pipeline.log")
+    # Untimestamped pipeline logs carry no stage wall-clock; prefer the
+    # stage-timings sidecar the pipeline writes next to the output.
+    timings_path = run / f"{args.stem}.stage-timings.json"
+    if timings_path.exists():
+        try:
+            timings = json.loads(timings_path.read_text(encoding="utf-8"))["stages"]
+            log["stage_s"] = {k: float(v) for k, v in timings.items() if k != "total"}
+            log["total_s"] = float(timings.get("total", 0.0))
+        except (OSError, ValueError, KeyError):
+            pass
 
     def tier_of(t: float) -> int | None:
         for x in tiers:
@@ -427,7 +477,11 @@ def main() -> int:
                 "dur": it["end_time"] - it["start_time"], "src": it["source"],
                 "src_chars": len(it["source"]), "tier": tier_of(it["start_time"]),
                 "boundary": item_ref_tag[last] if 0 <= last < len(items) else "none",
-                "ru": it["text"], "ru_chars": len(it["text"]), "budget": tinfo.get("budget", 0),
+                "ru": it["text"], "ru_chars": len(it["text"]),
+                # parse_log only records budgets on suspect/stretch/condensing
+                # lines; fit chunks would otherwise carry budget=0 and read as
+                # ~100% over-budget. Fall back to the slot capacity.
+                "budget": tinfo.get("budget") or _char_budget(it["end_time"] - it["start_time"], "Russian"),
                 "rephrases": tinfo.get("rephrases", 0), "still_over": tinfo.get("still_over", False),
                 "qa_outcome": tinfo.get("qa_outcome"),
                 "speech_qa": log["speech_qa"].get(ci), "track_qa": None,
@@ -486,6 +540,10 @@ def main() -> int:
         r["tts_cps"] = r["ru_chars"] / r["natural"] if r["natural"] > 0 else None
 
     # --- dub ASR ---------------------------------------------------------------
+    # Prefer a dry dub stem over the blended mix: the mix contains the ducked
+    # original voice, which at fast tempos derails whole-tier ASR windows
+    # (tier recall collapsed to 1% while per-chunk recall stayed 54%).
+    dub_stem = _dry_dub_stem(run, args.stem)
     dub_source = "mix (dub + blended original voice)"
     with tempfile.TemporaryDirectory() as tmp:
         wav = Path(tmp) / "dub.wav"
@@ -500,6 +558,10 @@ def main() -> int:
             spans = [(r["start"], r["start"] + min(r["placed"], r["slot"]) + 0.15) for r in placed_rows]
             dub, bleed, ssr, gain = reconstruct_dub_stem(args.temp_dir, spans, args.original_volume / 100.0, wav)
             dub_source = f"reconstructed dub stem (bleed removed, gain {20 * np.log10(gain):+.2f} dB)"
+        elif dub_stem is not None:
+            import shutil
+            shutil.copyfile(dub_stem, wav)
+            dub_source = f"dry dub stem sidecar ({dub_stem.name})"
         if args.temp_dir:
             for x in tiers:
                 a, b = int(x["start_s"] * ssr), int(x["end_s"] * ssr)
@@ -508,6 +570,8 @@ def main() -> int:
                 a = int(r["dub_start"] * ssr)
                 b = int((r["dub_end"] if unit_mode else r["dub_start"] + min(r["placed"], r["slot"])) * ssr)
                 r["lead_sil"], r["tail_sil"] = edge_silence(dub[a:b], ssr)
+        elif dub_stem is not None:
+            pass  # dry stem sidecar already copied to wav above
         elif not args.no_asr:
             extract_dub_track(run / f"{args.stem}.mkv", wav)
         if not args.no_asr:

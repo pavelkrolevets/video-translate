@@ -144,6 +144,33 @@ def test_repair_orchestration() -> None:
     finally:
         qa.step_verify_final_track, qa.step_track_qa = real_verify, real_tqa
 
+    # Whole-track coverage far below the gate with per-unit evidence: repair
+    # expands beyond the single flagged window to the worst windows.
+    scripted = [{"passed": False, "failed_units": [2], "coverage": 0.5,
+                 "whole_track_ok": False,
+                 "units": [
+                     {"unit": 1, "wer": 0.05, "cer": 0.05, "coverage": 1.0},
+                     {"unit": 2, "wer": 0.60, "cer": 0.40, "coverage": 0.5},
+                     {"unit": 3, "wer": 0.30, "cer": 0.20, "coverage": 0.8},
+                     {"unit": 4, "wer": 0.0, "cer": 0.0, "coverage": 1.0},
+                     {"unit": 5, "wer": 0.0, "cer": 0.0, "coverage": 1.0},
+                     {"unit": 6, "wer": 0.0, "cer": 0.0, "coverage": 1.0}]},
+                {"passed": True, "failed_units": [], "coverage": 1.0}]
+    tqa_calls.clear()
+    mix_calls[0] = 0
+
+    def fake_tqa_expand(*a, **k):  # noqa: ARG001
+        tqa_calls.append(k)
+        return (full, SR, list(texts), placements, True, {})
+
+    qa.step_verify_final_track, qa.step_track_qa = fake_verify2, fake_tqa_expand
+    try:
+        _call_repair(_repair_base(full, SR, audios, texts, placements), fake_mix)
+        check("low coverage expands repair to the degraded windows only",
+              tqa_calls and tqa_calls[0].get("retry_only") == {1, 2}, repr(tqa_calls))
+    finally:
+        qa.step_verify_final_track, qa.step_track_qa = real_verify, real_tqa
+
     # Whole-track failure with no localized windows: nothing to repair.
     scripted = [{"passed": False, "failed_units": [], "coverage": 0.4}]
     qa.step_verify_final_track = fake_verify2
@@ -215,9 +242,45 @@ def test_track_qa_retry_only() -> None:
     check("report records two attempts", report["attempts"] == 2, repr(report))
 
 
+def test_worst_units_and_coverage() -> None:
+    print("_worst_unit_indices / _word_coverage:")
+    good = {"units": [{"unit": 1, "wer": 0.0, "cer": 0.0, "coverage": 1.0, "passed": True},
+                      {"unit": 2, "wer": 0.05, "cer": 0.05, "coverage": 1.0, "passed": True}]}
+    check("all-passing units never expand", qa._worst_unit_indices(good, 2) == set())
+    mixed = {"units": [{"unit": 1, "wer": 0.05, "cer": 0.05, "coverage": 1.0, "passed": True},
+                       {"unit": 2, "wer": 0.6, "cer": 0.4, "coverage": 0.5, "passed": False},
+                       {"unit": 3, "wer": 0.3, "cer": 0.2, "coverage": 0.8, "passed": True}]}
+    check("degraded units expand, clean ones do not",
+          qa._worst_unit_indices(mixed, 3) == {1, 2})
+    check("coverage ignores punctuation", qa._word_coverage("hello, world!", "hello world") == 1.0)
+    check("coverage counts missing words", qa._word_coverage("hello brave world", "hello world") < 0.8)
+
+
+def test_verify_empty_window_fails() -> None:
+    print("step_verify_final_track empty (dropped) window:")
+    real_audio, real_batch = qa._transcribe_audio, qa._transcribe_batch
+    qa._transcribe_audio = lambda *a, **k: "one two"  # noqa: ARG005
+    qa._transcribe_batch = lambda *a, **k: ["one"]  # only the live window
+    try:
+        report = qa.step_verify_final_track(
+            np.zeros(200, dtype=np.float32), SR, ["one", "two"],
+            [{"start": 0.0, "end": 0.5}, {"start": 2.5, "end": 2.5}],  # past the 2.0s audio
+            ("English", "Russian"), Path("unused"), "cpu", None, False,
+            asr_model=object())
+    finally:
+        qa._transcribe_audio, qa._transcribe_batch = real_audio, real_batch
+    check("dropped unit is a failed unit window",
+          report["failed_units"] == [2] and report["passed"] is False, repr(report))
+    check("dropped unit records zero coverage",
+          report["units"][1]["coverage"] == 0.0 and report["units"][1]["passed"] is False,
+          repr(report["units"]))
+
+
 def main() -> int:
     test_repair_orchestration()
     test_track_qa_retry_only()
+    test_worst_units_and_coverage()
+    test_verify_empty_window_fails()
     print()
     if FAILURES:
         print(f"FAILED: {len(FAILURES)} check(s): {', '.join(FAILURES)}")

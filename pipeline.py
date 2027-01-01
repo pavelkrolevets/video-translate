@@ -1960,6 +1960,7 @@ def run_one(args) -> int:
         # flags (indexed before filtering) can be attached per unit for human review.
         qa_failed_set = set(translate_info.get("qa_failed_indices", []))
         condensed_set = set(translate_info.get("condensed_indices", []))
+        surviving_violations = translate_info.get("surviving_violations", {})
         risky_by_chunk = translate_info.get("risky_by_chunk", [])
         term_flags = translate_info.get("terminology_flags", [])
         term_by_chunk: dict[int, list[str]] = {}
@@ -1996,6 +1997,8 @@ def run_one(args) -> int:
                 "speech_qa_verified": bool(m and m.get("verified")),
                 **track_qa_by_unit.get(k, {}),
                 "translation_qa_failed": orig_i in qa_failed_set,
+                # Numbers / pinned renderings still wrong after the fix attempt.
+                "surviving_violations": surviving_violations.get(orig_i, []),
                 "terminology": term_by_chunk.get(orig_i, []),
                 # Source terms the glossary could not verify that this unit mentions
                 # (their renderings are unpinned; the unit went through review).

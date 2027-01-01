@@ -387,38 +387,56 @@ def _condense_gate(trans_model, trans_tok, chunk: str, condensed: str, source_la
     lexical = _text_similarity(chunk, back)
     return lexical >= CONDENSE_LEXICAL_FLOOR, lexical
 
+def _slot_length_target(source_chunk: str, cap: float) -> int | None:
+    """Char budget for a chunk whose natural-pace capacity is below its source length.
+
+    Translations are typically at least as long as the source, so a capacity at
+    or below the source length means the slot will overflow at natural pace:
+    the first translation (not just suspect re-rolls and condensation) should
+    be told the budget up front. Returns None when no budget is needed.
+    """
+    if cap <= 0 or cap > len(source_chunk):
+        return None
+    return max(20, int(cap * SUSPECT_LENGTH_FACTOR))
+
+
 def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
                     source_lang: str, target_lang: str, brief: str, device, verbose: bool,
                     idx: int, n: int) -> tuple[str, bool]:
-    """Compress an extreme-overflow unit (greedy, then one sampled retry).
+    """Compress an extreme-overflow unit (greedy, sampled, then stricter-budget).
 
     A unit longer than capacity x CONDENSE_OVERFLOW_FACTOR would have to be played
     back at more than that speed to fit its slot - a speed no time-stretch keeps
     intelligible. A candidate is kept if it fits the char budget
     (capacity x CONDENSE_TARGET_FACTOR) and passes the relaxed meaning gate; if
     no attempt fits the budget, the shortest gate-passing candidate is kept
-    (it still lowers the placement speed). At most two attempts are made.
-    Returns (text, condensed); on any failure the full line stays and
-    placement ratchets exactly as before, so this is never worse than not trying.
+    (it still lowers the placement speed). The third attempt re-asks against a
+    25% stricter budget, since two attempts at the same budget often stall at
+    the same over-length line. At most three attempts are made. Returns (text,
+    condensed); on any failure the full line stays and placement ratchets
+    exactly as before, so this is never worse than not trying.
     """
     if cap <= 0 or len(cand) <= cap * CONDENSE_OVERFLOW_FACTOR:
         return cand, False
     budget = max(20, int(cap * CONDENSE_TARGET_FACTOR))
     log(f"  [{idx+1}/{n}] {len(cand)} chars vs capacity {cap:.0f}: "
         f"extreme overflow - condensing to <= {budget} chars", verbose)
-    # Chain at most two compressions: a small model rarely jumps from a
+    # Chain at most three compressions: a small model rarely jumps from a
     # 190-char line to a 30-char budget in one pass, but a gate-passing
     # compression can be compressed again toward the budget. Greedy first,
-    # then sampled (a greedy retry reproduces the same line). Chaining stops
-    # at the first gate failure or non-progress. If neither attempt fits the
-    # budget, the shortest gate-passing candidate is kept - any such
+    # then sampled (a greedy retry reproduces the same line), then a third
+    # sampled attempt against a 25% stricter budget for chains that stall.
+    # Chaining stops at the first gate failure or non-progress. If no attempt
+    # fits its budget, the shortest gate-passing candidate is kept - any such
     # candidate is shorter than the full line and lowers the placement speed.
     current = cand
     best: str | None = None
-    for attempt in range(2):
+    for attempt in range(3):
+        attempt_budget = budget if attempt < 2 else max(20, int(budget * 0.75))
         kwargs = {} if attempt == 0 else {"temperature": QA_RETRY_TEMPERATURE,
                                           "top_p": QA_RETRY_TOP_P}
-        msgs = _condense_messages(chunk, current, budget, source_lang, target_lang, brief)
+        msgs = _condense_messages(chunk, current, attempt_budget, source_lang,
+                                  target_lang, brief)
         condensed = _fix_repeated_words(
             _generate(trans_model, trans_tok, msgs, device,
                       DEFAULT_MAX_NEW_TOKENS_TRANSLATE, **kwargs)
@@ -433,7 +451,7 @@ def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
             log(f"    condensation attempt {attempt + 1} failed the meaning gate "
                 f"({score_s})", verbose)
             break
-        if len(condensed) <= budget:
+        if len(condensed) <= attempt_budget:
             log(f"    condensed {len(cand)} -> {len(condensed)} chars "
                 f"(meaning {score_s}): keeping the compressed line", verbose)
             return condensed, True
@@ -442,7 +460,7 @@ def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
                 f"no progress over {len(current)}", verbose)
             break
         log(f"    condensation attempt {attempt + 1}: {len(condensed)} chars "
-            f"> budget {budget} (meaning {score_s}); compressing again", verbose)
+            f"> budget {attempt_budget} (meaning {score_s}); compressing again", verbose)
         if best is None or len(condensed) < len(best):
             best = condensed
         current = condensed
@@ -453,6 +471,25 @@ def _maybe_condense(trans_model, trans_tok, chunk: str, cand: str, cap: float,
     log("    condensation produced no usable line: keeping the full line", verbose)
     return cand, False
 
+_ALT_SPLIT_RE = re.compile(r"\s+(?=\d+[.)]\s)")
+
+
+def _first_alternative(value: str) -> str:
+    """First rendering when a value lists several numbered alternatives on one line.
+
+    A weak model answers a single-rendering prompt with a sense list
+    ("режим мигания 2. схема миганий 3. ..."): pinning the whole blob would
+    spread a nonsense rendering into every prompt, so only the first
+    alternative is a candidate. A leading "1." and decimals ("1.5") are
+    not split on.
+    """
+    parts = _ALT_SPLIT_RE.split(value.strip(), maxsplit=1)
+    # Strip a leading "1. " only when a space follows the number: the line
+    # prefix regex would also eat the "1." of a decimal ("1.5").
+    first = re.sub(r"^\s*\d+[.)]\s+", "", parts[0]).strip().strip("*\"'«» ").strip()
+    return first
+
+
 def _parse_term_pairs(raw: str) -> dict[str, str]:
     """Parse a {"term": "translation"} reply, salvaging complete pairs from a truncated one."""
     cleaned = re.sub(r"^```(?:json)?\s*", "", clean_translation(raw))
@@ -462,12 +499,13 @@ def _parse_term_pairs(raw: str) -> dict[str, str]:
         try:
             obj = json.loads(cleaned[start:cleaned.rfind("}") + 1])
             if isinstance(obj, dict):
-                return {str(k).strip(): v.strip() for k, v in obj.items()
-                        if isinstance(v, str) and str(k).strip() and v.strip()}
+                return {str(k).strip(): _first_alternative(v) for k, v in obj.items()
+                        if isinstance(v, str) and str(k).strip() and _first_alternative(v)}
         except json.JSONDecodeError:
             pass
-    return {k.strip(): v.strip() for k, v in re.findall(r'"([^"\n]+)"\s*:\s*"([^"\n]+)"', cleaned)
-            if k.strip() and v.strip()}
+    return {k.strip(): _first_alternative(v) for k, v in
+            re.findall(r'"([^"\n]+)"\s*:\s*"([^"\n]+)"', cleaned)
+            if k.strip() and _first_alternative(v)}
 
 
 def _term_round_trips(term: str, back: str, semantic: float | None = None) -> bool:
@@ -527,14 +565,20 @@ _CAND_LINE_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s*")
 
 
 def _parse_candidate_lines(raw: str, limit: int) -> list[str]:
-    """Parse a numbered candidate list ("1. маяк") into clean rendering strings."""
+    """Parse a numbered candidate list ("1. маяк") into clean rendering strings.
+
+    Candidates on one line ("1. маяк 2. световой сигнал") are split at each
+    mid-line number, mirroring _numbered_lines for translation windows: a
+    one-line reply must not collapse into a single blob candidate.
+    """
     out: list[str] = []
     for line in raw.splitlines():
-        line = _CAND_LINE_RE.sub("", line.strip()).strip().strip("*\"'«» ").strip()
-        if line and line not in out:
-            out.append(line)
-        if len(out) >= limit:
-            break
+        for part in _ALT_SPLIT_RE.split(line.strip()):
+            part = _CAND_LINE_RE.sub("", part.strip()).strip().strip("*\"'«» ").strip()
+            if part and part not in out:
+                out.append(part)
+            if len(out) >= limit:
+                return out
     return out
 
 
@@ -1041,9 +1085,10 @@ def _suspect_reroll_acceptable(source: str, original: str, cand: str,
     A re-roll must be strictly shorter than the original - suspect units are
     over-long by definition, so a longer or equal-length candidate cannot help
     (placement would stretch it just as much). With fewer hard violations it is
-    accepted outright; with equal violations only a semantically
-    non-inferior candidate (embedding similarity no worse, when an embedder is
-    available) is accepted.
+    accepted outright; with equal violations a candidate whose embedding
+    similarity is within SUSPECT_SIM_TOLERANCE of the original is accepted:
+    a shorter line that is only marginally less similar still lowers the
+    placement speed, which is the point of the re-roll.
     """
     cand = (cand or "").strip()
     if not cand or len(cand) >= len(original.strip()):
@@ -1056,7 +1101,7 @@ def _suspect_reroll_acceptable(source: str, original: str, cand: str,
         return False
     sem_c = _embedding_similarity(source, cand, device)
     sem_o = _embedding_similarity(source, original, device)
-    return sem_c is None or sem_o is None or sem_c >= sem_o - 1e-9
+    return sem_c is None or sem_o is None or sem_c >= sem_o - SUSPECT_SIM_TOLERANCE
 
 
 def _fix_violations_messages(source: str, translation: str, violations: list[str],
@@ -1248,9 +1293,20 @@ def _split_full_context_windows(chunks: list[str]) -> list[tuple[int, int]]:
 
 def _full_context_messages(segments: list[str], tail: list[str], glossary: dict[str, str],
                            source_lang: str, target_lang: str,
-                           brief: str = "") -> list[dict]:
-    """Build a numbered-segments translation prompt for one window."""
-    numbered = "\n".join(f"[{i}] {s}" for i, s in enumerate(segments, 1))
+                           brief: str = "",
+                           budgets: list[int | None] | None = None) -> list[dict]:
+    """Build a numbered-segments translation prompt for one window.
+
+    `budgets` carries a per-segment spoken-length limit (see
+    _slot_length_target) for segments whose slot cannot hold a natural-pace
+    translation: those are marked "(max N chars)" so the first pass aims at
+    the slot instead of relying on suspect re-rolls and condensation later.
+    """
+    def _line(i: int, s: str) -> str:
+        b = budgets[i - 1] if budgets and i - 1 < len(budgets) else None
+        return f"[{i}] (max {b} chars) {s}" if b else f"[{i}] {s}"
+
+    numbered = "\n".join(_line(i, s) for i, s in enumerate(segments, 1))
     system = (
         f"You are a professional dubbing translator. Translate the user's numbered "
         f"{source_lang} segments into natural, fluent, spoken {target_lang}."
@@ -1281,6 +1337,11 @@ def _full_context_messages(segments: list[str], tail: list[str], glossary: dict[
         "renumber segments\n"
         "- Do not add comments, explanations, or preamble"
     )
+    if budgets and any(b for b in budgets):
+        rules += (
+            "\n- Segments marked (max N chars) must be at most N characters: drop "
+            "modifiers and redundant clauses, never meaning, numbers or names"
+        )
     system += rules
     user = (
         f"Translate these {source_lang} segments into {target_lang}.\n\n"
@@ -1342,7 +1403,8 @@ def _repair_window_numbering(trans_model, trans_tok, raw: str, n_segments: int,
 
 def translate_full_context(trans_model, trans_tok, chunks: list[str], device, verbose,
                            source_lang: str, target_lang: str, brief: str = "",
-                           glossary: dict[str, str] | None = None) -> list[str]:
+                           glossary: dict[str, str] | None = None,
+                           capacities: list[float] | None = None) -> list[str]:
     """Translate the whole transcript in context windows, split back per chunk.
 
     Each window is one numbered-segments generation (FULL_CONTEXT_MAX_NEW_TOKENS);
@@ -1361,12 +1423,17 @@ def translate_full_context(trans_model, trans_tok, chunks: list[str], device, ve
     # The window index/total doubles as progress for the UI progress bar (app.py
     # parses "window [i/M]" lines); the plan line gives the total up front.
     log(f"  translating {len(chunks)} chunk(s) in {len(windows)} context window(s) ...", verbose)
+    def _budget(idx: int) -> int | None:
+        cap = capacities[idx] if capacities and idx < len(capacities) else 0.0
+        return _slot_length_target(chunks[idx], cap)
+
     for wi, (a, b) in enumerate(windows, 1):
         segments = chunks[a:b]
         log(f"  window [{wi}/{len(windows)}] [{a + 1}-{b}] ({len(segments)} segment(s), "
             f"{sum(len(s) for s in segments)} chars) ...", verbose)
         messages = _full_context_messages(segments, tail[-FULL_CONTEXT_TAIL_UNITS:],
-                                          glossary, source_lang, target_lang, brief)
+                                          glossary, source_lang, target_lang, brief,
+                                          budgets=[_budget(a + j) for j in range(len(segments))])
         raw = _generate(trans_model, trans_tok, messages, device, FULL_CONTEXT_MAX_NEW_TOKENS)
         parsed = _parse_numbered_translation(raw, len(segments))
         raw2 = None
@@ -1406,7 +1473,8 @@ def translate_full_context(trans_model, trans_tok, chunks: list[str], device, ve
                 f"re-asking for the {len(missing)} missing one(s) ...", verbose)
             sub = [chunks[a + j - 1] for j in missing]
             sub_msgs = _full_context_messages(sub, tail[-FULL_CONTEXT_TAIL_UNITS:],
-                                              glossary, source_lang, target_lang, brief)
+                                              glossary, source_lang, target_lang, brief,
+                                              budgets=[_budget(a + j - 1) for j in missing])
             raw3 = _generate(trans_model, trans_tok, sub_msgs, device, FULL_CONTEXT_MAX_NEW_TOKENS)
             parsed3, missing3 = _scan_numbered_translation(raw3, len(sub))
             for j, text in parsed3.items():
@@ -1421,7 +1489,8 @@ def translate_full_context(trans_model, trans_tok, chunks: list[str], device, ve
         for j in still:
             idx = a + j - 1
             msgs = _translation_messages(chunks[idx], chunks[max(0, idx - CONTEXT_WINDOW_CHUNKS):idx],
-                                         glossary, source_lang, target_lang, brief)
+                                         glossary, source_lang, target_lang, brief,
+                                         length_target=_budget(idx))
             out[idx] = _generate(trans_model, trans_tok, msgs, device,
                                  DEFAULT_MAX_NEW_TOKENS_TRANSLATE)
         tail.extend(out[a:b])
@@ -1437,6 +1506,9 @@ def classify_unit_fit(n_chars: int, capacity_chars: float, max_shift: float) -> 
     suspected of window bleed and gets re-translated on its own (meaning-focused,
     never length-pressured).
     """
+    if capacity_chars <= 0:
+        # No capacity information (missing slot): do not suspect every unit.
+        return "fits"
     if n_chars <= capacity_chars:
         return "fits"
     if n_chars <= capacity_chars * (1.0 + max(0.0, max_shift)) * ALIGN_OVER_MARGIN:
@@ -1505,13 +1577,16 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
 
     if mode == "full_context":
         translated = translate_full_context(trans_model, trans_tok, text_chunks, device, verbose,
-                                            source_lang, target_lang, brief=brief, glossary=glossary)
+                                            source_lang, target_lang, brief=brief, glossary=glossary,
+                                            capacities=capacities)
     else:
         translated = []
         for i, chunk in enumerate(text_chunks):
             prev = text_chunks[max(0, i - CONTEXT_WINDOW_CHUNKS):i]
             log(f"  [{i+1}/{len(text_chunks)}] translating ({len(chunk)} chars) ...", verbose)
-            messages = _translation_messages(chunk, prev, glossary, source_lang, target_lang, brief)
+            cap = capacities[i] if capacities and i < len(capacities) else 0.0
+            messages = _translation_messages(chunk, prev, glossary, source_lang, target_lang, brief,
+                                             length_target=_slot_length_target(chunk, cap))
             translated.append(_generate(trans_model, trans_tok, messages, device,
                                         DEFAULT_MAX_NEW_TOKENS_TRANSLATE))
 
@@ -1644,6 +1719,17 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
         final.append(cand)
         log(f"    -> {cand[:120]!r}", verbose)
 
+    # Surviving hard violations (numbers / pinned renderings still wrong after
+    # the fix attempt): surfaced in info for the quality sidecar instead of
+    # living only in the run log.
+    surviving_violations: dict[int, list[str]] = {}
+    for i, (chunk, tr_text) in enumerate(zip(text_chunks, final)):
+        remaining = _translation_violations(chunk, tr_text, glossary)
+        if remaining:
+            surviving_violations[i] = remaining
+            log(f"  [{i+1}/{len(text_chunks)}] WARNING: surviving violation(s): "
+                f"{'; '.join(remaining)}", verbose)
+
     # Terminology consistency post-check (hallucinated proper nouns).
     term_flags = check_terminology(trans_model, trans_tok, text_chunks, final, glossary,
                                    source_lang, target_lang, device, verbose, brief=brief)
@@ -1658,14 +1744,18 @@ def step_translate(trans_model, trans_tok, text_chunks, device, verbose, skip_qa
     return final, brief, {"terminology_flags": term_flags, "qa_failed_indices": qa_failed,
                           "condensed_indices": condensed_indices, "risky_terms": risky_terms,
                           "risky_by_chunk": risky_by_chunk, "embedding_qa": embedding_qa,
-                          "mode": mode, "violation_fixed_indices": violation_fixed}
+                          "mode": mode, "violation_fixed_indices": violation_fixed,
+                          "surviving_violations": surviving_violations}
 
 def _retry_translation_messages(source_text: str, source_lang: str, target_lang: str,
-                                 heard_text: str, brief: str = "") -> list[dict]:
+                                 heard_text: str, brief: str = "",
+                                 length_target: int | None = None) -> list[dict]:
     """Build a re-translation prompt that tells the model what was misheard last time.
 
-    Meaning-focused only: no length cap - fitting the time slot is placement's job
-    (tempo stretch, push, pause), never the translator's.
+    With `length_target` (the fitted line's length) the retry is told not to
+    outgrow the line the slot already holds: an unbounded retry balloons to
+    several times the fitted length and is then rejected anyway, wasting the
+    round. Without a target, meaning-focused only.
     """
     system = (
         f"You are a professional dubbing translator. Your previous {target_lang} translation "
@@ -1673,6 +1763,11 @@ def _retry_translation_messages(source_text: str, source_lang: str, target_lang:
         f"Translate the source text again into natural, fluent {target_lang} that is easy "
         "for a TTS voice to pronounce clearly."
     )
+    if length_target:
+        system += (
+            f"\nKeep the translation at most {length_target} characters: drop modifiers, "
+            "never meaning, and keep every number and pinned term."
+        )
     if brief:
         system += (
             "\n\n---CONTEXT BRIEF (what the whole video is about; go with it, do not lose it)---\n"
@@ -1686,6 +1781,8 @@ def _retry_translation_messages(source_text: str, source_lang: str, target_lang:
         f"Translate ONLY the source text above into {target_lang}, preserving the meaning exactly. "
         f"Write only the {target_lang} translation, no explanations."
     )
+    if length_target:
+        user += f" Aim for at most {length_target} characters."
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},

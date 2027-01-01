@@ -26,6 +26,36 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from vtlib.text import word_spans, chunk_time_ranges, _format_srt_time
 
 
+def _speech_segments(wav: np.ndarray, sr: int, gap: float = 0.3) -> list[list[float]]:
+    """Speech segments as [first active frame, last active frame] times.
+
+    A segment closes only after `gap` seconds of silence following the last
+    active frame. (The previous inline version extended the open segment on
+    every silent frame, so the gap test never fired and the whole file
+    collapsed into a single segment.)
+    """
+    frame_size = int(0.05 * sr)
+    hop_size = int(0.025 * sr)
+    segments: list[list[float]] = []
+    open_seg: list[float] | None = None
+    for i in range(0, len(wav) - frame_size, hop_size):
+        time = i / sr
+        energy = np.sqrt(np.mean(wav[i:i + frame_size] ** 2))
+        if energy > 0.01:
+            if open_seg is None or time - open_seg[1] > gap:
+                if open_seg is not None:
+                    segments.append(open_seg)
+                open_seg = [time, time]
+            else:
+                open_seg[1] = time
+        elif open_seg is not None and time - open_seg[1] > gap:
+            segments.append(open_seg)
+            open_seg = None
+    if open_seg is not None:
+        segments.append(open_seg)
+    return segments
+
+
 def _probe_audio_duration(path: Path) -> float:
     """Get audio duration using ffprobe."""
     out = subprocess.run(
@@ -186,8 +216,13 @@ def test_srt_timestamp_format(srt_path: Path) -> tuple[bool, str]:
     return True, f"Found {cue_count} properly formatted subtitle cues"
 
 
-def test_subtitle_voice_sync(input_path: Path, srt_path: Path) -> tuple[bool, str, dict]:
-    """Test that subtitles are synchronized with the voice."""
+def test_subtitle_voice_sync(audio_path: Path, srt_path: Path) -> tuple[bool, str, dict]:
+    """Test that subtitles are synchronized with the voice.
+
+    The audio must be the *translated* track: unit cues follow dub placement
+    (pushed/speed-shifted), so matching cue starts against the source audio's
+    speech segments fails for drifted units by construction, not by error.
+    """
     metrics = {
         "total_cues": 0,
         "timing_offsets": [],
@@ -227,38 +262,12 @@ def test_subtitle_voice_sync(input_path: Path, srt_path: Path) -> tuple[bool, st
     if not cues:
         return False, "No subtitle cues found", metrics
     
-    # Load audio
-    wav, sr = _extract_audio_timeline(input_path, sr=16000)
+    # Load audio (the translated track, see docstring)
+    wav, sr = _extract_audio_timeline(audio_path, sr=16000)
     duration = len(wav) / sr
     metrics["audio_duration"] = round(duration, 3)
     
-    # Calculate speech segments
-    frame_size = int(0.05 * sr)
-    hop_size = int(0.025 * sr)
-    
-    speech_segments = []
-    for i in range(0, len(wav) - frame_size, hop_size):
-        frame = wav[i:i + frame_size]
-        energy = np.sqrt(np.mean(frame ** 2))
-        if energy > 0.01:
-            time = i / sr
-            if not speech_segments or time - speech_segments[-1][1] > 0.3:  # 300ms gap
-                speech_segments.append([time, time])
-            else:
-                speech_segments[-1][1] = time
-        elif speech_segments:
-            # Extend end time for silence
-            speech_segments[-1][1] = time
-    
-    # Merge close segments
-    merged = []
-    for seg in speech_segments:
-        if merged and seg[0] - merged[-1][1] < 0.1:  # 100ms gap
-            merged[-1][1] = seg[1]
-        else:
-            merged.append(seg)
-    
-    speech_segments = merged
+    speech_segments = _speech_segments(wav, sr)
     
     # Check each cue against speech
     for cue in cues:
@@ -279,24 +288,51 @@ def test_subtitle_voice_sync(input_path: Path, srt_path: Path) -> tuple[bool, st
     
     if metrics["timing_offsets"]:
         metrics["avg_offset"] = round(sum(metrics["timing_offsets"]) / len(metrics["timing_offsets"]), 3)
-    
-    # Determine if timing is good
-    is_accurate = metrics["avg_offset"] < 0.3  # Average offset < 300ms
-    
-    detail = f"Found {len(cues)} cues with timing offsets: avg={metrics['avg_offset']:.3f}s, max={metrics['max_offset']:.3f}s"
-    
+    metrics["matched_cues"] = len(metrics["timing_offsets"])
+    metrics["matched_fraction"] = round(
+        len(metrics["timing_offsets"]) / max(len(cues), 1), 4)
+
+    # Determine if timing is good: most cues must actually match a speech
+    # segment (an avg over the few matched cues is meaningless otherwise)
+    # and the matched offsets must be tight.
+    is_accurate = (metrics["matched_fraction"] >= 0.8
+                   and metrics["avg_offset"] < 0.3          # Average offset < 300ms
+                   and metrics["max_offset"] <= 0.5)        # Search window bound
+
+    detail = (f"Found {len(cues)} cues with timing offsets: "
+              f"matched {metrics['matched_fraction']:.0%}, "
+              f"avg={metrics['avg_offset']:.3f}s, max={metrics['max_offset']:.3f}s")
+
     return is_accurate, detail, metrics
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Test subtitle timing alignment with voice")
-    parser.add_argument("input", type=Path, help="Original video/audio file")
-    parser.add_argument("translated", type=Path, help="Translated video/audio file")
-    parser.add_argument("srt", type=Path, help="Subtitle file")
+    parser.add_argument("input", type=Path, nargs="?", help="Original video/audio file")
+    parser.add_argument("translated", type=Path, nargs="?", help="Translated video/audio file")
+    parser.add_argument("srt", type=Path, nargs="?", help="Subtitle file")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Print detailed metrics")
-    
+    parser.add_argument("--self-test", action="store_true",
+                        help="Model-free checks for _speech_segments, then exit")
     args = parser.parse_args()
+    if args.self_test:
+        sr = 16000
+        wav = np.zeros(int(3.0 * sr), dtype=np.float32)
+        wav[int(0.2 * sr):int(0.8 * sr)] = 0.2  # burst 1
+        wav[int(1.6 * sr):int(2.2 * sr)] = 0.2  # burst 2 after 0.8s silence
+        segs = _speech_segments(wav, sr)
+        ok = len(segs) == 2 and abs(segs[0][0] - 0.2) < 0.05 and segs[0][1] < 1.0 \
+            and abs(segs[1][0] - 1.6) < 0.05
+        print(f"_speech_segments: {segs} -> {'ok' if ok else 'FAIL'}")
+        # A short dip (< gap) must not split a segment.
+        wav2 = np.zeros(int(1.5 * sr), dtype=np.float32)
+        wav2[int(0.2 * sr):int(0.45 * sr)] = 0.2
+        wav2[int(0.6 * sr):int(0.9 * sr)] = 0.2
+        segs2 = _speech_segments(wav2, sr)
+        ok2 = len(segs2) == 1 and segs2[0][1] >= 0.85
+        print(f"_speech_segments short dip: {segs2} -> {'ok' if ok2 else 'FAIL'}")
+        return 0 if (ok and ok2) else 1
     
     if not args.input.exists():
         print(f"ERROR: Input file not found: {args.input}")
@@ -333,10 +369,11 @@ def main() -> int:
     
     # Test 3: Voice sync
     print("\n3. Testing voice sync...")
-    sync_ok, sync_detail, sync_metrics = test_subtitle_voice_sync(args.input, args.srt)
+    sync_ok, sync_detail, sync_metrics = test_subtitle_voice_sync(args.translated, args.srt)
     print(f"   {sync_detail}")
     if args.verbose and sync_metrics["total_cues"] > 0:
-        print(f"   Timing alerts: {sync_metrics['total_cues']}")
+        print(f"   Matched cues: {sync_metrics['matched_cues']}/{sync_metrics['total_cues']} "
+              f"({sync_metrics['matched_fraction']:.0%})")
         print(f"   avg_offset: {sync_metrics['avg_offset']:.3f}s")
         print(f"   max_offset: {sync_metrics['max_offset']:.3f}s")
     

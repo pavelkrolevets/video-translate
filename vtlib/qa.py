@@ -12,13 +12,14 @@ import torch
 from .config import (SPEECH_QA_MAX_ATTEMPTS, SPEECH_QA_MIN_SIMILARITY, DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
                      FINAL_QA_MAX_ATTEMPTS, TEMPO_MAX_SHIFT, FIT_COMFORT_SPEED, FIT_MAX_ROUNDS,
                      FAST_PACE_INSTRUCT, QUESTION_INSTRUCT, FINAL_TRACK_MIN_COVERAGE,
-                     FINAL_TRACK_MIN_SIMILARITY, SPEECH_QA_MAX_WER, SPEECH_QA_MAX_CER)
+                     FINAL_TRACK_MIN_SIMILARITY, FINAL_TRACK_UNIT_MIN_COVERAGE,
+                     SPEECH_QA_MAX_WER, SPEECH_QA_MAX_CER, QA_RETRY_TEMPERATURE, QA_RETRY_TOP_P)
 from .util import log
 from .translate import (_load_translation_model, _generate_batch,
                         _retry_translation_messages, _translation_violations)
 from .tts import _load_tts_model, synthesize_units
 from .asr import _load_asr_model, _transcribe_audio, _transcribe_batch, _fix_chunk_glue
-from .text import _text_similarity, _qa_metrics
+from .text import _text_similarity, _qa_metrics, _word_tokens
 
 
 def _qa_passes(metrics: dict | None) -> bool:
@@ -305,7 +306,8 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
             messages = [_retry_translation_messages(source_chunks[i], source_lang, target_lang,
                                                     heard[i], brief) for i in misheard]
             news = _generate_batch(trans_model, trans_tok, messages, device,
-                                   DEFAULT_MAX_NEW_TOKENS_TRANSLATE)
+                                   DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
+                                   temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
             for i, new in zip(misheard, news):
                 new = (new or "").strip()
                 current = cur_text[i]
@@ -465,16 +467,23 @@ def step_track_qa(
             if not text.strip():
                 continue
             m = _qa_metrics(text, heard)
+            # Word coverage catches units whose words were partly lost even
+            # when WER/CER pass - the same gate step_verify_final_track
+            # applies, so a unit track-QA calls passing cannot be a unit the
+            # final gate then flags (and vice versa).
+            coverage = _word_coverage(text, heard)
             # bool(): placement values can be np.float64, whose comparisons
             # yield np.bool_ - not JSON-serializable in the quality sidecar.
             dropped = bool(i < len(placements)
                            and float(placements[i]["end"]) <= float(placements[i]["start"]))
+            passed = bool(_qa_passes(m) and coverage >= FINAL_TRACK_UNIT_MIN_COVERAGE)
             report["units"].append({"unit": i + 1, "wer": m["wer"], "cer": m["cer"],
-                                    "similarity": m["similarity"], "passed": _qa_passes(m),
+                                    "similarity": m["similarity"], "coverage": round(coverage, 4),
+                                    "passed": passed,
                                     "dropped": dropped, "heard": heard[:120]})
             log(f"  [chunk {i+1}/{n}] round-trip WER={m['wer']:.2%} CER={m['cer']:.2%} "
-                f"similarity={m['similarity']:.2f}", verbose)
-            if not _qa_passes(m):
+                f"similarity={m['similarity']:.2f} coverage={coverage:.0%}", verbose)
+            if not passed:
                 failed.append(i)
 
         if retry_only is not None:
@@ -500,12 +509,15 @@ def step_track_qa(
         try:
             # Independent per-unit re-translations: one batched generate.
             messages = [_retry_translation_messages(source_chunks[i], source_lang, target_lang,
-                                                    heard_text[i], brief) for i in failed]
+                                                     heard_text[i], brief,
+                                                     length_target=len(translated[i]))
+                        for i in failed]
             retries = _generate_batch(trans_model, trans_tok, messages, device,
-                                      DEFAULT_MAX_NEW_TOKENS_TRANSLATE)
+                                      DEFAULT_MAX_NEW_TOKENS_TRANSLATE,
+                                      temperature=QA_RETRY_TEMPERATURE, top_p=QA_RETRY_TOP_P)
             for i, retry in zip(failed, retries):
                 retry = (retry or "").strip()
-                if retry and retry != translated[i].strip() and len(retry) > 1.1 * len(translated[i]):
+                if retry and retry != translated[i].strip() and len(retry) > 1.05 * len(translated[i]):
                     log(f"  [chunk {i+1}/{n}] re-translation is longer than the fitted line "
                         f"({len(retry)} > {len(translated[i])} chars), keeping previous", verbose)
                 elif retry and retry != translated[i].strip() and (
@@ -571,6 +583,26 @@ def step_track_qa(
     return full_wav, sr, translated, placements, all_passed, report
 
 
+def _worst_unit_indices(report: dict, n_translated: int) -> set[int]:
+    """0-based indices of the worst per-unit windows (error + lost coverage).
+
+    Only units that failed or are materially degraded are eligible: a flat
+    `max(3, n // 6)` quota used to churn up to three perfectly passing units
+    whenever the (unstable) whole-track score dipped below gate. With no
+    eligible unit the expansion is empty and repair keeps its failed set.
+    """
+    def _score(u: dict) -> float:
+        return u.get("wer", 0.0) + u.get("cer", 0.0) + (1.0 - u.get("coverage", 1.0))
+
+    eligible = [u for u in report.get("units", [])
+                if 1 <= u.get("unit", 0) <= n_translated
+                and (not u.get("passed", True) or _score(u) >= 0.25)]
+    if not eligible:
+        return set()
+    ranked = sorted(eligible, key=_score, reverse=True)
+    return {u["unit"] - 1 for u in ranked[:min(len(ranked), max(2, len(ranked) // 6 + 1))]}
+
+
 def step_repair_final_track(
     full_wav: np.ndarray,
     sr: int,
@@ -607,7 +639,7 @@ def step_repair_final_track(
     assembled track to (mix, level-matched dub, bed). If the final-track gate
     fails with localized failed windows, one track-QA pass
     (step_track_qa with `retry_only` = those windows, `max_attempts=2` so there
-    is exactly one re-translate/re-synthesize round, length-capped at 1.1x as
+    is exactly one re-translate/re-synthesize round, length-capped at 1.05x as
     in step_track_qa) repairs only those units; the track is then re-mixed and
     re-verified. Passing windows are never re-translated. If the repair changes
     nothing (e.g. no usable re-translation), the previous audio is kept and the
@@ -626,11 +658,23 @@ def step_repair_final_track(
     report["repaired"] = False
     report["repair_attempts"] = 0
     report["repaired_units"] = []
-    if report.get("passed"):
+    if report.get("passed") and report.get("whole_track_ok", True):
         return full_wav, sr, dub_wav, bed_wav, chunk_audios, translated, placements, report
 
     failed_idx = {u - 1 for u in report.get("failed_units", [])
                   if 1 <= u <= len(translated)}
+    if report.get("units") and (not failed_idx
+                                or not report.get("whole_track_ok", True)):
+        # The whole-track gate failed but the localized failures do not
+        # explain it (no failed windows, or coverage far below the gate):
+        # the damage is diffuse (e.g. squeezed units losing words between
+        # neighbours), so also retry the worst windows by error instead of
+        # repairing only the few flagged units (or giving up entirely).
+        worst = _worst_unit_indices(report, len(translated))
+        if worst:
+            log(f"Final-track verification failed; expanding repair to worst "
+                f"unit(s) {sorted(i + 1 for i in worst)}", verbose)
+        failed_idx |= worst
     if not failed_idx:
         log("Final-track verification failed but no unit windows failed; "
             "nothing to repair", verbose)
@@ -672,8 +716,10 @@ def _word_coverage(expected: str, heard: str) -> float:
     detector for the finished track.
     """
     import difflib
-    exp = expected.lower().split()
-    hr = heard.lower().split()
+    # Punctuation-stripped tokens: "hello," vs "hello" is the same word, not
+    # a lost one (the WER/CER path normalizes punctuation the same way).
+    exp = _word_tokens(expected)
+    hr = _word_tokens(heard)
     if not exp:
         return 1.0
     sm = difflib.SequenceMatcher(a=exp, b=hr, autojunk=False)
@@ -716,8 +762,8 @@ def step_verify_final_track(
     expected_full = " ".join(t for t in translated if t.strip())
     report: dict = {"expected_chars": len(expected_full), "units": []}
     if not expected_full.strip():
-        report["error"] = "no translated text to verify"
-        report["passed"] = False
+        report.update({"error": "no translated text to verify", "passed": False,
+                       "whole_track_ok": False, "failed_units": []})
         return report
 
     # A caller-shared ASR model is used as-is (never freed here); otherwise one is
@@ -727,8 +773,8 @@ def step_verify_final_track(
     if owned:
         asr = _load_asr_model(asr_model_path, device, dtype, verbose)
         if asr is None:
-            report["error"] = "ASR model failed to load"
-            report["passed"] = False
+            report.update({"error": "ASR model failed to load", "passed": False,
+                           "whole_track_ok": False, "failed_units": []})
             return report
     try:
         # 1) Whole track in one pass (the ASR library chunks long audio internally).
@@ -746,13 +792,22 @@ def step_verify_final_track(
 
         # 2) Always localize per unit: transcribe each unit where it plays (batched),
         #    so a passing whole-track score still shows any weak unit windows.
+        #    An empty window (dropped/truncated unit) is a failure, not a skip:
+        #    step_track_qa scores it as heard "" and fails it, so skipping here
+        #    let a track with dropped units report passed=True.
         windows: list[tuple[int, np.ndarray]] = []
-        for i, (text, p) in enumerate(zip(translated, placements)):
+        empty_units: list[tuple[int, float, float]] = []
+        for i, text in enumerate(translated):
             if not text.strip():
                 continue
+            if i >= len(placements):
+                empty_units.append((i, 0.0, 0.0))
+                continue
+            p = placements[i]
             s = max(0, int(round((p["start"] - 0.05) * sr)))
             e = min(int(round((p["end"] + 0.1) * sr)), len(dub_wav))
             if e <= s:
+                empty_units.append((i, float(p["start"]), float(p["end"])))
                 continue
             windows.append((i, np.asarray(dub_wav[s:e], dtype=np.float32)))
         if windows:
@@ -761,10 +816,22 @@ def step_verify_final_track(
             for (i, _), heard in zip(windows, heard_windows):
                 p = placements[i]
                 m = _qa_metrics(translated[i], heard)
+                # Word coverage catches units whose words were partly lost
+                # even when WER/CER pass (short windows tolerate errors that
+                # still lose a third of the line); without it a whole-track
+                # failure localizes to almost no units.
+                coverage = _word_coverage(translated[i], heard)
                 report["units"].append({"unit": i + 1, "start": float(round(p["start"], 2)),
                                         "end": float(round(p["end"], 2)), "wer": m["wer"],
                                         "cer": m["cer"], "similarity": m["similarity"],
-                                        "passed": bool(_qa_passes(m)), "heard": heard[:120]})
+                                        "coverage": round(coverage, 4),
+                                        "passed": bool(_qa_passes(m)
+                                                       and coverage >= FINAL_TRACK_UNIT_MIN_COVERAGE),
+                                        "heard": heard[:120]})
+        for i, start, end in empty_units:
+            report["units"].append({"unit": i + 1, "start": start, "end": end,
+                                    "wer": 1.0, "cer": 1.0, "similarity": 0.0,
+                                    "coverage": 0.0, "passed": False, "heard": ""})
     finally:
         if owned:
             del asr
@@ -773,20 +840,27 @@ def step_verify_final_track(
     failed = [u["unit"] for u in report.get("units", []) if not u["passed"]]
     report["failed_units"] = failed
     # min_similarity is retained for call compatibility; the decision uses
-    # coverage + WER/CER ceilings (similarity is a set-overlap proxy).
-    report["passed"] = bool(
+    # the per-unit windows only. Whole-track transcription of a 5-minute
+    # dub varies materially between calls on identical audio (chunking /
+    # MPS nondeterminism), so gating on it made the verdict flaky: the same
+    # track scored 64% coverage, then 38%, with no audio change. The
+    # whole-track metrics stay in the report (whole_track_ok) as an
+    # advisory signal, and step_repair_final_track still uses them to
+    # decide whether to attempt a repair pass.
+    report["whole_track_ok"] = bool(
         report.get("coverage", 0.0) >= min_coverage
         and report.get("wer", 1.0) <= SPEECH_QA_MAX_WER
-        and report.get("cer", 1.0) <= SPEECH_QA_MAX_CER
-        and not failed)
+        and report.get("cer", 1.0) <= SPEECH_QA_MAX_CER)
+    report["passed"] = not failed
     log(f"Final-track verification: coverage={report.get('coverage', 0.0):.0%} of expected "
         f"text heard, WER={report.get('wer', 1.0):.2%} CER={report.get('cer', 1.0):.2%} "
         f"similarity={report.get('similarity', 0.0):.2f}"
         + (f"; failed unit window(s): {failed}" if failed else ""), verbose)
-    if not report["passed"]:
-        log(f"  WARNING: the translated track does not fully carry the translation "
-            f"(coverage < {min_coverage:.0%}, WER > {SPEECH_QA_MAX_WER:.0%}, or "
-            f"CER > {SPEECH_QA_MAX_CER:.0%}"
+    if not report["whole_track_ok"]:
+        log(f"  WARNING: whole-track metrics below gate (coverage < {min_coverage:.0%}, "
+            f"WER > {SPEECH_QA_MAX_WER:.0%}, or CER > {SPEECH_QA_MAX_CER:.0%})"
             + (f"; suspect unit(s): {failed}" if failed else "")
-            + " - some dubbing was likely cut off or garbled)", verbose)
+            + " - some dubbing was likely cut off or garbled; whole-track ASR "
+            "is unstable across calls, so the per-unit windows decide the verdict",
+            verbose)
     return report

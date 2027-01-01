@@ -103,6 +103,11 @@ ALIGN_OVER_MARGIN = 1.15
 # Suspect re-rolls aim for at most capacity x this factor: a re-roll that is
 # not shorter than the original is not worth the extra generation.
 SUSPECT_LENGTH_FACTOR = 1.3
+# A shorter suspect re-roll with equal violations is accepted when its embedding
+# similarity is within this tolerance of the original: a strictly-shorter line
+# that is only marginally less similar still lowers the placement speed, which
+# is the point of the re-roll.
+SUSPECT_SIM_TOLERANCE = 0.02
 
 # Condensation - the place length becomes a translation constraint, for
 # overflow only. A unit longer than capacity x CONDENSE_OVERFLOW_FACTOR would
@@ -321,6 +326,10 @@ FINAL_QA_MAX_ATTEMPTS = 2          # total verification rounds for the assembled
 # flagged in the quality sidecar.
 FINAL_TRACK_MIN_COVERAGE = 0.75
 FINAL_TRACK_MIN_SIMILARITY = 0.55
+# Per-unit word coverage below this marks a unit window failed even when its
+# WER/CER pass: a whole-track pass can hide units whose words were partly
+# lost (e.g. squeezed between neighbours), and repair needs the localization.
+FINAL_TRACK_UNIT_MIN_COVERAGE = 0.6
 
 # Demucs vocal separation
 DEMUCS_MODEL = "mdx_extra"  # default model: MDX Extra challenge winner, great quality

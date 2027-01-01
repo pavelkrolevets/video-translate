@@ -287,7 +287,7 @@ def place_dub_units(
                                                  sr, gap, cap, effective_hard, max_drift, min_speed)
     if (dropped or truncated_s > 0) and tempo_match:
         tail_cap = max(max_speedup, tail_max_speedup)
-        while (dropped or truncated_s > 0) and cap is not None and cap + 0.25 <= tail_cap + 1e-9:
+        while (dropped or truncated_s > 0) and cap is not None and cap < tail_cap - 1e-9:
             cap = min(cap + 0.25, tail_cap)
             plan, dropped, truncated_s = _plan_placement(
                 durs, starts, ends, next_starts, total_samples, sr, gap, cap,
@@ -301,6 +301,11 @@ def place_dub_units(
         else:
             log(f"  placement ratcheted to x{cap:.2f} to keep every unit inside the media "
                 f"(the source is faster than the dub can fill at natural pace)", verbose)
+            if cap > hard_max_speedup + 1e-9:
+                log(f"    WARNING: placement crushed units past the hard cap "
+                    f"x{hard_max_speedup:.2f} (up to x{cap:.2f}) - the translations "
+                    "are too long for their slots; condensation/translation "
+                    "should shorten them instead of stretching the audio", verbose)
 
     placements: list[dict] = []
     n_dropped = 0
