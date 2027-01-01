@@ -349,6 +349,14 @@ def test_folder_info_endpoint() -> None:
         check("legacy root checkpoint still valid",
               data.get("checkpoint", {}).get("valid")
               and data.get("checkpoint", {}).get("completed") == 1, str(data))
+        # A corrupt new record must not shadow the valid legacy one.
+        ws_ckpt.write_text("{torn write", encoding="utf-8")
+        resp = client.get("/folder-info", query_string={"path": str(folder)})
+        data = resp.get_json()
+        check("corrupt new checkpoint falls through to legacy",
+              data.get("checkpoint", {}).get("valid")
+              and data.get("checkpoint", {}).get("completed") == 1, str(data))
+        ws_ckpt.unlink()
         (folder / ".translate_checkpoint.json").unlink()
 
         resp = client.get("/folder-info",
@@ -436,7 +444,7 @@ def test_batch_state_file() -> None:
             if rc == 0:  # simulate run_one's outputs: MKV next to source,
                 # sidecars + dubcache in .translate/files/<stem>/
                 (folder / (a.input.stem + ".translated.mkv")).write_bytes(b"dub")
-                (folder / ".translate" / "files" / a.input.stem
+                (folder / ".translate" / "files" / a.input.name
                  / (a.input.stem + ".translated.dubcache")).mkdir(parents=True)
             return rc
 
@@ -459,8 +467,8 @@ def test_batch_state_file() -> None:
         check("state records the failure", len(state.get("failed", [])) == 1
               and state["failed"][0].startswith("a.mkv"), str(state))
         check("state lists workspace temp files (dubcaches)",
-              state.get("temp_files") == ["files/m/m.translated.dubcache",
-                                          "files/z/z.translated.dubcache"],
+              state.get("temp_files") == ["files/m.mp4/m.translated.dubcache",
+                                          "files/z.mkv/z.translated.dubcache"],
               str(state))
         check("checkpoint kept after a failure",
               (folder / ".translate" / "checkpoint.json").exists())

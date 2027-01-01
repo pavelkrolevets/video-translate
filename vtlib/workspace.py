@@ -7,10 +7,10 @@ hidden subfolder, `<folder>/.translate/`:
     .translate/
       checkpoint.json          batch checkpoint: completed files + in-flight file
       state.json               persistent progress: done / failed / temp files
-      work/<stem>/             per-file temp dir (audio, stems, diarize, ...),
+      work/<name>/             per-file temp dir (audio, stems, diarize, ...),
                                plus checkpoint.json and the stage payloads
                                (asr.json, translation.json, synthesis.json)
-      files/<stem>/            per-file durable artifacts: sidecars
+      files/<name>/            per-file durable artifacts: sidecars
                                (*.timestamps.json, *.translated.json, *.srt,
                                *.quality.json, *.stage-timings.json, *.dub.wav)
                                and <stem>.translated.dubcache/
@@ -20,8 +20,9 @@ a file, not just between files: each completed stage (extract+separate,
 ASR, translation, synthesis) is recorded atomically once its artifacts are
 on disk, so a restart re-enters `run_one` at the next stage instead of
 redoing ASR / Demucs / translation / TTS. A checkpoint is only trusted
-when the source file's identity (size + mtime) and the run options match
-the ones recorded in it, and when every artifact it names still exists.
+when the source file's identity (size, mtime, inode, device) and the run
+options match the ones recorded in it, and when every artifact it names
+still exists and its payload is well-formed.
 
 Legacy runs wrote `.translate_checkpoint.json` / `.translate_state.json`
 and sidecars/dubcaches at the folder root; `read_batch_checkpoint` /
@@ -67,8 +68,11 @@ def batch_state_path(folder) -> Path:
 
 
 def file_key(source) -> str:
-    """Workspace subfolder name for a source file (its stem)."""
-    return Path(source).stem
+    """Workspace subfolder name for a source file (its full file name).
+
+    The full name, not the stem: `a.mp4` and `a.mkv` must not share work
+    or files directories and overwrite each other's checkpoints."""
+    return Path(source).name
 
 
 def work_dir(folder, source) -> Path:
@@ -85,14 +89,40 @@ def file_checkpoint_path(folder, source) -> Path:
     return work_dir(folder, source) / "checkpoint.json"
 
 
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def write_json_atomic(path: Path, payload: dict) -> None:
-    """Write JSON via a sibling tmp file + rename (a kill mid-write never
-    leaves a half-written checkpoint behind)."""
+    """Write JSON via a unique sibling tmp file + rename, fsynced before
+    and after the rename, so a kill mid-write never leaves a half-written
+    checkpoint behind and concurrent writers cannot interleave on a
+    shared tmp name."""
+    import tempfile
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp",
+                                    dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False, indent=1))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+        _fsync_dir(path.parent)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def read_json(path: Path) -> dict | None:
@@ -178,17 +208,29 @@ def input_fingerprint(path) -> dict | None:
         st = Path(path).stat()
     except OSError:
         return None
-    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    # inode/device catch same-size, mtime-preserved replacements
+    # (cp --preserve, touch -r, restored backups) that size+mtime alone miss.
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "ino": st.st_ino, "dev": st.st_dev}
 
 
 def _json_safe(value):
-    """Recursively convert tuples (phrase spans, slots) to JSON lists."""
+    """Recursively convert tuples (phrase spans, slots) to JSON lists,
+    plus sets, Paths and NumPy scalars, so payload writes never fail on
+    a value json.dumps cannot encode."""
     if isinstance(value, tuple):
         return [_json_safe(v) for v in value]
-    if isinstance(value, list):
+    if isinstance(value, (list, set, frozenset)):
         return [_json_safe(v) for v in value]
     if isinstance(value, dict):
         return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "item") and not isinstance(value, (str, bytes, bytearray)):
+        try:
+            return value.item()
+        except Exception:  # noqa: BLE001
+            return value
     return value
 
 
@@ -214,9 +256,74 @@ def write_file_checkpoint(folder, source, *, stage: str, options: dict,
     return path
 
 
+def _safe_work_path(work: Path, rel) -> Path | None:
+    """`work / rel` when rel is a relative string staying inside `work`."""
+    if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+        return None
+    candidate = (work / rel).resolve()
+    if candidate != work.resolve() and work.resolve() not in candidate.parents:
+        return None
+    return candidate
+
+
 def _artifact_ok(work: Path, name: str, artifacts: dict) -> bool:
-    rel = artifacts.get(name)
-    return bool(rel) and (work / rel).is_file()
+    candidate = _safe_work_path(work, artifacts.get(name))
+    return candidate is not None and candidate.is_file()
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _valid_asr_payload(data) -> bool:
+    if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+        return False
+    if not isinstance(data.get("items"), list) or not isinstance(data.get("words"), list) \
+            or not isinstance(data.get("units"), list):
+        return False
+    for it in data["items"]:
+        if not isinstance(it, dict) or not isinstance(it.get("text"), str) \
+                or not _is_num(it.get("start_time")) or not _is_num(it.get("end_time")):
+            return False
+    for u in data["units"]:
+        if not isinstance(u, dict) or not isinstance(u.get("text"), str) \
+                or not all(_is_num(u.get(k)) for k in ("start", "end", "next_start")) \
+                or not all(isinstance(u.get(k), int) and not isinstance(u.get(k), bool)
+                           for k in ("first", "last")):
+            return False
+    return True
+
+
+def _valid_translation_payload(data) -> bool:
+    return (isinstance(data, dict)
+            and isinstance(data.get("translated"), list)
+            and all(isinstance(t, str) for t in data["translated"])
+            and isinstance(data.get("brief"), str)
+            and isinstance(data.get("translate_info"), dict))
+
+
+def _valid_synthesis_payload(data, work: Path) -> bool:
+    if not isinstance(data, dict):
+        return False
+    translated, kept, wavs, meta, srs = (data.get("translated"), data.get("kept_idx"),
+                                         data.get("unit_wavs"), data.get("unit_meta"),
+                                         data.get("srs"))
+    if not all(isinstance(v, list) for v in (translated, kept, wavs, meta, srs)):
+        return False
+    if not (len(translated) == len(kept) == len(wavs) == len(meta) == len(srs)):
+        return False
+    if not all(isinstance(t, str) for t in translated) \
+            or not all(isinstance(m, dict) for m in meta) \
+            or not all(_is_num(s) for s in srs):
+        return False
+    if not all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in kept) \
+            or kept != sorted(set(kept)):
+        return False
+    for name in wavs:
+        candidate = _safe_work_path(work, name)
+        if candidate is None or not candidate.is_file():
+            return False
+    return True
 
 
 def load_file_checkpoint(folder, source, *, input_path, options: dict) -> dict | None:
@@ -237,7 +344,11 @@ def load_file_checkpoint(folder, source, *, input_path, options: dict) -> dict |
     stage = data.get("stage")
     if stage not in STAGES:
         return None
-    artifacts = data.get("artifacts") or {}
+    artifacts = data.get("artifacts")
+    if not isinstance(artifacts, dict):
+        return None
+    if any(not isinstance(v, (str, bool)) for v in artifacts.values()):
+        return None
     work = work_dir(folder, source)
     # Cumulative: every stage depends on all earlier artifacts, so a later
     # stage's checkpoint is only usable when the whole chain is still there.
@@ -253,11 +364,19 @@ def load_file_checkpoint(folder, source, *, input_path, options: dict) -> dict |
     if artifacts.get("separated") and not (_artifact_ok(work, "vocals", artifacts)
                                            and _artifact_ok(work, "background", artifacts)):
         return None
-    if stage == "synthesis":
-        synth = read_json(work / artifacts["synthesis"])
-        if not synth or not synth.get("unit_wavs"):
+    # A payload that is corrupt or inconsistent must not poison every retry:
+    # treat it as no checkpoint so the stage simply re-runs.
+    if stage in ("asr", "translation", "synthesis"):
+        asr = read_json(_safe_work_path(work, artifacts["asr"]))
+        if not _valid_asr_payload(asr):
             return None
-        if not all((work / name).is_file() for name in synth["unit_wavs"]):
+    if stage in ("translation", "synthesis"):
+        if not _valid_translation_payload(
+                read_json(_safe_work_path(work, artifacts["translation"]))):
+            return None
+    if stage == "synthesis":
+        if not _valid_synthesis_payload(
+                read_json(_safe_work_path(work, artifacts["synthesis"])), work):
             return None
     return data
 
@@ -283,6 +402,8 @@ def deserialize_asr(payload: dict) -> dict:
     """Rebuild the run_one locals ASR produced: a duck-typed asr_result
     (step_write_timestamps only reads .text / .language / .time_stamps.items),
     the repaired word list, and the DubUnit list."""
+    if not isinstance(payload, dict) or not _valid_asr_payload(payload):
+        raise ValueError("malformed ASR checkpoint payload")
     items = [types.SimpleNamespace(text=it["text"], start_time=it["start_time"],
                                    end_time=it["end_time"]) for it in payload.get("items", [])]
     asr_result = types.SimpleNamespace(
@@ -323,6 +444,8 @@ def deserialize_synthesis(payload: dict, work) -> dict:
     from a synthesis checkpoint, reading the per-unit WAVs back."""
     import soundfile as sf
     work = Path(work)
+    if not _valid_synthesis_payload(payload, work):
+        raise ValueError("malformed synthesis checkpoint payload")
     chunk_audios = []
     for name, sr in zip(payload["unit_wavs"], payload["srs"]):
         wav, read_sr = sf.read(str(work / name), dtype="float32", always_2d=False)

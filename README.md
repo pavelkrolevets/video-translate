@@ -159,6 +159,10 @@ Speech & mix
 --speaker NAME       TTS speaker (default: Uncle_Fu); `Clone` copies the voice tone from
                      the original track (requires the Base model)
 --no-phrase-level    Synthesize each chunk as one block
+--no-steady-delivery  Disable steady delivery (default on): one neutral delivery
+                      instruction for all non-fast units plus pitch-level normalization
+                      toward the track's median pitch, keeping the dub's intonation
+                      as calm and steady as the source
 --no-tempo-match     Play every unit at natural speed (default: tempo-match to source pacing)
 --max-tempo-shift F  Max speed-up to fit a slot, as a fraction (default: 0.30 = 30%;
                      a unit shorter than its slot is never slowed down; up to 4.0 = 5x

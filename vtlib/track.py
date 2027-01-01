@@ -8,7 +8,8 @@ import soundfile as sf
 import scipy.signal
 from .config import (ORIGINAL_BLEND_VOLUME, DEFAULT_TTS_SR, TEMPO_TOLERANCE, TEMPO_MAX_SHIFT,
                      TEMPO_MAX_SLOWDOWN, PLACEMENT_GAP, PLACEMENT_MAX_DRIFT, PLACEMENT_HARD_MAX_SPEEDUP,
-                     PLACEMENT_TAIL_MAX_SPEEDUP)
+                     PLACEMENT_TAIL_MAX_SPEEDUP, STEADY_PITCH_MIN_SHIFT, STEADY_PITCH_MAX_SHIFT,
+                     STEADY_PITCH_FMIN, STEADY_PITCH_FMAX)
 from .util import log
 
 
@@ -75,6 +76,84 @@ def _stretch_wav(wav: np.ndarray, sr: int, target_dur: float, verbose: bool = Tr
     except Exception as e:
         log(f"    WARNING: time-stretch failed ({e})", verbose)
         raise RuntimeError(f"time-stretch failed: {e}") from e
+
+
+def _median_f0(wav: np.ndarray, sr: int) -> float | None:
+    """Median voiced fundamental frequency of a clip (YIN), or None when the
+    estimate is unusable (too short, silent, or no voiced frames)."""
+    import librosa
+    wav = np.asarray(wav, dtype=np.float32)
+    if len(wav) < int(0.4 * sr):
+        return None
+    try:
+        f0 = librosa.yin(wav, fmin=STEADY_PITCH_FMIN, fmax=STEADY_PITCH_FMAX, sr=sr,
+                         frame_length=2048, hop_length=512)
+        rms = librosa.feature.rms(y=wav, frame_length=2048, hop_length=512)[0]
+    except Exception:  # noqa: BLE001 - pitch normalization is best effort
+        return None
+    n = min(len(f0), len(rms))
+    if n == 0:
+        return None
+    voiced = (rms[:n] > max(1e-4, 0.15 * float(np.percentile(rms[:n], 90))))
+    vals = f0[:n][voiced]
+    vals = vals[(vals >= STEADY_PITCH_FMIN) & (vals <= STEADY_PITCH_FMAX)]
+    if len(vals) < 3:
+        return None
+    median = float(np.median(vals))
+    return median if np.isfinite(median) and median > 0 else None
+
+
+def normalize_unit_pitch(wavs: list[np.ndarray], sr: int, verbose: bool = True
+                         ) -> tuple[list[np.ndarray], list[float]]:
+    """Pull deviant unit median pitches toward the track's median pitch.
+
+    Per-unit synthesis is sampled independently, so median pitches wander
+    from unit to unit - the main audible sign that the dub's intonation
+    keeps changing while the source stays steady. Units deviating more
+    than STEADY_PITCH_MIN_SHIFT semitones are pitch-shifted (phase
+    vocoder: duration and relative intonation contour preserved) toward
+    the global median, capped at STEADY_PITCH_MAX_SHIFT. Best effort: any
+    estimation/shift failure leaves that unit untouched.
+    Returns (wavs, shifts) with shifts[k] the semitones applied to unit k.
+    """
+    medians = [_median_f0(w, sr) for w in wavs]
+    usable = [m for m in medians if m]
+    if len(usable) < 2:
+        return list(wavs), [0.0] * len(wavs)
+    target = float(np.median(usable))
+    out: list[np.ndarray] = []
+    shifts: list[float] = []
+    n_shifted = 0
+    for wav, median in zip(wavs, medians):
+        if not median:
+            out.append(wav)
+            shifts.append(0.0)
+            continue
+        shift = 12.0 * np.log2(target / median)
+        if abs(shift) <= STEADY_PITCH_MIN_SHIFT:
+            out.append(wav)
+            shifts.append(0.0)
+            continue
+        shift = float(np.clip(shift, -STEADY_PITCH_MAX_SHIFT, STEADY_PITCH_MAX_SHIFT))
+        try:
+            import librosa
+            shifted = np.asarray(
+                librosa.effects.pitch_shift(wav, sr=sr, n_steps=shift), dtype=np.float32)
+            if len(shifted) == 0:
+                raise RuntimeError("pitch shift returned no audio")
+        except Exception as e:  # noqa: BLE001
+            log(f"    WARNING: pitch normalization failed ({e}); keeping unit as-is",
+                verbose)
+            out.append(wav)
+            shifts.append(0.0)
+            continue
+        out.append(shifted)
+        shifts.append(round(shift, 3))
+        n_shifted += 1
+    if n_shifted:
+        log(f"  pitch-normalized {n_shifted} unit(s) toward {target:.0f} Hz "
+            f"(median pitch)", verbose)
+    return out, shifts
 
 
 def _fit_speed(natural: float, avail: float, window: float, cap: float, drift: float,
@@ -148,6 +227,7 @@ def place_dub_units(
     hard_max_speedup: float = PLACEMENT_HARD_MAX_SPEEDUP,
     tail_max_speedup: float = PLACEMENT_TAIL_MAX_SPEEDUP,
     allow_extreme_tempo: bool = False,
+    normalize_pitch: bool = False,
 ) -> tuple[np.ndarray, int, list[dict]]:
     """Place dub units on the timeline without ever overwriting one another.
 
@@ -189,6 +269,11 @@ def place_dub_units(
         if chunk_sr != sr:
             wav = scipy.signal.resample(wav, int(round(len(wav) * sr / chunk_sr))).astype(np.float32)
         wavs.append(wav)
+    pitch_shifts = [0.0] * len(wavs)
+    if normalize_pitch:
+        # Steady delivery: pull deviant median pitches toward the track
+        # median before tempo planning (pitch shift preserves duration).
+        wavs, pitch_shifts = normalize_unit_pitch(wavs, sr, verbose=verbose)
     durs = [len(w) / sr for w in wavs]
 
     # Pick the tempo cap: the plain cap first; ratchet it up in 0.25 steps when
@@ -246,7 +331,8 @@ def place_dub_units(
             log(f"    WARNING: unit {i + 1} starts after the end of the media; dropped", verbose)
             n_dropped += 1
             placements.append({"start": float(start), "end": float(start), "speed": float(speed),
-                               "natural": float(natural), "drift": float(drift), "cut": float(placed)})
+                               "natural": float(natural), "drift": float(drift), "cut": float(placed),
+                               "pitch_shift": float(pitch_shifts[i])})
             continue
         b = min(total_samples, a + len(wav))
         seg = wav[: b - a].copy()
@@ -258,7 +344,8 @@ def place_dub_units(
                 seg[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
         track[a:b] = seg
         placements.append({"start": float(start), "end": float(start + placed), "speed": float(speed),
-                           "natural": float(natural), "drift": float(drift), "cut": float(cut)})
+                           "natural": float(natural), "drift": float(drift), "cut": float(cut),
+                           "pitch_shift": float(pitch_shifts[i])})
         prev_end = start + placed
         if abs(speed - 1.0) > TEMPO_TOLERANCE or drift > 0.01:
             log(f"    unit {i + 1}: {natural:.2f}s -> {placed:.2f}s (x{speed:.2f})"

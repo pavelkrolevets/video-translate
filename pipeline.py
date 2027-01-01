@@ -281,6 +281,11 @@ def parse_args():
                         "quality_status: failed in the quality sidecar")
     p.add_argument("--no-phrase-level", action="store_true",
                    help="Disable phrase-level synthesis (synthesize each chunk as one block)")
+    p.add_argument("--no-steady-delivery", action="store_true",
+                   help="Disable steady delivery (default on): one neutral delivery "
+                        "instruction for all non-fast units and pitch-level "
+                        "normalization toward the track's median pitch, so the "
+                        "dub's intonation stays as calm and steady as the source")
     p.add_argument("--no-full-context", action="store_true",
                    help="Translate chunk by chunk (legacy path) instead of translating the "
                         "whole transcript in context windows and splitting it back per chunk")
@@ -634,6 +639,7 @@ def run_update(args) -> int:
     output_path, sidecar_path, cache_dir, sidecar_dir = _resolve_run_paths(args, input_path)
     if args.output:
         output_path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
 
     # Fail fast on a missing/incomplete cache, before any model or device work.
     try:
@@ -774,7 +780,8 @@ def run_update(args) -> int:
                     phrase_level=not args.no_phrase_level,
                     max_tempo_shift=args.max_tempo_shift if not args.no_tempo_match else 0.0,
                     unit_speakers=None if is_clone else [u["speaker"] for u in resynth_subset],
-                    asr_model=qa_asr)
+                    asr_model=qa_asr,
+                    steady_delivery=not args.no_steady_delivery)
                 if len(kept_idx) != len(resynth_subset):
                     raise UpdateError(
                         f"speech QA produced no audio for "
@@ -853,7 +860,8 @@ def run_update(args) -> int:
                 audios, unit_starts, unit_ends, unit_next, total_duration, verbose,
                 tempo_match=not args.no_tempo_match, max_tempo_shift=args.max_tempo_shift,
                 allow_extreme_tempo=args.allow_extreme_tempo,
-                tail_max_speedup=args.tail_max_speedup)
+                tail_max_speedup=args.tail_max_speedup,
+                normalize_pitch=not args.no_steady_delivery)
 
         full_wav, sr, placements = assemble(chunk_audios)
 
@@ -877,7 +885,8 @@ def run_update(args) -> int:
                 max_tempo_shift=args.max_tempo_shift if not args.no_tempo_match else 0.0,
                 unit_speakers=None if is_clone else [u["speaker"] for u in plan["units"]],
                 asr_model=qa_asr,
-                ref_text=None)
+                ref_text=None,
+                steady_delivery=not args.no_steady_delivery)
             for u, text in zip(plan["units"], translated):
                 u["text"] = text
             if not _all_passed:
@@ -909,7 +918,8 @@ def run_update(args) -> int:
                 phrase_level=not args.no_phrase_level, slots=upd_slots,
                 max_tempo_shift=args.max_tempo_shift if not args.no_tempo_match else 0.0,
                 unit_speakers=None if is_clone else [u["speaker"] for u in plan["units"]],
-                asr_model=qa_asr, ref_text=None)
+                asr_model=qa_asr, ref_text=None,
+                steady_delivery=not args.no_steady_delivery)
             for u, text in zip(plan["units"], translated):
                 u["text"] = text
         else:
@@ -1090,6 +1100,16 @@ def _run_options_fingerprint(args) -> dict:
 
     Stricter than the batch fingerprint: a per-file checkpoint is reused only
     when the exact settings that produced its stages still hold."""
+    glossary_hash = None
+    if args.glossary:
+        # Contents, not just the path: editing the glossary in place must
+        # invalidate translation-stage checkpoints built with the old terms.
+        try:
+            import hashlib
+            glossary_hash = hashlib.sha256(
+                args.glossary.expanduser().read_bytes()).hexdigest()
+        except OSError:
+            glossary_hash = None
     return {
         **_batch_options_fingerprint(args),
         "no_separate_vocals": bool(args.no_separate_vocals),
@@ -1099,7 +1119,16 @@ def _run_options_fingerprint(args) -> dict:
         "no_tempo_match": bool(args.no_tempo_match),
         "max_tempo_shift": float(args.max_tempo_shift),
         "translate_model": str(args.translate_model),
-        "glossary": str(args.glossary) if args.glossary else None,
+        "glossary_sha256": glossary_hash,
+        # Diarization settings bake into the synthesis checkpoint's
+        # unit_speakers, which a synthesis resume restores verbatim.
+        "per_speaker_voices": bool(args.per_speaker_voices),
+        "num_speakers": args.num_speakers,
+        "diarization_backend": args.diarization_backend,
+        "no_calibrate_tts_rate": bool(args.no_calibrate_tts_rate),
+        # Steady delivery shapes the synthesized audio (instruct + pitch
+        # normalization), so toggling it must invalidate stage checkpoints.
+        "steady_delivery": not args.no_steady_delivery,
     }
 
 
@@ -1111,7 +1140,7 @@ def _checkpoint_write(folder: Path, input_path: Path, args, stage: str,
         write_file_checkpoint(folder, input_path, stage=stage,
                               options=_run_options_fingerprint(args),
                               input_path=input_path, artifacts=artifacts)
-    except (OSError, ValueError) as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - best effort, never fail the run
         log(f"  WARNING: could not write stage checkpoint ({e})", args.verbose)
 
 
@@ -1268,12 +1297,24 @@ def run_one(args) -> int:
         output_path.parent.mkdir(parents=True, exist_ok=True)
     sidecar_dir.mkdir(parents=True, exist_ok=True)
 
+    # Load a usable stage checkpoint up front: a newer interrupted run's
+    # stage checkpoint takes precedence over the automatic incremental
+    # update below, which would otherwise rebuild from an older completed
+    # run's cache and orphan the checkpoint.
+    batch_folder = _batch_folder_for(args, input_path)
+    resume_ckpt = resume_stage = None
+    if batch_folder is not None and not args.full:
+        resume_ckpt = load_file_checkpoint(batch_folder, input_path, input_path=input_path,
+                                           options=_run_options_fingerprint(args))
+        if resume_ckpt:
+            resume_stage = resume_ckpt["stage"]
+
     # Automatic incremental update: when a previous run left a sidecar + dub cache
     # and everything that shapes the cached audio still matches (same input file,
     # speaker and languages), skip ASR/translation/diarization/Demucs and rebuild
     # from the cache instead. --full (or --no-unit-cache) forces a full re-render;
     # a first run or a changed setting falls back silently or with a one-line note.
-    if not args.full and not args.no_unit_cache:
+    if not args.full and not args.no_unit_cache and resume_ckpt is None:
         use_update, note = auto_update_decision(
             sidecar_path, cache_dir, input_path=input_path,
             speaker=args.speaker, language=args.language,
@@ -1321,8 +1362,7 @@ def run_one(args) -> int:
     # Batch members work in `<folder>/.translate/work/<stem>/` so a stop
     # leaves resumable intermediates inside the picked folder; single-file
     # runs keep the system temp dir (removed on exit, as before).
-    batch_folder = _batch_folder_for(args, input_path)
-    run_completed = False  # set once the mux lands; drives work-dir cleanup
+    run_completed = False  # set only on the successful return; drives cleanup
     if batch_folder is not None and args.full:
         shutil.rmtree(_ws.work_dir(batch_folder, input_path), ignore_errors=True)
     if batch_folder is not None:
@@ -1331,15 +1371,9 @@ def run_one(args) -> int:
     else:
         temp_dir = Path(tempfile.mkdtemp(prefix="qwen3_asr_tss_"))
     log(f"Temp dir: {temp_dir}", verbose)
-    resume_ckpt = None
-    resume_stage = None
-    if batch_folder is not None and not args.full:
-        resume_ckpt = load_file_checkpoint(batch_folder, input_path, input_path=input_path,
-                                           options=_run_options_fingerprint(args))
-        if resume_ckpt:
-            resume_stage = resume_ckpt["stage"]
-            log(f"  Resuming from stage checkpoint: {resume_stage} "
-                "(skipping completed stages)", verbose)
+    if resume_stage:
+        log(f"  Resuming from stage checkpoint: {resume_stage} "
+            "(skipping completed stages)", verbose)
     diar_job = None  # background speaker diarization (collected before the sidecars)
 
     try:
@@ -1494,7 +1528,7 @@ def run_one(args) -> int:
                     write_json_atomic(temp_dir / "asr.json", serialize_asr(
                         source_text, source_language,
                         asr_result.time_stamps.items, words, n_repaired, units))
-                except OSError as e:  # noqa: BLE001
+                except Exception as e:  # noqa: BLE001 - best effort, never fail the run
                     log(f"  WARNING: could not write ASR checkpoint payload ({e})", verbose)
                 else:
                     _checkpoint_write(batch_folder, input_path, args, "asr",
@@ -1576,7 +1610,7 @@ def run_one(args) -> int:
                 try:
                     write_json_atomic(temp_dir / "translation.json",
                                       serialize_translation(translated, brief, translate_info))
-                except OSError as e:  # noqa: BLE001
+                except Exception as e:  # noqa: BLE001 - best effort, never fail the run
                     log(f"  WARNING: could not write translation checkpoint payload ({e})",
                         verbose)
                 else:
@@ -1622,13 +1656,14 @@ def run_one(args) -> int:
             kept_idx = _synth["kept_idx"]
             unit_meta = _synth["unit_meta"]
             unit_speakers = _synth["unit_speakers"]
-            # The checkpoint stores post-filter lists, so the shared filtering
-            # below must not filter again.
+            # The checkpoint stores post-filter lists; filter units/chunks
+            # by the original kept_idx and keep it as-is, exactly as the
+            # fresh path does - the sidecar loop uses it to map kept units
+            # back to their pre-filter indices for QA/terminology flags.
             units = [units[i] for i in kept_idx]
             chunks = [chunks[i] for i in kept_idx]
             chunk_ranges = [chunk_ranges[i] for i in kept_idx]
             slots = [slots[i] for i in kept_idx]
-            kept_idx = list(range(len(units)))
             log(f"  Restored {len(chunk_audios)} synthesized unit(s) from the "
                 "synthesis checkpoint", verbose)
             speaker_segments = []
@@ -1676,6 +1711,7 @@ def run_one(args) -> int:
                 # Clone: the reference audio's transcript enables the in-context
                 # cloning path (x_vector_only is the lower-quality fallback).
                 ref_text=source_text if is_clone else None,
+                steady_delivery=not args.no_steady_delivery,
             )
             # Units that produced no audio are dropped; keep everything else aligned.
             units = [units[i] for i in kept_idx]
@@ -1699,7 +1735,7 @@ def run_one(args) -> int:
                     write_json_atomic(temp_dir / "synthesis.json", serialize_synthesis(
                         translated, chunk_audios, kept_idx, unit_meta, unit_speakers,
                         wav_names))
-                except (OSError, ValueError) as e:  # noqa: BLE001
+                except Exception as e:  # noqa: BLE001 - best effort, never fail the run
                     log(f"  WARNING: could not write synthesis checkpoint ({e})", verbose)
                 else:
                     _synth_artifacts = {"audio": original_audio_path.name,
@@ -1734,7 +1770,8 @@ def run_one(args) -> int:
                                    verbose, tempo_match=tempo_match,
                                    max_tempo_shift=args.max_tempo_shift,
                                    allow_extreme_tempo=args.allow_extreme_tempo,
-                                   tail_max_speedup=args.tail_max_speedup)
+                                   tail_max_speedup=args.tail_max_speedup,
+                                   normalize_pitch=not args.no_steady_delivery)
 
         full_wav, sr, placements = assemble(chunk_audios)
 
@@ -1756,6 +1793,7 @@ def run_one(args) -> int:
                 unit_speakers=unit_speakers,
                 asr_model=qa_asr,
                 ref_text=source_text if is_clone else None,
+                steady_delivery=not args.no_steady_delivery,
             )
             if not all_passed:
                 log("  WARNING: track QA could not verify all chunks; using best effort",
@@ -1792,7 +1830,8 @@ def run_one(args) -> int:
                 phrase_level=not args.no_phrase_level,
                 slots=slots, max_tempo_shift=max_shift,
                 unit_speakers=unit_speakers,
-                asr_model=qa_asr, ref_text=source_text if is_clone else None)
+                asr_model=qa_asr, ref_text=source_text if is_clone else None,
+                steady_delivery=not args.no_steady_delivery)
         else:
             timer.begin("mix")
             full_wav, dub_wav, bed_wav = mix_dub_over_original(
@@ -1995,13 +2034,13 @@ def run_one(args) -> int:
         # Mux
         timer.begin("mux")
         step_mux(input_path, translated_wav, output_path, temp_dir, source_language, args.language, verbose, subtitle_path)
-        run_completed = True
 
         if _strict_qa_failed(args, final_verification):
             log("FAILED (--strict-qa): final-track verification did not pass; "
                 "output and sidecars were still written", verbose)
             return 1
-        # Final cleanup
+        # Final cleanup (only a successful return drops the resumable work dir)
+        run_completed = True
         log("Done.", verbose)
         return 0
     finally:

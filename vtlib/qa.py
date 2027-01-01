@@ -50,6 +50,7 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
                    unit_speakers: list[str] | None = None,
                    asr_model=None,
                    ref_text: str | None = None,
+                   steady_delivery: bool = False,
                    ) -> tuple[list[str], list[tuple[np.ndarray, int]], list[int], list[dict]]:
     """Synthesize each unit, verify it, and fit it into its time slot; retry what fails.
 
@@ -100,9 +101,15 @@ def step_speech_qa(translated: list[str], source_chunks: list[str],
     clone_rerender = clone and bool(slots)
 
     def _instruct_for(i: int, fast: bool) -> str:
-        """Fast-pace instruction wins for fit; questions get rising intonation."""
+        """Fast-pace instruction wins for fit; questions get rising intonation.
+
+        With `steady_delivery` every non-fast unit gets the same (empty ->
+        neutral) delivery, so neighbouring units stop flipping between
+        question-rise and flat readings."""
         if fast:
             return fast_instruct or ""
+        if steady_delivery:
+            return ""
         src = source_chunks[i].rstrip() if i < len(source_chunks) else ""
         return QUESTION_INSTRUCT if src.endswith(("?", "？")) else ""
 
@@ -379,6 +386,7 @@ def step_track_qa(
     ref_text: str | None = None,
     max_attempts: int = FINAL_QA_MAX_ATTEMPTS,
     retry_only: set[int] | None = None,
+    steady_delivery: bool = False,
 ) -> tuple[np.ndarray, int, list[str], list[dict], bool, dict]:
     """Verify the assembled track with an ASR round-trip; retry units that don't match.
 
@@ -526,6 +534,8 @@ def step_track_qa(
             def _tqa_instruct(i: int) -> str:
                 if fast_flags[i]:
                     return fast_instruct or ""
+                if steady_delivery:
+                    return ""
                 src = source_chunks[i].rstrip() if i < len(source_chunks) else ""
                 return QUESTION_INSTRUCT if src.endswith(("?", "？")) else ""
 
@@ -589,6 +599,7 @@ def step_repair_final_track(
     ref_text: str | None = None,
     min_coverage: float = FINAL_TRACK_MIN_COVERAGE,
     min_similarity: float = FINAL_TRACK_MIN_SIMILARITY,
+    steady_delivery: bool = False,
 ) -> tuple[np.ndarray, int, np.ndarray, np.ndarray, list, list[str], list[dict], dict]:
     """Mix, verify, and - on failure - run one repair pass over failed windows only.
 
@@ -634,10 +645,10 @@ def step_repair_final_track(
         full_wav, sr, chunk_audios, translated, source_chunks, placements,
         langs, speaker, ref_audio, assemble, translate_model_path, asr_model_path,
         tts_model_paths, device, dtype, verbose, brief,
-        fast_flags=fast_flags, phrase_level=phrase_level, slots=slots,
+        fast_flags=fast_flags,         phrase_level=phrase_level, slots=slots,
         max_tempo_shift=max_tempo_shift, unit_speakers=unit_speakers,
         asr_model=asr_model, ref_text=ref_text, max_attempts=2,
-        retry_only=failed_idx)
+        retry_only=failed_idx, steady_delivery=steady_delivery)
     changed = [i + 1 for i in range(len(translated))
                if translated[i] != before_text[i]
                or i >= len(before_audio) or id(chunk_audios[i]) != before_audio[i]]

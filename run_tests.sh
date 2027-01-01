@@ -34,6 +34,16 @@
 # full-pipeline test uses the first picked model (the default when 'a' or
 # no --model was given).
 #
+# Before that, 25 model-free suites run unconditionally (no GPU/models):
+# translation fit/guards, QA batching, dub cache, update plan/CLI, UI progress
+# and polish, source language, adaptive chunking, folder batching, the
+# `.translate/` workspace, stage-checkpoint resume in run_one/run_batch,
+# steady delivery (pitch normalization), folder picker, stop/resume,
+# auto-update, model-partial handling, stage timings, tempo shift, TTS
+# calibration, GPU embedding, mux, file picker, and verify-repair. The
+# REQUIRED_TEST_FILES list below is the gate: a missing file aborts the run
+# instead of silently dropping coverage, and --fast-only exits after them.
+#
 # The full pipeline test runs on the bundled speech-rate ramp (tests/test_speech_rate.mkv
 # end to end); every generated artifact (output video, SRT, sidecars, logs, reports)
 # goes to tests/outputs/ and is removed before each run. `make test` runs the generic
@@ -106,6 +116,7 @@ REQUIRED_TEST_FILES=(
   "tests/test_folder_batch.py"
   "tests/test_workspace.py"
   "tests/test_resume_run_one.py"
+  "tests/test_steady_delivery.py"
   "tests/test_folder_picker.py"
   "tests/test_stop_resume.py"
   "tests/test_ui_polish.py"
@@ -529,6 +540,13 @@ echo
 echo "Running resume run_one tests..."
 stage_begin "Resume run_one tests"
 if "$PY" tests/test_resume_run_one.py; then stage_end 0; else stage_end 1; fi
+echo
+
+# --- Steady-delivery tests (model-free: pitch normalization at placement and
+# the single neutral delivery instruct). No GPU.
+echo "Running steady-delivery tests..."
+stage_begin "Steady-delivery tests"
+if "$PY" tests/test_steady_delivery.py; then stage_end 0; else stage_end 1; fi
 echo
 
 # --- Folder-picker tests (model-free: the server-side native folder dialog and the

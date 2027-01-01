@@ -89,6 +89,12 @@ class Harness:
         return self._write_wav(Path(temp_dir) / "audio.wav")
 
     def _separate(self, audio_path, output_dir, model=None, verbose=True):
+        if self.fail_at == "separate":
+            # Separation failure is a caught fallback in run_one, so a kill
+            # during separation needs a KeyboardInterrupt to propagate.
+            self.fail_at = None
+            self.counts["separate"] = self.counts.get("separate", 0) + 1
+            raise KeyboardInterrupt("simulated stop at separate")
         self._hit("separate")
         out = Path(output_dir)
         return (self._write_wav(out / "vocals.wav"), self._write_wav(out / "accompaniment.wav"))
@@ -116,13 +122,18 @@ class Harness:
 
     def _translate(self, *args, **kwargs):
         self._hit("translate")
+        # Flags on the SECOND unit only: a kept_idx reset on synthesis
+        # resume would look them up at index 0 and lose them.
         return list(TRANSLATED), "brief", {
-            "qa_failed_indices": [], "condensed_indices": [],
-            "risky_by_chunk": [[], []], "terminology_flags": [],
+            "qa_failed_indices": [1], "condensed_indices": [],
+            "risky_by_chunk": [[], ["risky-term"]], "terminology_flags": [],
             "mode": "full_context", "embedding_qa": "not_used"}
 
     def _speech_qa(self, translated, *args, **kwargs):
         self._hit("speech_qa")
+        if getattr(self, "drop_first", False):
+            return [translated[1]], [(np.ones(800, dtype=np.float32), 16000)], [1], \
+                [dict(META[1])]
         audios = [(np.ones(1600, dtype=np.float32), 16000),
                   (np.ones(800, dtype=np.float32), 16000)]
         return list(translated), audios, [0, 1], [dict(m) for m in META]
@@ -197,13 +208,16 @@ class Harness:
         ]
         return patches
 
-    def run(self, extra: list[str] | None = None, fail_at: str | None = None):
-        """Run run_one for self.src in batch mode. Returns (rc, raised)."""
+    def run(self, extra: list[str] | None = None, fail_at: str | None = None,
+            drop_first: bool = False, batch: bool = True):
+        """Run run_one for self.src. Returns (rc, raised)."""
         args, code, err = parse(["v.mp4", "--no-qa", "--no-diarize"] + (extra or []))
         assert code == 0, err
         args.input = self.src
-        args._batch_folder = self.folder.resolve()
+        if batch:
+            args._batch_folder = self.folder.resolve()
         self.fail_at = fail_at
+        self.drop_first = drop_first
         patches = self._patches()
         for p in patches:
             p.start()
@@ -212,7 +226,7 @@ class Harness:
                     contextlib.redirect_stderr(io.StringIO()):
                 try:
                     rc = pipeline.run_one(args)
-                except Exception as e:  # noqa: BLE001 - report the real failure
+                except BaseException as e:  # noqa: BLE001 - incl. KeyboardInterrupt
                     import traceback
                     return None, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=6)}"
             return rc, None
@@ -355,18 +369,23 @@ def test_resume_from_translation() -> None:
 
 
 def test_resume_from_synthesis() -> None:
-    print("resume from 'synthesis' (stopped during Stage 4):")
+    print("resume from 'synthesis' (stopped during Stage 4, first unit dropped):")
     with tempfile.TemporaryDirectory() as td:
         folder, h = _make(Path(td))
-        _expect_stop(h, "place")
+        # drop_first: speech QA keeps only unit 1 (kept_idx=[1]).
+        rc, raised = h.run(fail_at="place", drop_first=True)
+        check("dropped-unit stop raises at place", rc is None and raised,
+              f"rc={rc} raised={raised}")
         ckpt = _checkpoint(folder)
         check("checkpoint stage is 'synthesis'",
               ckpt and ckpt["stage"] == "synthesis", str(ckpt))
         work = ws.work_dir(folder, folder / "v.mp4")
-        check("synthesis payload + unit WAVs written",
+        check("synthesis payload + kept unit WAV written",
               (work / "synthesis.json").is_file()
-              and (work / "synth" / "unit_000000.wav").is_file()
-              and (work / "synth" / "unit_000001.wav").is_file())
+              and (work / "synth" / "unit_000000.wav").is_file())
+        synth = json.loads((work / "synthesis.json").read_text(encoding="utf-8"))
+        check("synthesis checkpoint keeps kept_idx=[1]",
+              synth.get("kept_idx") == [1], str(synth.get("kept_idx")))
         before = dict(h.counts)
         rc, raised = h.run()
         check("resumed run returns 0", rc == 0 and raised is None, f"rc={rc} {raised}")
@@ -374,7 +393,96 @@ def test_resume_from_synthesis() -> None:
             check(f"{stage} not re-run", h.counts.get(stage, 0) == before.get(stage, 0),
                   str(h.counts))
         check("assemble re-run exactly once more", h.counts.get("place") == 2, str(h.counts))
+        # kept_idx must survive the resume: the sole kept unit is the
+        # SECOND source unit, carrying its QA/risky flags (indices 1).
+        sidecar = json.loads(
+            (ws.files_dir(folder, folder / "v.mp4")
+             / "v.translated.translated.json").read_text(encoding="utf-8"))
+        entries = sidecar.get("items", [])
+        check("sidecar has the kept second unit only",
+              len(entries) == 1 and entries[0].get("source") == "Second sentence here.",
+              str(entries))
+        check("sidecar flags use pre-filter index 1",
+              entries and entries[0].get("translation_qa_failed") is True
+              and entries[0].get("unverified_terms") == ["risky-term"], str(entries))
         _check_success_artifacts(folder, "synthesis resume")
+
+
+def test_stop_before_any_checkpoint() -> None:
+    print("stop during separation: no checkpoint, resume restarts:")
+    with tempfile.TemporaryDirectory() as td:
+        folder, h = _make(Path(td))
+        _expect_stop(h, "separate")
+        check("no stage checkpoint before separation completes",
+              _checkpoint(folder) is None)
+        rc, raised = h.run()
+        check("restarted run returns 0", rc == 0 and raised is None, f"rc={rc} {raised}")
+        check("extract/separate re-run from scratch",
+              h.counts.get("extract") == 2 and h.counts.get("separate") == 2, str(h.counts))
+        _check_success_artifacts(folder, "separation-restart run")
+
+
+def test_stop_at_mux_resumes_from_synthesis() -> None:
+    print("stop during mux: resume from 'synthesis':")
+    with tempfile.TemporaryDirectory() as td:
+        folder, h = _make(Path(td))
+        _expect_stop(h, "mux")
+        check("checkpoint stage is 'synthesis' after mux stop",
+              _checkpoint(folder) and _checkpoint(folder)["stage"] == "synthesis")
+        before = dict(h.counts)
+        rc, raised = h.run()
+        check("resumed run returns 0", rc == 0 and raised is None, f"rc={rc} {raised}")
+        for stage in ("extract", "separate", "transcribe", "translate", "speech_qa"):
+            check(f"{stage} not re-run", h.counts.get(stage, 0) == before.get(stage, 0),
+                  str(h.counts))
+        check("mux re-run exactly once more", h.counts.get("mux") == 2, str(h.counts))
+        _check_success_artifacts(folder, "mux-stop resume")
+
+
+def test_stricter_option_mismatch_restarts() -> None:
+    print("changing only --max-tempo-shift invalidates a stage checkpoint:")
+    with tempfile.TemporaryDirectory() as td:
+        folder, h = _make(Path(td))
+        _expect_stop(h, "translate")
+        rc, raised = h.run(extra=["--max-tempo-shift", "0.5"])
+        check("stricter-option run returns 0", rc == 0 and raised is None,
+              f"rc={rc} {raised}")
+        check("extract/ASR/translation re-run after tempo change",
+              h.counts.get("extract") == 2 and h.counts.get("transcribe") == 2
+              and h.counts.get("translate") == 2, str(h.counts))
+        _check_success_artifacts(folder, "stricter-option run")
+
+
+def test_no_separate_vocals_resume() -> None:
+    print("resume from 'separated' with --no-separate-vocals:")
+    with tempfile.TemporaryDirectory() as td:
+        folder, h = _make(Path(td))
+        rc, raised = h.run(extra=["--no-separate-vocals"], fail_at="transcribe")
+        check("stop at ASR raises", rc is None and raised, f"rc={rc} {raised}")
+        ckpt = _checkpoint(folder)
+        check("separated checkpoint records separated=False",
+              ckpt and ckpt["stage"] == "separated"
+              and ckpt["artifacts"].get("separated") is False, str(ckpt))
+        rc, raised = h.run(extra=["--no-separate-vocals"])
+        check("resumed run returns 0", rc == 0 and raised is None, f"rc={rc} {raised}")
+        check("separation never called",
+              h.counts.get("separate", 0) == 0, str(h.counts))
+        check("ASR re-run exactly once more", h.counts.get("transcribe") == 2,
+              str(h.counts))
+        _check_success_artifacts(folder, "no-separation resume")
+
+
+def test_single_file_run_uses_system_temp() -> None:
+    print("single-file run (no batch folder) keeps sidecars next to the source:")
+    with tempfile.TemporaryDirectory() as td:
+        folder, h = _make(Path(td))
+        rc, raised = h.run(batch=False)
+        check("single-file run returns 0", rc == 0 and raised is None, f"rc={rc} {raised}")
+        check("no .translate workspace created", not (folder / ".translate").exists())
+        check("sidecars next to the source",
+              (folder / "v.translated.translated.json").is_file()
+              and (folder / "v.translated.timestamps.json").is_file()
+              and (folder / "v.translated.mkv").is_file())
 
 
 def test_full_clears_checkpoint() -> None:
@@ -452,6 +560,11 @@ def main() -> int:
     test_resume_from_asr()
     test_resume_from_translation()
     test_resume_from_synthesis()
+    test_stop_before_any_checkpoint()
+    test_stop_at_mux_resumes_from_synthesis()
+    test_stricter_option_mismatch_restarts()
+    test_no_separate_vocals_resume()
+    test_single_file_run_uses_system_temp()
     test_full_clears_checkpoint()
     test_options_mismatch_restarts()
     test_batch_kill_then_resume()

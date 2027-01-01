@@ -234,8 +234,21 @@ NEUTRAL_INSTRUCT = ("Speak in a calm, neutral, matter-of-fact tone, "
 # Source lines that are questions get a neutral-but-rising reading instead of the
 # flat neutral delivery: a declarative intonation on a question sounds wrong even
 # when the tone stays neutral. Fast-pace fit still wins when a unit must be sped up.
+# --steady-delivery (on by default) drops this distinction: every non-fast unit
+# uses the single neutral delivery so the dub sounds as steady as the source.
 QUESTION_INSTRUCT = ("Speak in a calm, neutral tone, with natural rising intonation "
                      "at the end of the question.")
+
+# Steady delivery: pitch-level normalization at placement (vtlib/track.py).
+# Per-unit synthesis is sampled independently, so unit median pitches wander
+# several semitones from unit to unit - the main audible "intonation keeps
+# changing" cue. Units whose median F0 deviates more than STEADY_PITCH_MIN_SHIFT
+# semitones from the track's median are pitch-shifted toward it (relative
+# intonation contour preserved), capped at STEADY_PITCH_MAX_SHIFT.
+STEADY_PITCH_MIN_SHIFT = 1.0   # semitones: below this, leave the unit alone
+STEADY_PITCH_MAX_SHIFT = 2.0   # semitones: never correct more than this
+STEADY_PITCH_FMIN = 75.0       # Hz: voiced-range floor for F0 estimation
+STEADY_PITCH_FMAX = 400.0      # Hz: voiced-range ceiling for F0 estimation
 
 # Per-speaker voices (--per-speaker-voices): diarization clusters are mapped onto
 # these CustomVoice speakers in order (the run's --speaker first), so each detected

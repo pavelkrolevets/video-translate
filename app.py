@@ -2669,14 +2669,18 @@ def folder_info():
     # pulls in the whole ML stack and cannot be imported from the web app.
     # New location first (.translate/), legacy root file as fallback.
     def _read_folder_record(new_path: Path, legacy_path: Path):
+        # Prefer the new location only when it parses as a JSON object:
+        # a corrupt new record must not shadow a valid legacy one
+        # (mirrors vtlib.workspace.read_json fall-through).
         for p in (new_path, legacy_path):
             if p.exists():
                 try:
                     data = json.loads(p.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     data = None
-                return data, True
-        return None, False
+                if isinstance(data, dict):
+                    return data, True
+        return None, any(p.exists() for p in (new_path, legacy_path))
 
     ckpt_data, ckpt_exists = _read_folder_record(_ws_dir / "checkpoint.json",
                                                   folder / ".translate_checkpoint.json")

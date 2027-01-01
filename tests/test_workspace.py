@@ -63,9 +63,11 @@ def test_layout() -> None:
           ws.batch_checkpoint_path(folder) == folder / ".translate" / "checkpoint.json")
     check("batch state inside workspace",
           ws.batch_state_path(folder) == folder / ".translate" / "state.json")
-    check("work dir per stem", ws.work_dir(folder, src) == folder / ".translate" / "work" / "Vol 1")
-    check("files dir per stem", ws.files_dir(folder, src) == folder / ".translate" / "files" / "Vol 1")
-    check("file key is the stem", ws.file_key(src) == "Vol 1")
+    check("work dir per file name", ws.work_dir(folder, src) == folder / ".translate" / "work" / "Vol 1.mp4")
+    check("files dir per file name", ws.files_dir(folder, src) == folder / ".translate" / "files" / "Vol 1.mp4")
+    check("file key is the full file name", ws.file_key(src) == "Vol 1.mp4")
+    check("same stem, different extension do not collide",
+          ws.work_dir(folder, folder / "Vol 1.mkv") != ws.work_dir(folder, src))
 
 
 def test_batch_checkpoint_and_legacy() -> None:
@@ -88,13 +90,22 @@ def test_batch_checkpoint_and_legacy() -> None:
               str(data))
         (folder / ws.LEGACY_CHECKPOINT_NAME).write_text("{bad json", encoding="utf-8")
         check("corrupt checkpoint reads as None", ws.read_batch_checkpoint(folder) == (None, None))
+        # A corrupt NEW record must not shadow a valid legacy one.
+        ws.write_batch_checkpoint(ws.batch_checkpoint_path(folder), folder, OPTS,
+                                  ["a.mkv"])
+        (folder / ws.LEGACY_CHECKPOINT_NAME).write_text(json.dumps(legacy), encoding="utf-8")
+        ws.batch_checkpoint_path(folder).write_text("{torn write", encoding="utf-8")
+        data, path = ws.read_batch_checkpoint(folder)
+        check("corrupt new checkpoint falls through to legacy",
+              data and data["version"] == 1
+              and path == folder / ws.LEGACY_CHECKPOINT_NAME, str(data))
 
         _touch(ws.files_dir(folder, folder / "a.mkv") / "a.translated.dubcache" / "manifest.json")
         _touch(ws.work_dir(folder, folder / "b.mkv") / "checkpoint.json")
         ws.write_batch_state(ws.batch_state_path(folder), folder, OPTS, ["a.mkv"], [], 2)
         state = json.loads(ws.batch_state_path(folder).read_text(encoding="utf-8"))
         check("state records workspace temp files",
-              state["temp_files"] == ["files/a/a.translated.dubcache", "work/b"], str(state))
+              state["temp_files"] == ["files/a.mkv/a.translated.dubcache", "work/b.mkv"], str(state))
 
 
 def test_file_checkpoint_validation() -> None:
@@ -120,7 +131,12 @@ def test_file_checkpoint_validation() -> None:
         src.write_bytes(b"changed video")  # input identity changed
         check("input change rejects",
               ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS) is None)
+        # Restore the source and rewrite the checkpoint so the fingerprint
+        # matches again - otherwise the missing-artifact check below would
+        # pass on the identity mismatch alone.
         src.write_bytes(b"video")
+        ws.write_file_checkpoint(folder, src, stage="separated", options=OPTS,
+                                 input_path=src, artifacts=arts)
         (work / "separated" / "accompaniment.wav").unlink()
         check("missing artifact rejects",
               ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS) is None)
@@ -133,10 +149,81 @@ def test_file_checkpoint_validation() -> None:
                                             "translation": "translation.json"})
         check("translation without asr.json rejects",
               ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS) is None)
-        _touch(work / "asr.json")
+        (work / "translation.json").write_text(json.dumps({
+            "translated": ["Привет."], "brief": "", "translate_info": {}}),
+            encoding="utf-8")
+        (work / "asr.json").write_text(json.dumps({
+            "text": "Hi.", "language": "en",
+            "items": [{"text": "Hi", "start_time": 0.0, "end_time": 0.5}],
+            "n_repaired": 0, "words": [],
+            "units": [{"text": "Hi.", "start": 0.0, "end": 0.5,
+                       "next_start": 1.0, "first": 0, "last": 0}]}), encoding="utf-8")
         got = ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS)
         check("translation loads once the chain is complete",
               got and got["stage"] == "translation", str(got))
+
+        # separated=False (no Demucs / separation failed) needs no stems.
+        arts_plain = {"audio": "audio.wav", "separated": False}
+        ws.write_file_checkpoint(folder, src, stage="separated", options=OPTS,
+                                 input_path=src, artifacts=arts_plain)
+        got = ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS)
+        check("separated=False checkpoint loads without stems",
+              got and got["stage"] == "separated", str(got))
+
+        # Corrupt / truncated payloads reject instead of poisoning resume.
+        (work / "asr.json").write_text("{not json", encoding="utf-8")
+        ws.write_file_checkpoint(folder, src, stage="asr", options=OPTS,
+                                 input_path=src, artifacts={**arts, "asr": "asr.json"})
+        check("corrupt asr.json rejects",
+              ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS) is None)
+        (work / "asr.json").write_text(json.dumps({"text": "x"}), encoding="utf-8")
+        check("structurally incomplete asr.json rejects",
+              ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS) is None)
+
+        # Synthesis chain: valid payload loads; a deleted unit WAV or a
+        # length mismatch rejects.
+        import numpy as np
+        import soundfile as sf
+
+        (work / "asr.json").write_text(json.dumps({
+            "text": "Hi.", "language": "en",
+            "items": [{"text": "Hi", "start_time": 0.0, "end_time": 0.5}],
+            "n_repaired": 0, "words": [],
+            "units": [{"text": "Hi.", "start": 0.0, "end": 0.5,
+                       "next_start": 1.0, "first": 0, "last": 0}]}), encoding="utf-8")
+        (work / "translation.json").write_text(json.dumps({
+            "translated": ["Привет."], "brief": "", "translate_info": {}}),
+            encoding="utf-8")
+        (work / "synth").mkdir(parents=True, exist_ok=True)
+        sf.write(str(work / "synth" / "unit_000000.wav"),
+                 np.ones(1600, dtype=np.float32), 16000, subtype="FLOAT")
+        (work / "synthesis.json").write_text(json.dumps({
+            "translated": ["Привет."], "kept_idx": [0],
+            "unit_speakers": None, "unit_wavs": ["synth/unit_000000.wav"],
+            "unit_meta": [{}], "srs": [16000]}), encoding="utf-8")
+        synth_arts = {**arts, "asr": "asr.json", "translation": "translation.json",
+                      "synthesis": "synthesis.json"}
+        ws.write_file_checkpoint(folder, src, stage="synthesis", options=OPTS,
+                                 input_path=src, artifacts=synth_arts)
+        got = ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS)
+        check("valid synthesis checkpoint loads (unit_speakers=None ok)",
+              got and got["stage"] == "synthesis", str(got))
+        (work / "synth" / "unit_000000.wav").unlink()
+        check("deleted unit WAV rejects",
+              ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS) is None)
+        sf.write(str(work / "synth" / "unit_000000.wav"),
+                 np.ones(1600, dtype=np.float32), 16000, subtype="FLOAT")
+        synth = json.loads((work / "synthesis.json").read_text(encoding="utf-8"))
+        synth["srs"] = []
+        (work / "synthesis.json").write_text(json.dumps(synth), encoding="utf-8")
+        check("synthesis length mismatch rejects",
+              ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS) is None)
+        # Traversal in a checkpoint artifact path must not escape work/.
+        ws.write_file_checkpoint(folder, src, stage="separated", options=OPTS,
+                                 input_path=src,
+                                 artifacts={"audio": "../escape.wav", "separated": False})
+        check("traversal artifact path rejects",
+              ws.load_file_checkpoint(folder, src, input_path=src, options=OPTS) is None)
 
 
 def test_asr_round_trip() -> None:
@@ -205,7 +292,7 @@ def test_resolve_run_paths_workspace() -> None:
         out, sidecar, cache, sidecar_dir = pipeline._resolve_run_paths(args, src)
         check("batch output next to source", out == src.with_name("v.translated.mkv"), str(out))
         check("batch sidecars in .translate/files/<stem>/",
-              sidecar_dir == folder.resolve() / ".translate" / "files" / "v"
+              sidecar_dir == folder.resolve() / ".translate" / "files" / "v.mp4"
               and sidecar == sidecar_dir / "v.translated.translated.json", str(sidecar_dir))
         check("batch dubcache in files dir",
               cache == sidecar_dir / "v.translated.dubcache", str(cache))
